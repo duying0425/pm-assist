@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from config import (
     FEISHU_APP_SECRET,
     FEISHU_VERIFICATION_TOKEN,
     MAX_HISTORY,
+    NOTIFY_SERVICE_STATUS,
 )
 
 _ROLE_ZH = {"super_admin": "管理员", "pm": "项目经理PM", "member": "项目成员", "pending": "待审批"}
@@ -546,6 +547,36 @@ async def _backup_db():
         log.exception("DB backup error")
 
 
+async def _notify_service_status(message: str) -> None:
+    try:
+        users = await asyncio.to_thread(db.list_users, status="active")
+        recipients = [user["open_id"] for user in users if user["open_id"]]
+        if not recipients:
+            return
+
+        # 在并发发送前预取 token，避免缓存过期时重复申请。
+        await feishu.get_tenant_token(FEISHU_APP_ID, FEISHU_APP_SECRET)
+        slots = asyncio.Semaphore(8)
+
+        async def send(open_id: str) -> None:
+            async with slots:
+                await feishu.send_text_to_user(open_id, message, FEISHU_APP_ID, FEISHU_APP_SECRET)
+
+        results = await asyncio.gather(
+            *(send(open_id) for open_id in recipients), return_exceptions=True
+        )
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            log.warning(
+                "Service status notice %s failed for %d of %d users: %s",
+                message, len(failures), len(recipients), failures[0],
+            )
+        else:
+            log.info("Service status notice %s sent to %d users", message, len(recipients))
+    except Exception:
+        log.exception("Could not send service status notice: %s", message)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global BOT_OPEN_ID
@@ -557,8 +588,21 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(_backup_db, "cron", hour=3, minute=0, id="db_backup")
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
-    yield
-    _scheduler.shutdown()
+    startup_notice = None
+    if NOTIFY_SERVICE_STATUS:
+        startup_notice = asyncio.create_task(_notify_service_status("PM Assist 服务已上线。"))
+    try:
+        yield
+    finally:
+        _scheduler.shutdown()
+        if startup_notice is not None:
+            startup_notice.cancel()
+            with suppress(asyncio.CancelledError):
+                await startup_notice
+            try:
+                await asyncio.wait_for(_notify_service_status("PM Assist 服务已下线。"), timeout=15)
+            except asyncio.TimeoutError:
+                log.warning("Service shutdown notification timed out")
 
 
 app = FastAPI(lifespan=lifespan)

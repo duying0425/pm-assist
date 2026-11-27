@@ -113,13 +113,17 @@ async def send_text_to_user(open_id: str, text: str, app_id: str, app_secret: st
     token = await get_tenant_token(app_id, app_secret)
     async with httpx.AsyncClient() as client:
         for chunk in _split(text, 4000):
-            await client.post(
+            resp = await client.post(
                 f"{FEISHU_BASE}/im/v1/messages",
                 headers={"Authorization": f"Bearer {token}"},
                 params={"receive_id_type": "open_id"},
                 json={"receive_id": open_id, "msg_type": "text",
                       "content": json.dumps({"text": chunk})},
             )
+            resp.raise_for_status()
+            code = resp.json().get("code")
+            if code != 0:
+                raise RuntimeError(f"Feishu message send failed (code={code})")
 
 
 async def send_text(chat_id: str, text: str, app_id: str, app_secret: str):

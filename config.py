@@ -14,6 +14,9 @@ AI_MODEL = os.getenv("AI_MODEL", "anthropic/claude-sonnet-4-5")
 
 ADMIN_OPEN_IDS = set(filter(None, os.getenv("ADMIN_OPEN_IDS", "").split(",")))
 NOTIFY_OPEN_IDS = set(filter(None, os.getenv("NOTIFY_OPEN_IDS", "").split(",")))
+NOTIFY_SERVICE_STATUS = os.getenv("NOTIFY_SERVICE_STATUS", "false").strip().lower() in (
+    "1", "true", "yes", "on"
+)
 MAX_HISTORY = int(os.getenv("MAX_HISTORY", "20"))
 
 # Web 管理后台 session 签名密钥。未配置时每次重启生成新密钥（重启后需重新登录）。
