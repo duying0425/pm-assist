@@ -79,6 +79,8 @@ pm-assist/
 ├── PM手册.md           # 面向 PM 用户的飞书命令速查与典型场景使用手册
 ├── CLAUDE.md           # 面向开发者的系统架构、接口规范与运维手册
 ├── 认证跳板方案.md      # 认证跳板（Auth Hub）的设计方案与接入指南
+├── docs/
+│   └── 项目自动化/      # 多源采集、NAS 编排与分阶段验收
 ├── static/
 │   └── admin.html      # 单页管理后台 UI (纯 HTML/CSS/JS)
 ├── deploy/
@@ -165,6 +167,7 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 * 📘 **[PM操作手册](file:///C:/Users/duyin/Desktop/pm-assist/PM%E6%89%8B%E5%86%8C.md)**：面向 PM 及团队成员，包含申请加入、日常场景（如何记笔记/风险/待办）、所有快捷菜单及群聊交互命令的速查。
 * 🛠️ **[开发者指南 (CLAUDE.md)](file:///C:/Users/duyin/Desktop/pm-assist/CLAUDE.md)**：面向维护与开发者，包含飞书事件订阅（`im.message.receive_v1`等）、卡片回调响应协议、数据库详细 Schema 设计、AI 提示词注入顺序等底层逻辑。
 * 📜 **[版本变更履历](file:///C:/Users/duyin/Desktop/pm-assist/CHANGELOG.md)**：追踪自项目启动以来的所有特性升级、Bug 修复和部署履历。
+* **项目自动化** · [总体方案](docs/项目自动化/总体方案.md) · [实施与验收计划](docs/项目自动化/实施与验收计划.md)
 
 ---
 
