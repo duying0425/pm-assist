@@ -1,12 +1,15 @@
 .env
 *.env
 hub_config.json
+hub_api_config.json
+user_access_token.json
 .claude/
 __pycache__/
 *.pyc
 *.pyo
 *.db
 *.sqlite3
+data/hub_tokens.sqlite3*
 *.log
 .venv/
 venv/
