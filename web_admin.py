@@ -307,7 +307,7 @@ def api_update_setting(key: str, data: dict, session: dict = Depends(require_sup
 # ── Projects ─────────────────────────────────────────────────
 
 class WorkspaceSelection(BaseModel):
-    alias: str | None
+    path: str | None
 
 
 def workspace_admin(session: dict = Depends(require_super_admin)):
@@ -331,7 +331,15 @@ def api_set_workspace(project_id: int, data: WorkspaceSelection, user: dict = De
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
     try:
-        return {"message": workspace.set_binding(user, project["name"], data.alias)}
+        return {"message": workspace.set_binding(user, project["name"], data.path)}
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/workspace-directories")
+def api_workspace_directories(path: str = "", user: dict = Depends(workspace_admin)):
+    try:
+        return workspace.browse(path)
     except workspace.WorkspaceError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

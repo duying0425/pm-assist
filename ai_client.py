@@ -234,7 +234,7 @@ async def workspace_chat(history, context, sender_info, role, open_id, question=
                 result = workspace.query(user, op, project, args[key] if key else "")
                 if op in ("ls", "find") and result not in found:
                     found.append(result)
-                if op in ("read", "todo"):
+                if op in ("read", "todo", "status"):
                     # These values go directly to the authorized private chat.
                     return result, True
             except workspace.WorkspaceError as exc:

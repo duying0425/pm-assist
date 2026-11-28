@@ -179,9 +179,9 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
 ### NAS 项目工作区
 
-业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取目录代号和允许读取的 Markdown 相对路径，格式见[配置样例](deploy/workspace-roots.example.json)。每个项目根只读挂载到 `/workspaces/<目录代号>`。更新配置目录中的清单后，下次查询生效。
+业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取开放的 NAS 绝对目录和允许读取的 Markdown 相对路径，格式见[配置样例](deploy/workspace-roots.example.json)。将每个开放目录按 NAS 上的原路径只读挂载到容器中。更新资料清单后，下次查询生效。
 
-管理员在飞书私聊发送 `/workspace` 查看可用目录，发送 `/workspace bind 719 nas-719` 建立项目绑定，也可在 Web 后台「配置 → 项目工作区」保存或解除绑定。项目经理可查询自己项目，管理员可指定项目。私聊支持 `ls`、`find`、`read`、`status`、`fields` 和 `todo`。文件名可以交给模型检索，文件正文通过本地摘录返回给调用人。
+管理员在飞书私聊发送 `/workspace` 查看可用范围，用 `/workspace bind <项目名> <NAS绝对路径>` 绑定根目录或其中的子目录。Web 后台「配置 → 项目工作区」可粘贴路径或点击「浏览…」选择文件夹，保存后与飞书共用。项目经理可查询自己项目，管理员可指定项目。私聊支持 `ls`、`find`、`read`、`status`、`fields` 和 `todo`。文件名可以交给模型检索，文件正文通过本地摘录返回给调用人。
 
 ---
 

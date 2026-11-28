@@ -1,6 +1,7 @@
 """Project-scoped NAS reads shared by the Feishu bot and administration UI."""
 import codecs
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,11 +13,11 @@ import db
 
 
 CATALOG = Path("/etc/pm-assist-workspaces/roots.json")
-MOUNTS = Path("/workspaces")
+NAS_FILESYSTEM = Path("/")
 NODE = "nas"
 LOCAL_EXCERPT = "【项目文件本地摘录】"
 USAGE = (
-    "/workspace bind 项目 目录代号\n/workspace ls 项目 .\n"
+    "/workspace bind 项目 NAS绝对路径\n/workspace unbind 项目\n/workspace ls 项目 .\n"
     "/workspace find 项目 文件名\n/workspace read 项目 相对路径\n"
     "/workspace status 项目\n/workspace fields 项目\n/workspace todo 项目 ID"
 )
@@ -44,6 +45,16 @@ def safe_relative(value, *, directory=False):
     return value
 
 
+def nas_path(value):
+    if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+        raise WorkspaceError("请输入 NAS 上的绝对目录路径。")
+    parts = value.rstrip("/")[1:]
+    if not parts:
+        raise WorkspaceError("请选择已开放的项目目录。")
+    safe_relative(parts)
+    return "/" + parts
+
+
 def catalog():
     if not CATALOG.exists():
         return {}
@@ -51,8 +62,8 @@ def catalog():
         roots = json.loads(CATALOG.read_text(encoding="utf-8"))
         if not isinstance(roots, dict):
             raise ValueError
-        for alias, files in roots.items():
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", alias) or not isinstance(files, list):
+        for path, files in roots.items():
+            if nas_path(path) != path or not isinstance(files, list):
                 raise ValueError
             if len(files) > 200 or not all(safe_relative(p).lower().endswith(".md") for p in files):
                 raise ValueError
@@ -61,18 +72,73 @@ def catalog():
         raise WorkspaceError("工作区目录配置无法读取或格式无效。") from exc
 
 
-def mount_state(alias):
-    root = MOUNTS / alias
+def mount_state(directory):
+    root = NAS_FILESYSTEM / directory.lstrip("/")
     try:
         for line in Path("/proc/self/mountinfo").read_text().splitlines():
             fields = line.split()
-            if fields[4] == str(root):
+            mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+            if mount == str(root):
                 if "ro" not in fields[5].split(","):
                     return "挂载并非只读"
                 return "可读" if os.access(root, os.R_OK | os.X_OK) else "权限不足"
     except OSError:
         return "无法验证挂载"
     return "未挂载"
+
+
+def locate(directory, roots):
+    directory = nas_path(directory)
+    parents = (root for root in roots if directory == root or directory.startswith(root + "/"))
+    root = max(parents, key=len, default=None)
+    if not root:
+        raise WorkspaceError("所选路径超出 NAS 已开放的只读目录。发送 /workspace 可查看范围。")
+    return root, directory[len(root):].lstrip("/")
+
+
+def directory_state(directory, root):
+    state = mount_state(root)
+    if state != "可读":
+        return state
+    path = NAS_FILESYSTEM / directory.lstrip("/")
+    try:
+        if path.resolve(strict=True) != path or not path.is_dir():
+            return "目录不存在或含有链接"
+        if not os.access(path, os.R_OK | os.X_OK):
+            return "权限不足"
+    except (OSError, RuntimeError):
+        return "目录不可访问"
+    return "可读"
+
+
+def browse(directory=None):
+    roots = catalog()
+    if not directory:
+        return {"path": "", "parent": None, "directories": sorted(roots)}
+    directory = nas_path(directory)
+    root, relative = locate(directory, roots)
+    state = directory_state(directory, root)
+    if state != "可读":
+        raise WorkspaceError(f"所选目录当前{state}。")
+    path = NAS_FILESYSTEM / directory[1:]
+    # On the NAS enumerate the verified open directory, even if it is renamed concurrently.
+    fd = None
+    try:
+        if os.scandir in os.supports_fd:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if os.readlink(f"/proc/self/fd/{fd}") != str(path):
+                raise WorkspaceError("目录位置已变化，请刷新。")
+        with os.scandir(fd if fd is not None else path) as entries:
+            children = sorted(directory + "/" + e.name for e in entries
+                              if e.is_dir(follow_symlinks=False) and e.name not in ("@eaDir", "#recycle")
+                              and not e.name.startswith("."))
+    except OSError as exc:
+        raise WorkspaceError("无法列出所选目录。") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return {"path": directory, "parent": str(PurePosixPath(directory).parent) if relative else "",
+            "directories": children}
 
 
 def actor(open_id):
@@ -97,49 +163,60 @@ def project_for(user, name):
 def bindings():
     with db.get_conn() as conn:
         rows = conn.execute("SELECT * FROM project_workspaces WHERE node=?", (NODE,)).fetchall()
-    return {row["project_id"]: dict(row) for row in rows}
+    legacy = {}
+    if any(not row["root_alias"].startswith("/") for row in rows):
+        try:
+            legacy = json.loads(CATALOG.with_name("legacy-paths.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+    return {row["project_id"]: {"path": row["root_alias"] if row["root_alias"].startswith("/")
+                                else legacy.get(row["root_alias"]), "updated_at": row["updated_at"]}
+            for row in rows}
 
 
 def overview(user):
     roots = catalog()
     saved = bindings()
     projects = []
-    visible = set()
     for project in db.list_projects():
         if user["role"] != "super_admin" and project["name"] != user.get("project"):
             continue
         binding = saved.get(project["id"], {})
-        alias = binding.get("root_alias", "")
-        if alias:
-            visible.add(alias)
-        projects.append({"id": project["id"], "name": project["name"], "alias": alias,
+        directory = binding.get("path")
+        state = "旧目录不可用" if binding else "未绑定"
+        if directory:
+            try:
+                root, _ = locate(directory, roots)
+                state = directory_state(directory, root)
+            except WorkspaceError:
+                state = "目录未开放"
+        projects.append({"id": project["id"], "name": project["name"], "path": directory, "status": state,
                          "updated_at": binding.get("updated_at", "")})
     return {"node": NODE, "projects": projects, "roots": [
-        {"alias": alias, "status": mount_state(alias), "files": files}
-        for alias, files in roots.items() if user["role"] == "super_admin" or alias in visible
+        {"path": path, "status": mount_state(path)} for path in roots if user["role"] == "super_admin"
     ]}
 
 
-def set_binding(user, project_name, alias):
+def set_binding(user, project_name, directory):
     if user["role"] != "super_admin":
         raise WorkspaceError("仅管理员可以修改项目工作区绑定。")
     project = project_for(user, project_name)
-    if alias is not None:
-        if not isinstance(alias, str) or alias not in catalog():
-            raise WorkspaceError("请选择已发布的目录代号。")
-        state = mount_state(alias)
+    if directory is not None:
+        directory = nas_path(directory)
+        root, _ = locate(directory, catalog())
+        state = directory_state(directory, root)
         if state != "可读":
-            raise WorkspaceError(f"目录 {alias} 当前{state}。")
+            raise WorkspaceError(f"目录 {directory} 当前{state}。")
     with db.get_conn() as conn:
-        if alias is None:
+        if directory is None:
             conn.execute("DELETE FROM project_workspaces WHERE project_id=? AND node=?", (project["id"], NODE))
             return f"{project_name} 的 NAS 工作区绑定已解除。"
         conn.execute("""
             INSERT INTO project_workspaces(project_id,node,root_alias) VALUES (?,?,?)
             ON CONFLICT(project_id,node) DO UPDATE SET root_alias=excluded.root_alias,
             updated_at=CURRENT_TIMESTAMP WHERE root_alias<>excluded.root_alias
-        """, (project["id"], NODE, alias))
-    return f"已绑定 {project_name} → {alias}（NAS，只读）。"
+        """, (project["id"], NODE, directory))
+    return f"已绑定 {project_name} → {directory}（NAS，只读）。"
 
 
 def file_access(root, relative, *, excerpt=False):
@@ -194,26 +271,29 @@ def query(user, operation, project_name, argument=""):
     binding = bindings().get(project["id"])
     if not binding:
         raise WorkspaceError(f"{project['name']} 尚未绑定 NAS 工作区。管理员可私聊发送 /workspace 查看候选目录。")
-    alias = binding["root_alias"]
-    files = catalog().get(alias)
-    if files is None:
-        raise WorkspaceError("绑定的目录代号已从部署配置移除。")
-    state = mount_state(alias)
+    directory = binding["path"]
+    if not directory:
+        raise WorkspaceError("原绑定的 NAS 目录已不可用，请管理员重新选择。")
+    roots = catalog()
+    published, subdir = locate(directory, roots)
+    prefix = subdir + "/" if subdir else ""
+    files = [f[len(prefix):] for f in roots[published] if f.startswith(prefix)]
+    root = NAS_FILESYSTEM / directory[1:]
+    state = directory_state(directory, published)
     if operation == "status":
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        lines = [f"{project['name']} · NAS · {alias}（{state}）",
+        lines = [f"{project['name']} · NAS · {directory}（{state}）", f"允许读取 {len(files)} 份 Markdown",
                  f"绑定更新时间 {binding['updated_at']} UTC · 本次检查 {now}"]
         if state == "可读":
             for path in files[:40]:
                 try:
-                    file_access(MOUNTS / alias, path)
+                    file_access(root, path)
                     lines.append(f"{path} · 可读")
                 except WorkspaceError as exc:
                     lines.append(f"{path} · {exc}")
         return "\n".join(lines)
     if state != "可读":
-        raise WorkspaceError(f"NAS 目录 {alias} 当前{state}。")
-    root = MOUNTS / alias
+        raise WorkspaceError(f"NAS 目录 {directory} 当前{state}。")
     if operation == "read":
         relative = safe_relative(argument)
         if relative not in files:
@@ -249,20 +329,32 @@ def query(user, operation, project_name, argument=""):
 def command(open_id, text):
     user = actor(open_id)
     try:
-        parts = shlex.split(text)
+        stream = io.StringIO(text)
+        lexer = shlex.shlex(stream, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        parts = []
+        for token in lexer:
+            parts.append(token)
+            if len(parts) == 3:
+                tail = stream.read().strip()
+                if tail:
+                    # Pasted NAS paths may contain spaces, quotes or apostrophes.
+                    parts += shlex.split(tail) if tail.startswith(("'", '"')) else [tail]
+                break
     except ValueError:
         raise WorkspaceError("参数引号未闭合。")
     if len(parts) == 1:
         info = overview(user)
         lines = ["项目工作区 · NAS"]
-        lines.extend(f"{p['name']} → {p['alias'] or '未绑定'}" for p in info["projects"])
+        lines.extend(f"{p['name']} → {p['path'] or p['status']}" for p in info["projects"])
         for item in info["roots"]:
-            lines.append(f"{item['alias']}（{item['status']}，{len(item['files'])} 份资料）")
+            lines.append(f"可选范围 {item['path']}（{item['status']}，可选择其子目录）")
         if user["role"] == "super_admin":
             for p in info["projects"]:
                 for item in info["roots"]:
-                    if p["name"] in item["alias"] and not p["alias"]:
-                        lines.append(f"/workspace bind {shlex.quote(p['name'])} {item['alias']}")
+                    if p["name"] == PurePosixPath(item["path"]).name and not p["path"]:
+                        lines.append(f"/workspace bind {shlex.quote(p['name'])} {shlex.quote(item['path'])}")
         return "\n".join(lines) + "\n\n" + USAGE
     op = parts[1]
     if len(parts) < 3:

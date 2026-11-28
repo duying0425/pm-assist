@@ -28,11 +28,12 @@ class WorkspaceTests(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.addCleanup(gc.collect)
         self.enterContext(patch.object(db, "DB_PATH", str(self.tmp / "test.sqlite")))
-        self.enterContext(patch.object(workspace, "MOUNTS", self.tmp))
+        self.enterContext(patch.object(workspace, "NAS_FILESYSTEM", self.tmp))
         self.enterContext(patch.object(workspace, "CATALOG", self.tmp / "config.json"))
         self.enterContext(patch.object(workspace, "mount_state", return_value="可读"))
-        workspace.CATALOG.write_text(json.dumps({"nas-719": ["README.md", "日期/方案.md"]}), encoding="utf-8")
-        self.root = self.tmp / "nas-719"
+        self.nas = "/volume2/工作资料/719"
+        workspace.CATALOG.write_text(json.dumps({self.nas: ["README.md", "日期/方案.md"]}), encoding="utf-8")
+        self.root = self.tmp / self.nas[1:]
         (self.root / "日期").mkdir(parents=True)
         (self.root / "README.md").write_text("# Valid", encoding="utf-8")
         (self.root / "日期/方案.md").write_text("sample", encoding="utf-8")
@@ -51,27 +52,27 @@ class WorkspaceTests(unittest.TestCase):
             "open_id": oid, "name": "测试管理员", "role": "super_admin", "exp": time.time()+60}))
 
     def bind(self):
-        workspace.command("admin", "/workspace bind 719 nas-719")
+        workspace.command("admin", "/workspace bind 719 " + self.nas)
 
     def test_binding_shared_and_persistent(self):
         url = f"/admin/api/workspaces/{self.pid}"
         self.assertEqual(self.client.get("/admin/api/workspaces").status_code, 401)
         self.login()
-        self.assertEqual(self.client.put(url, json={"alias": "nas-719"}).status_code, 200)
+        self.assertEqual(self.client.put(url, json={"path": self.nas}).status_code, 200)
         self.bind()
         db.init_db()
-        self.assertEqual(workspace.bindings()[self.pid]["root_alias"], "nas-719")
+        self.assertEqual(workspace.bindings()[self.pid]["path"], self.nas)
         data = self.client.get("/admin/api/workspaces").json()
-        self.assertIn("nas-719", [p["alias"] for p in data["projects"]])
+        self.assertIn(self.nas, [p["path"] for p in data["projects"]])
         self.assertEqual(self.client.put(url, json={}).status_code, 422)
-        self.assertEqual(self.client.put(url, json={"alias": None}).status_code, 200)
+        self.assertEqual(self.client.put(url, json={"path": None}).status_code, 200)
         self.assertNotIn(self.pid, workspace.bindings())
         db.update_user("admin", status="rejected")
         self.assertEqual(self.client.get("/admin/api/workspaces").status_code, 403)
 
     def test_scope_and_mount(self):
         with self.assertRaises(workspace.WorkspaceError):
-            workspace.command("pm", "/workspace bind 719 nas-719")
+            workspace.command("pm", "/workspace bind 719 " + self.nas)
         with self.assertRaises(workspace.WorkspaceError):
             workspace.command("other-pm", "/workspace fields 719")
         with self.assertRaisesRegex(workspace.WorkspaceError, "尚未绑定"):
@@ -95,6 +96,35 @@ class WorkspaceTests(unittest.TestCase):
         (self.root / "README.md").symlink_to(workspace.CATALOG)
         with self.assertRaises(workspace.WorkspaceError):
             workspace.command("pm", "/workspace read 719 README.md")
+        workspace.command("admin", "/workspace bind 719 " + self.nas + "/日期")
+        self.assertEqual(workspace.command("pm", "/workspace ls 719 ."), "方案.md")
+        self.assertIn("sample", workspace.command("pm", "/workspace read 719 方案.md"))
+        with self.assertRaises(workspace.WorkspaceError):
+            workspace.command("pm", "/workspace read 719 README.md")
+        (self.root / "外部目录").symlink_to(self.tmp, target_is_directory=True)
+        self.assertNotIn(self.nas + "/外部目录", workspace.browse(self.nas)["directories"])
+        with self.assertRaises(workspace.WorkspaceError):
+            workspace.set_binding(workspace.actor("admin"), "719", self.nas + "/外部目录")
+
+    def test_directory_picker_and_old_binding(self):
+        self.login()
+        api = "/admin/api/workspace-directories"
+        self.assertEqual(self.client.get(api).json()["directories"], [self.nas])
+        self.assertEqual(self.client.get(api, params={"path": self.nas}).json()["directories"],
+                         [self.nas + "/日期"])
+        for path in (self.nas + "/../719", self.nas + "0", self.nas + "/missing", "/etc"):
+            self.assertEqual(self.client.get(api, params={"path": path}).status_code, 400)
+            with self.assertRaises(workspace.WorkspaceError):
+                workspace.set_binding(workspace.actor("admin"), "719", path)
+        folder = "Project  A's files"
+        (self.root / folder).mkdir()
+        reply = workspace.command("admin", f"/workspace bind 719 {self.nas}/{folder}")
+        self.assertIn(self.nas + "/" + folder, reply)
+        workspace.CATALOG.with_name("legacy-paths.json").write_text(json.dumps({"nas-719": self.nas}))
+        with db.get_conn() as conn:
+            conn.execute("UPDATE project_workspaces SET root_alias='nas-719' WHERE project_id=?", (self.pid,))
+        self.assertEqual(workspace.bindings()[self.pid]["path"], self.nas)
+        self.assertNotIn("nas-719", workspace.command("admin", "/workspace"))
 
     def test_model_round_trip(self):
         def response(message):

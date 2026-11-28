@@ -236,10 +236,20 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         <button class="btn btn-sm" onclick="loadWorkspaces()">刷新</button>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>项目</th><th>当前绑定</th><th>只读目录</th><th>操作</th></tr></thead>
+        <thead><tr><th>项目</th><th>当前绑定</th><th>NAS 目录路径</th><th>操作</th></tr></thead>
         <tbody id="workspace-rows"></tbody>
       </table></div>
       <p id="workspace-result" role="status" style="margin:8px 0;color:var(--muted)"></p>
+      <dialog id="nas-picker" style="margin:auto;border:1px solid var(--border);border-radius:8px;padding:16px;width:min(560px,94vw)">
+        <h3>选择 NAS 目录</h3>
+        <p id="nas-location" style="overflow-wrap:anywhere;margin:12px 0"></p>
+        <div id="nas-folders" style="display:grid;gap:4px;max-height:40vh;overflow:auto"></div>
+        <div class="toolbar" style="margin-top:12px">
+          <button type="button" class="btn" id="nas-parent">上一级</button>
+          <button type="button" class="btn btn-primary" id="nas-choose">选择此目录</button>
+          <button type="button" class="btn" onclick="document.getElementById('nas-picker').close()">取消</button>
+        </div>
+      </dialog>
     </section>
     <div id="settings-list"></div>
   </div>
@@ -559,6 +569,43 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();});
 // ── Settings ──────────────────────────────────────────────
 let lastSettings=[];
 
+async function pickNasDirectory(input){
+  const dialog = document.getElementById('nas-picker');
+  const location = document.getElementById('nas-location');
+  const folders = document.getElementById('nas-folders');
+  const choose = document.getElementById('nas-choose');
+  const parent = document.getElementById('nas-parent');
+  let generation = 0;
+  dialog.onclose = () => { generation++; };
+  async function visit(path){
+    const step = ++generation;
+    folders.replaceChildren();
+    choose.disabled = parent.disabled = true;
+    location.textContent = '读取中…';
+    const data = await api('GET','/workspace-directories?path='+encodeURIComponent(path));
+    if(step !== generation || !dialog.open) return;
+    location.textContent = data.path || '可选择的 NAS 目录';
+    parent.disabled = data.parent === null;
+    parent.onclick = () => visit(data.parent);
+    choose.disabled = !data.path;
+    choose.onclick = () => {
+      input.value = data.path;
+      input.dispatchEvent(new Event('input'));
+      dialog.close();
+    };
+    for(const child of data.directories){
+      const button = document.createElement('button');
+      button.className = 'btn';
+      button.textContent = data.path ? child.slice(data.path.length+1) : child;
+      button.onclick = () => visit(child);
+      folders.append(button);
+    }
+    if(!data.directories.length) folders.textContent = data.path ? '没有可浏览的子目录' : '尚未开放 NAS 目录';
+  }
+  dialog.showModal();
+  await visit('');
+}
+
 async function loadWorkspaces(){
   const data = await api('GET','/workspaces');
   const tbody = document.getElementById('workspace-rows');
@@ -566,35 +613,40 @@ async function loadWorkspaces(){
   for(const project of data.projects){
     const row = tbody.insertRow();
     row.insertCell().textContent = project.name;
-    const activeRoot = data.roots.find(root => root.alias === project.alias);
-    row.insertCell().textContent = project.alias
-      ? project.alias+' · '+(activeRoot?.status || '配置已移除') : '未绑定';
-    const select = document.createElement('select');
-    select.setAttribute('aria-label',project.name+' 的目录');
-    select.add(new Option('解除绑定',''));
-    for(const root of data.roots){
-      const option = new Option(root.alias+' · '+root.status+' · '+root.files.length+' 份资料',root.alias);
-      option.disabled = root.status !== '可读';
-      option.title = root.files.join('\n');
-      select.add(option);
-    }
-    select.value = project.alias;
-    row.insertCell().append(select);
+    row.insertCell().textContent = project.path ? project.path+' · '+project.status : project.status;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.setAttribute('aria-label',project.name+' 的 NAS 路径');
+    input.placeholder = '粘贴 NAS 绝对路径';
+    input.value = project.path || '';
+    input.style.cssText = 'max-width:100%;width:26em;padding:6px;border:1px solid var(--border);border-radius:4px';
+    const browse = document.createElement('button');
+    browse.className = 'btn btn-sm';
+    browse.textContent = '浏览…';
+    browse.onclick = () => pickNasDirectory(input);
+    row.insertCell().append(input,browse);
     const button = document.createElement('button');
     button.className = 'btn btn-sm';
     button.textContent = '保存';
     button.disabled = true;
-    select.onchange = () => { button.disabled = select.value === project.alias; };
-    if(project.alias && !activeRoot) button.disabled = false;
-    button.onclick = async () => {
-      button.disabled = true;
+    input.oninput = () => { button.disabled = !input.value.trim() || input.value === project.path; };
+    const remove = document.createElement('button');
+    remove.className = 'btn btn-sm';
+    remove.textContent = '解除绑定';
+    remove.disabled = project.status === '未绑定';
+    async function save(path){
+      button.disabled = remove.disabled = true;
       try {
-        const result = await api('PUT','/workspaces/'+project.id,{alias:select.value || null});
+        const result = await api('PUT','/workspaces/'+project.id,{path});
         document.getElementById('workspace-result').textContent = result.message;
         await loadWorkspaces();
-      } finally { if (button.isConnected) button.disabled = false; }
-    };
-    row.insertCell().append(button);
+      } finally {
+        if(button.isConnected){ input.oninput(); remove.disabled = project.status === '未绑定'; }
+      }
+    }
+    button.onclick = () => save(input.value.trim());
+    remove.onclick = () => save(null);
+    row.insertCell().append(button,remove);
   }
   document.getElementById('workspace-settings').hidden = false;
 }
