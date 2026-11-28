@@ -126,6 +126,77 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(workspace.bindings()[self.pid]["path"], self.nas)
         self.assertNotIn("nas-719", workspace.command("admin", "/workspace"))
 
+    def test_material_search_and_read_scope(self):
+        self.bind()
+        path = "每日/1126/沟通录音.wav"
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).touch()
+        self.assertNotIn(path, workspace.command("pm", "/workspace find 719 1126"))
+        config = workspace.CATALOG.with_name("name-search.json")
+        config.write_text(json.dumps({"719": self.nas}))
+        for hidden in (".git", "@eaDir", "#recycle"):
+            (self.root / hidden).mkdir()
+            (self.root / hidden / "1126.md").touch()
+        if sys.platform.startswith("linux"):
+            (self.root / "1126链接").symlink_to(self.tmp, target_is_directory=True)
+            (self.root / "1126链接.md").symlink_to(config)
+            with self.assertRaises(workspace.WorkspaceError):
+                workspace.command("pm", "/workspace ls 719 1126链接")
+        cmd = workspace.command("pm", "/workspace find 719 1126")
+        self.assertEqual(cmd.splitlines()[1:], ["每日/1126/", path])
+        self.assertIn("沟通录音.wav", workspace.command("pm", "/workspace ls 719 每日/1126"))
+        with self.assertRaisesRegex(workspace.WorkspaceError, "允许读取"):
+            workspace.command("pm", "/workspace read 719 " + path)
+        with self.assertRaisesRegex(workspace.WorkspaceError, "无权"):
+            workspace.command("other-pm", "/workspace find 719 1126")
+        (self.root / "日期/1126.docx").touch()
+        workspace.command("admin", "/workspace bind 719 " + self.nas + "/日期")
+        scoped = workspace.command("pm", "/workspace find 719 1126")
+        self.assertIn("1126.docx", scoped)
+        self.assertNotIn(path, scoped)
+        self.assertIn("没有找到", workspace.command("pm", "/workspace find 719 missing"))
+        with patch.object(workspace, "SEARCH_ENTRIES", 0):
+            self.assertIn("结果不完整", workspace.command("pm", "/workspace find 719 missing"))
+        workspace.command("admin", "/workspace bind other " + self.nas)
+        self.assertNotIn(path, workspace.command("other-pm", "/workspace find other 1126"))
+
+    def test_dated_material_question(self):
+        self.bind()
+        workspace.CATALOG.with_name("name-search.json").write_text(json.dumps({"719": self.nas}))
+        (self.root / "1126").mkdir()
+        (self.root / "1126/会议纪要.md").touch()
+        api = AsyncMock(side_effect=AssertionError("date lookup called external model"))
+        with patch.object(ai_client._client.chat.completions, "create", api):
+            for phrase in ("找一下1126的材料", "11月26日有哪些文件？", "719项目找一下1126的材料"):
+                reply, used = asyncio.run(ai_client.workspace_chat([], {}, "", "super_admin", "admin", phrase))
+                self.assertTrue(used)
+                self.assertIn("1126/会议纪要.md", reply)
+            workspace.command("admin", "/workspace bind other " + self.nas)
+            reply, _ = asyncio.run(ai_client.workspace_chat([], {}, "", "super_admin", "admin", "找一下1126的材料"))
+            self.assertIn("指定项目", reply)
+            self.assertNotIn("会议纪要", reply)
+            api.assert_not_awaited()
+        for question in ("查1126的待办", "把1126的文件删除", "找一下1131的材料", "找一下1126的材料里提到的合同"):
+            self.assertEqual(ai_client._material_date(question), "")
+
+    def test_status_cannot_replace_a_file_search(self):
+        def tool(name, args):
+            return ChatCompletion.model_validate({"id": "t", "object": "chat.completion", "created": 0,
+                "model": "test", "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "tool_calls": [{"id": name, "type": "function", "function": {
+                        "name": name, "arguments": json.dumps(args)}}]}}]})
+        self.bind()
+        workspace.CATALOG.with_name("name-search.json").write_text(json.dumps({"719": self.nas}))
+        (self.root / "沟通-周会.pdf").touch()
+        api = AsyncMock(side_effect=[tool("workspace_status", {"project": ""}),
+                                     tool("find_files", {"project": "", "query": "周会"})])
+        with patch.object(ai_client._client.chat.completions, "create", api):
+            reply, used = asyncio.run(ai_client.workspace_chat([], {}, "", "pm", "pm", "帮我找周会文件"))
+        self.assertTrue(used)
+        self.assertIn("沟通-周会.pdf", reply)
+        self.assertNotIn("绑定更新时间", reply)
+        self.assertNotIn("沟通-周会.pdf", str(api.await_args_list))
+
     def test_model_round_trip(self):
         def response(message):
             return ChatCompletion.model_validate({"id": "fixture", "object": "chat.completion", "created": 0,

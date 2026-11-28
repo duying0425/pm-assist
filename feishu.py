@@ -319,6 +319,10 @@ def build_thinking_card() -> dict:
     return build_md_card("⏳ 思考中...")
 
 
+def build_file_list_card(text: str) -> dict:
+    return _card([{"tag": "div", "text": {"tag": "plain_text", "content": text}}], forward=False)
+
+
 def card_skipped_response() -> dict:
     """通用跳过/错误响应（用于澄清回调等兜底场景）。"""
     return _resp("info", "已跳过", [_md("⏭ 已跳过。")])

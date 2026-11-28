@@ -1990,8 +1990,8 @@ async def _build_reference_context(message: dict) -> str:
         return "【被引用消息】\n（无法读取被引用消息内容）"
 
     quoted_text = _extract_message_text(quoted)
-    if workspace.LOCAL_EXCERPT in quoted_text:
-        return "【引用的工作区摘录仅限本地读取】"
+    if any(marker in quoted_text for marker in (workspace.LOCAL_EXCERPT, workspace.LOCAL_NAMES)):
+        return "【引用的工作区资料仅限本地查看】"
     if not quoted_text:
         quoted_text = f"（{_message_type(quoted) or 'unknown'} 消息，暂不支持提取正文或正文为空）"
     if len(quoted_text) > 4000:
@@ -2104,9 +2104,11 @@ async def _handle_message(event: dict):
             reply = "请在与机器人的私聊中使用 /workspace。"
         else:
             try:
-                reply = workspace.command(sender_open_id, text)
+                reply = await asyncio.to_thread(workspace.command, sender_open_id, text)
             except workspace.WorkspaceError as exc:
                 reply = str(exc)
+        if reply.startswith(workspace.LOCAL_NAMES):
+            reply = feishu.build_file_list_card(reply)
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
@@ -2325,7 +2327,7 @@ async def _handle_message(event: dict):
 
 
 async def _deliver_chat_reply(chat_id: str, msg_id: str, text: str):
-    card = feishu.build_md_card(text)
+    card = feishu.build_file_list_card(text) if text.startswith(workspace.LOCAL_NAMES) else feishu.build_md_card(text)
     if msg_id and await feishu.update_message_card(msg_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET):
         return
     await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)

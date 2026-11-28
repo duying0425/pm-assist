@@ -1,6 +1,8 @@
 """Project-scoped NAS reads shared by the Feishu bot and administration UI."""
 import codecs
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import heapq
 import io
 import json
 import os
@@ -8,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import stat
+import time
 
 import db
 
@@ -16,9 +19,13 @@ CATALOG = Path("/etc/pm-assist-workspaces/roots.json")
 NAS_FILESYSTEM = Path("/")
 NODE = "nas"
 LOCAL_EXCERPT = "【项目文件本地摘录】"
+LOCAL_NAMES = "【项目目录检索】"
+SEARCH_ENTRIES = 50000
+SEARCH_SECONDS = 8
+DISPLAY_LIMIT = 40
 USAGE = (
     "/workspace bind 项目 NAS绝对路径\n/workspace unbind 项目\n/workspace ls 项目 .\n"
-    "/workspace find 项目 文件名\n/workspace read 项目 相对路径\n"
+    "/workspace find 项目 文件名或目录名关键词\n/workspace read 项目 相对路径\n"
     "/workspace status 项目\n/workspace fields 项目\n/workspace todo 项目 ID"
 )
 FIELD_LABELS = {
@@ -111,6 +118,25 @@ def directory_state(directory, root):
     return "可读"
 
 
+@contextmanager
+def directory_entries(path):
+    fd = None
+    try:
+        if path.resolve(strict=True) != path:
+            raise WorkspaceError("目录位置已变化或含有链接。")
+        if os.scandir in os.supports_fd:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if os.readlink(f"/proc/self/fd/{fd}") != str(path):
+                raise WorkspaceError("目录位置已变化，请刷新。")
+        with os.scandir(fd if fd is not None else path) as entries:
+            yield entries
+    except (OSError, RuntimeError) as exc:
+        raise WorkspaceError("无法列出所选目录。") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def browse(directory=None):
     roots = catalog()
     if not directory:
@@ -120,23 +146,10 @@ def browse(directory=None):
     state = directory_state(directory, root)
     if state != "可读":
         raise WorkspaceError(f"所选目录当前{state}。")
-    path = NAS_FILESYSTEM / directory[1:]
-    # On the NAS enumerate the verified open directory, even if it is renamed concurrently.
-    fd = None
-    try:
-        if os.scandir in os.supports_fd:
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            if os.readlink(f"/proc/self/fd/{fd}") != str(path):
-                raise WorkspaceError("目录位置已变化，请刷新。")
-        with os.scandir(fd if fd is not None else path) as entries:
-            children = sorted(directory + "/" + e.name for e in entries
-                              if e.is_dir(follow_symlinks=False) and e.name not in ("@eaDir", "#recycle")
-                              and not e.name.startswith("."))
-    except OSError as exc:
-        raise WorkspaceError("无法列出所选目录。") from exc
-    finally:
-        if fd is not None:
-            os.close(fd)
+    with directory_entries(NAS_FILESYSTEM / directory[1:]) as entries:
+        children = sorted(directory + "/" + e.name for e in entries
+                          if e.is_dir(follow_symlinks=False) and e.name not in ("@eaDir", "#recycle")
+                          and not e.name.startswith("."))
     return {"path": directory, "parent": str(PurePosixPath(directory).parent) if relative else "",
             "directories": children}
 
@@ -249,6 +262,90 @@ def file_access(root, relative, *, excerpt=False):
         raise WorkspaceError("文件无法作为普通 UTF-8 文档读取。") from exc
 
 
+def visible_name(name):
+    return (not name.startswith(".") and name not in ("@eaDir", "@tmp", "#recycle", "#snapshot")
+            and all(ch.isprintable() for ch in name))
+
+
+def searches_bound_directory(project, directory):
+    try:
+        config = json.loads(CATALOG.with_name("name-search.json").read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError
+        if project not in config:
+            return False
+        approved = nas_path(config[project])
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise WorkspaceError("工作区名称检索配置无效。") from exc
+    if directory == approved:
+        return True
+    return directory.startswith(approved + "/") and all(
+        visible_name(part) for part in directory[len(approved)+1:].split("/"))
+
+
+def search_names(root, project, operation, argument):
+    listing = operation == "ls"
+    folder = safe_relative(argument or ".", directory=True) if listing else "."
+    if folder != "." and not all(visible_name(part) for part in folder.split("/")):
+        raise WorkspaceError("该目录不在名称检索范围内。")
+    key = argument.strip().casefold()
+    if not listing and (not key or len(key) > 256):
+        raise WorkspaceError("请输入 1 至 256 字的文件名或目录名关键词。")
+    start = "" if folder == "." else folder
+    queue = [(0, 0, start)]
+    results = []
+    visited = 0
+    partial = False
+    limited = False
+    deadline = time.monotonic() + SEARCH_SECONDS
+    while queue and not limited:
+        _, depth, parent = heapq.heappop(queue)
+        try:
+            with directory_entries(root / parent) as entries:
+                for entry in entries:
+                    visited += 1
+                    if visited > SEARCH_ENTRIES or time.monotonic() >= deadline:
+                        limited = True
+                        break
+                    if not visible_name(entry.name):
+                        continue
+                    directory = entry.is_dir(follow_symlinks=False)
+                    if not directory and not entry.is_file(follow_symlinks=False):
+                        continue
+                    relative = parent + "/" + entry.name if parent else entry.name
+                    match = key in relative.casefold()
+                    if listing or match:
+                        results.append((entry.name if listing else relative) + ("/" if directory else ""))
+                        if len(results) > DISPLAY_LIMIT:
+                            limited = True
+                            break
+                    if directory and not listing:
+                        # Search matching folders first, then other folders by depth.
+                        heapq.heappush(queue, (0 if match else 1, depth + 1, relative))
+        except WorkspaceError:
+            if parent == start:
+                raise
+            partial = True
+        if queue and time.monotonic() >= deadline:
+            limited = True
+    title = f"{project} · 目录 {folder}" if listing else f"{project} · 搜索「{argument.strip()}」"
+    lines = [LOCAL_NAMES + title]
+    length = 0
+    for item in sorted(results)[:DISPLAY_LIMIT]:
+        if length + len(item) > 6500:
+            limited = True
+            break
+        lines.append(item)
+        length += len(item) + 1
+    if not results:
+        lines.append("已检查的范围内没有匹配项。" if limited or partial else "没有找到可见的匹配项。")
+    if limited or partial:
+        lines.append("结果不完整。可指定更具体的关键词，或用 /workspace ls 查看具体子目录。")
+    return "\n".join(lines)
+
+
 def query(user, operation, project_name, argument=""):
     project = project_for(user, project_name)
     if operation == "fields":
@@ -280,10 +377,13 @@ def query(user, operation, project_name, argument=""):
     files = [f[len(prefix):] for f in roots[published] if f.startswith(prefix)]
     root = NAS_FILESYSTEM / directory[1:]
     state = directory_state(directory, published)
+    name_search = operation in ("status", "ls", "find") and searches_bound_directory(project["name"], directory)
     if operation == "status":
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         lines = [f"{project['name']} · NAS · {directory}（{state}）", f"允许读取 {len(files)} 份 Markdown",
                  f"绑定更新时间 {binding['updated_at']} UTC · 本次检查 {now}"]
+        if name_search:
+            lines.insert(1, "可按文件名和目录名搜索整个绑定目录")
         if state == "可读":
             for path in files[:40]:
                 try:
@@ -299,6 +399,8 @@ def query(user, operation, project_name, argument=""):
         if relative not in files:
             raise WorkspaceError("该文件超出允许读取的资料范围。")
         return file_access(root, relative, excerpt=True)
+    if name_search:
+        return search_names(root, project["name"], operation, argument)
     if operation == "ls":
         folder = safe_relative(argument or ".", directory=True)
         prefix = "" if folder == "." else folder + "/"

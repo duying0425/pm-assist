@@ -181,7 +181,9 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
 业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取开放的 NAS 绝对目录和允许读取的 Markdown 相对路径，格式见[配置样例](deploy/workspace-roots.example.json)。将每个开放目录按 NAS 上的原路径只读挂载到容器中。更新资料清单后，下次查询生效。
 
-管理员在飞书私聊发送 `/workspace` 查看可用范围，用 `/workspace bind <项目名> <NAS绝对路径>` 绑定根目录或其中的子目录。Web 后台「配置 → 项目工作区」可粘贴路径或点击「浏览…」选择文件夹，保存后与飞书共用。项目经理可查询自己项目，管理员可指定项目。私聊支持 `ls`、`find`、`read`、`status`、`fields` 和 `todo`。文件名可以交给模型检索，文件正文通过本地摘录返回给调用人。
+管理员在飞书私聊发送 `/workspace` 查看可用范围，用 `/workspace bind <项目名> <NAS绝对路径>` 绑定根目录或其中的子目录。Web 后台「配置 → 项目工作区」可粘贴路径或点击「浏览…」选择文件夹，保存后与飞书共用。项目经理可查询自己项目，管理员可指定项目。私聊支持 `ls`、`find`、`read`、`status`、`fields` 和 `todo`。
+
+默认按 `roots.json` 的资料清单列目录和查找。要为项目开放实际文件名和目录名，在同目录的 `name-search.json` 配置项目名及授权路径，例如 `{"719":"/volume2/projects/719"}`。检索以项目当前绑定路径为起点，绑定子目录时只查该子目录。输入「找一下1126的材料」或 `/workspace find 719 1126` 可查到日期目录和其中的文件。实际目录结果在 NAS 本地生成，直接显示在私聊中。正文摘录权限由原有 Markdown 清单控制。
 
 ---
 
