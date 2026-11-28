@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import re
 
 from openai import AsyncOpenAI
 import db as _db
@@ -187,7 +188,12 @@ def _workspace_specs():
     return specs
 
 
-async def workspace_chat(history, context, sender_info, role, open_id):
+async def workspace_chat(history, context, sender_info, role, open_id, question=""):
+    user = workspace.actor(open_id)
+    candidates = [p["name"] for p in _db.list_projects()] if role == "super_admin" else [user["project"]]
+    named = [name for name in candidates if name and re.search(
+        r"(?<![a-zA-Z0-9])" + re.escape(name) + r"(?![a-zA-Z0-9])", question)]
+    selected = named[0] if len(named) == 1 else ""
     system = _build_system(context, sender_info, role) + (
         "\n用户询问工作区配置、文件或数据库字段时，请调用相应的只读工具。"
         "引用实际查到的项目相对路径，如实报告空结果和错误。"
@@ -197,12 +203,18 @@ async def workspace_chat(history, context, sender_info, role, open_id):
     options = dict(model=_model(), max_tokens=_chat_max_tokens(), timeout=_chat_timeout())
     specs = _workspace_specs()
     used = False
+    found = []
+    if selected:
+        messages[0]["content"] += f"\n用户本条消息指定的项目是 {selected}。"
     for _ in range(4):
         response = await _client.chat.completions.create(messages=messages, tools=specs, **options)
         reply = response.choices[0].message
         calls = reply.tool_calls or []
         if not calls:
-            return reply.content or "未得到可显示的回复。", used
+            answer = reply.content or "未得到可显示的回复。"
+            if found and any(result not in answer for result in found):
+                answer = "\n\n".join(found)
+            return answer, used
         used = True
         if len(calls) > 6:
             return "查询项过多，请缩小范围，或使用 /workspace。", True
@@ -218,7 +230,10 @@ async def workspace_chat(history, context, sender_info, role, open_id):
                 ):
                     raise ValueError
                 user = workspace.actor(open_id)
-                result = workspace.query(user, op, args["project"], args[key] if key else "")
+                project = selected or args["project"]
+                result = workspace.query(user, op, project, args[key] if key else "")
+                if op in ("ls", "find") and result not in found:
+                    found.append(result)
                 if op in ("read", "todo"):
                     # These values go directly to the authorized private chat.
                     return result, True
@@ -227,7 +242,7 @@ async def workspace_chat(history, context, sender_info, role, open_id):
             except (ValueError, KeyError):
                 result = "工具名或参数无效。"
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
-    return "已达到本次查询轮数上限。请缩小范围，或使用 /workspace 直接查询。", True
+    return "\n\n".join(found) or "已达到本次查询轮数上限。请缩小范围，或使用 /workspace 直接查询。", True
 
 
 

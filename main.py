@@ -2265,7 +2265,7 @@ async def _handle_message(event: dict):
         timeout = float(db.get_setting("chat_timeout", "90"))
         if chat_type == "p2p" and user_role in ("pm", "super_admin") and workspace.CATALOG.is_file():
             reply, used_workspace = await asyncio.wait_for(
-                ai_client.workspace_chat(history, context, sender_info_str, user_role, sender_open_id), timeout)
+                ai_client.workspace_chat(history, context, sender_info_str, user_role, sender_open_id, text), timeout)
         else:
             reply = await asyncio.wait_for(
                 ai_client.chat(history, context, sender_info=sender_info_str, role=user_role), timeout)

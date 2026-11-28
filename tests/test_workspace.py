@@ -110,3 +110,19 @@ class WorkspaceTests(unittest.TestCase):
         result = api.await_args_list[-1].kwargs["messages"][-1]
         self.assertEqual(result["tool_call_id"], "call1")
         self.assertIn("due_date", result["content"])
+
+    def test_search_keeps_verified_filename(self):
+        def choice(message):
+            return ChatCompletion.model_validate({"id":"x", "object":"chat.completion", "created":0,
+                "model":"fake", "choices":[{"index":0, "finish_reason":"stop", "message":message}]})
+        tool = {"id":"call", "type":"function", "function":{"name":"find_files",
+                "arguments":'{"project":"","query":"sample"}'}}
+        api = AsyncMock(side_effect=[choice({"role":"assistant","tool_calls":[tool]}),
+                                     choice({"role":"assistant","content":"已找到。"})])
+        with patch.object(ai_client._client.chat.completions, "create", api), \
+                patch.object(workspace, "query", return_value="日期/sample-719.md") as lookup:
+            reply, used = asyncio.run(ai_client.workspace_chat([], {}, "", "super_admin", "admin",
+                                                               "请帮我找719项目里文件名含 sample 的资料"))
+        self.assertTrue(used)
+        self.assertEqual(lookup.call_args.args[2], "719")
+        self.assertIn("日期/sample-719.md", reply)
