@@ -177,6 +177,12 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 * 📜 **[版本变更履历](file:///C:/Users/duyin/Desktop/pm-assist/CHANGELOG.md)**：追踪自项目启动以来的所有特性升级、Bug 修复和部署履历。
 * **项目自动化** · [总体方案](docs/项目自动化/总体方案.md) · [实施与验收计划](docs/项目自动化/实施与验收计划.md)
 
+### NAS 项目工作区
+
+业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取目录代号和允许读取的 Markdown 相对路径，格式见[配置样例](deploy/workspace-roots.example.json)。每个项目根只读挂载到 `/workspaces/<目录代号>`。更新配置目录中的清单后，下次查询生效。
+
+管理员在飞书私聊发送 `/workspace` 查看可用目录，发送 `/workspace bind 719 nas-719` 建立项目绑定，也可在 Web 后台「配置 → 项目工作区」保存或解除绑定。项目经理可查询自己项目，管理员可指定项目。私聊支持 `ls`、`find`、`read`、`status`、`fields` 和 `todo`。文件名可以交给模型检索，文件正文通过本地摘录返回给调用人。
+
 ---
 
 *如有任何问题或需要新增特性支持，请联系管理员：杜莹芳。*

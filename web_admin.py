@@ -13,6 +13,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import db
+import workspace
+from pydantic import BaseModel
 from config import ADMIN_REDIRECT_URI, AI_MODEL, FEISHU_APP_ID, FEISHU_APP_SECRET, MAX_HISTORY, SESSION_SECRET
 
 router = APIRouter(prefix="/admin")
@@ -303,6 +305,35 @@ def api_update_setting(key: str, data: dict, session: dict = Depends(require_sup
 
 
 # ── Projects ─────────────────────────────────────────────────
+
+class WorkspaceSelection(BaseModel):
+    alias: str | None
+
+
+def workspace_admin(session: dict = Depends(require_super_admin)):
+    user = db.get_user(session["open_id"]) or {}
+    if user.get("status") != "active" or user.get("role") != "super_admin":
+        raise HTTPException(status_code=403, detail="需要已启用的管理员账号")
+    return user
+
+
+@router.get("/api/workspaces")
+def api_workspaces(user: dict = Depends(workspace_admin)):
+    try:
+        return workspace.overview(user)
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.put("/api/workspaces/{project_id}")
+def api_set_workspace(project_id: int, data: WorkspaceSelection, user: dict = Depends(workspace_admin)):
+    project = db.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    try:
+        return {"message": workspace.set_binding(user, project["name"], data.alias)}
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.get("/api/projects")
 def api_list_projects(session: dict = Depends(require_auth)):

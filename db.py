@@ -158,6 +158,13 @@ def init_db():
                 value       TEXT    NOT NULL DEFAULT '',
                 updated_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
             );
+            CREATE TABLE IF NOT EXISTS project_workspaces (
+                project_id INTEGER NOT NULL REFERENCES projects(id),
+                node TEXT NOT NULL,
+                root_alias TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (project_id, node)
+            );
             CREATE TABLE IF NOT EXISTS user_chat_ids (
                 open_id TEXT NOT NULL,
                 chat_id TEXT NOT NULL,

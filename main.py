@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 import ai_client
 import db
 import feishu
+import workspace
 from web_admin import router as admin_router
 from config import (
     ADMIN_OPEN_IDS,
@@ -1989,6 +1990,8 @@ async def _build_reference_context(message: dict) -> str:
         return "【被引用消息】\n（无法读取被引用消息内容）"
 
     quoted_text = _extract_message_text(quoted)
+    if workspace.LOCAL_EXCERPT in quoted_text:
+        return "【引用的工作区摘录仅限本地读取】"
     if not quoted_text:
         quoted_text = f"（{_message_type(quoted) or 'unknown'} 消息，暂不支持提取正文或正文为空）"
     if len(quoted_text) > 4000:
@@ -2094,6 +2097,17 @@ async def _handle_message(event: dict):
         else:
             msg = "你尚未注册，请发送 /start 开始注册。"
         await feishu.send_reply(chat_id, msg, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return
+
+    if text.split(maxsplit=1)[:1] == ["/workspace"]:
+        if chat_type != "p2p":
+            reply = "请在与机器人的私聊中使用 /workspace。"
+        else:
+            try:
+                reply = workspace.command(sender_open_id, text)
+            except workspace.WorkspaceError as exc:
+                reply = str(exc)
+        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
     # 确定本次对话所属项目
@@ -2246,18 +2260,26 @@ async def _handle_message(event: dict):
     except Exception:
         log.warning("failed to send thinking indicator for chat_id=%s", chat_id)
 
+    used_workspace = False
     try:
-        reply = await asyncio.wait_for(
-            ai_client.chat(history, context,
-                               sender_info=sender_info_str, role=user_role),
-            timeout=float(db.get_setting("chat_timeout", "90")),
-        )
+        timeout = float(db.get_setting("chat_timeout", "90"))
+        if chat_type == "p2p" and user_role in ("pm", "super_admin") and workspace.CATALOG.is_file():
+            reply, used_workspace = await asyncio.wait_for(
+                ai_client.workspace_chat(history, context, sender_info_str, user_role, sender_open_id), timeout)
+        else:
+            reply = await asyncio.wait_for(
+                ai_client.chat(history, context, sender_info=sender_info_str, role=user_role), timeout)
     except asyncio.TimeoutError:
         reply = "AI 响应超时，请稍后重试。"
         log.warning("AI chat timeout chat_id=%s", chat_id)
     except Exception:
         reply = "AI 响应出错，请稍后重试。"
         log.exception("AI chat error chat_id=%s", chat_id)
+
+    if used_workspace:
+        # File excerpts stay out of shared AI history and the suggestion/write pipeline.
+        await _deliver_chat_reply(chat_id, msg_id, reply)
+        return
 
     # 检查 AI 是否附带了澄清问题和建议
     clarify_data = _extract_clarify(reply)
@@ -2280,15 +2302,7 @@ async def _handle_message(event: dict):
     will_send_card = bool(suggestions) and user_role in ("pm", "super_admin")
     display_reply = _sanitize_ai_execution_claims(clean_reply, will_send_card=will_send_card)
 
-    # 用实际回复卡片原地更新占位消息
-    reply_card = feishu.build_md_card(display_reply)
-    if msg_id:
-        updated = await feishu.update_message_card(msg_id, reply_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        if not updated:
-            log.warning("update card failed, sending new card chat_id=%s msg_id=%s", chat_id, msg_id)
-            await feishu.send_reply(chat_id, reply_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-    else:
-        await feishu.send_reply(chat_id, reply_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
+    await _deliver_chat_reply(chat_id, msg_id, display_reply)
 
     # 发送 AI 建议确认卡片（PM / 管理员）
     if suggestions and user_role in ("pm", "super_admin"):
@@ -2308,6 +2322,13 @@ async def _handle_message(event: dict):
             )
             await feishu.send_reply(chat_id, clarify_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
             log.info("clarify card sent chat_id=%s question=%r", chat_id, question[:60])
+
+
+async def _deliver_chat_reply(chat_id: str, msg_id: str, text: str):
+    card = feishu.build_md_card(text)
+    if msg_id and await feishu.update_message_card(msg_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET):
+        return
+    await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
 
 def _register_text() -> str:
@@ -3625,6 +3646,7 @@ def _help_text(role: str = "unknown") -> str:
 
     pm_section = (
         "\nPM / 管理员可用：\n"
+        "  /workspace               私聊查询工作区、查找和读取项目文件\n"
         "  /note [内容]             快速记录笔记到知识库\n"
         "  /risk list [open|all]    查看风险/问题列表\n"
         "  /risk show [ID]          查看风险详情（含正文和关联待办）\n"
