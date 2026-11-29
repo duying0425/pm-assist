@@ -321,7 +321,9 @@ async def _work_with_document(user, project, path, directory, question, *, chat_
     requested = set(re.findall(r"`([^`\n]+\.[A-Za-z0-9]{1,10})`", question)) if not job else set()
     attempted = set()
     note, exchanges = "", []
-    used_ledger = bool(continuation and any(m.get("role") == "tool" for m in continuation[0]))
+    used_ledger = bool(continuation and any(
+        c["function"]["name"] == "lookup_project_context"
+        for m in continuation[0] for c in m.get("tool_calls", [])))
     previews = {}
 
     def check_access():
@@ -619,7 +621,8 @@ async def workspace_chat(history, context, sender_info, role, open_id, question=
                 has_focus = True
                 messages[0]["content"] += (
                     "这个私聊正在讨论一份已选文件。根据用户本轮意图选择工具。"
-                    "继续追问、改写或询问个人行动时调用 read_document，服务端会提供讨论笔记和原文。"
+                    "继续追问、回到前面的问题、询问个人行动时，直接调用 read_document，path 传空字符串。"
+                    "该调用能读取原文并获得该文件的近期问答和笔记，无需根据猜测的文件名重新搜索。"
                     "独立于这份文件的一般问题可用 reply_without_file 直接作答。询问其他资料时使用相应工具。")
                 specs.append({"type": "function", "function": {"name": "reply_without_file",
                     "description": "本轮问题独立于已选文件和文件讨论时，给出一般对话答复。",

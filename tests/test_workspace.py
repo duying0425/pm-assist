@@ -131,6 +131,22 @@ class WorkspaceTests(unittest.TestCase):
         db.clear_history("chat")
         self.assertEqual(cmd("jobs 719"), "暂无任务。")
 
+    def test_repeat_lookup_keeps_same_source_and_clear_wins(self):
+        self.enable_reader()
+        actor = workspace.actor("pm")
+        workspace.command("pm", "/workspace find 719 README", "chat")
+        previous = workspace.selection(actor, "chat")
+        workspace.update_selection(actor, "chat", previous, path="README.md", note="讨论进度")
+        workspace.command("pm", "/workspace find 719 README", "chat")
+        self.assertEqual(workspace.selection(actor, "chat").context["note"], "讨论进度")
+        scan = workspace.search_names
+        def clear_during_scan(*args):
+            db.clear_history("chat")
+            return scan(*args)
+        with patch.object(workspace, "search_names", clear_during_scan):
+            workspace.command("pm", "/workspace find 719 README", "chat")
+        self.assertIsNone(workspace.selection(actor, "chat"))
+
     def test_binding_shared_and_persistent(self):
         url = f"/admin/api/workspaces/{self.pid}"
         self.assertEqual(self.client.get("/admin/api/workspaces").status_code, 401)

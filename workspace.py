@@ -412,13 +412,28 @@ def search_names(root, project, operation, argument):
     return "\n".join(lines), files, limited or partial
 
 
-def _remember(chat_id, user, project_id, directory, files, incomplete=False):
-    if chat_id:
-        with db.get_conn() as conn:
-            conn.execute("INSERT OR REPLACE INTO workspace_selections "
-                         "(chat_id,open_id,project_id,directory,files,incomplete,context) VALUES (?,?,?,?,?,?,?)",
-                         (chat_id, user["open_id"], project_id, directory, json.dumps(files), incomplete,
-                          json.dumps({"turn": uuid4().hex})))
+def _start_search(chat, user, project_id, directory):
+    marker = json.dumps({"turn": uuid4().hex})
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT context FROM workspace_selections WHERE chat_id=? AND open_id=?"
+                           " AND project_id=? AND directory=?", (chat, user["open_id"], project_id, directory)).fetchone()
+        conn.execute("INSERT OR REPLACE INTO workspace_selections "
+                     "(chat_id,open_id,project_id,directory,files,incomplete,context) VALUES (?,?,?,?,'[]',0,?)",
+                     (chat, user["open_id"], project_id, directory, marker))
+    return marker, json.loads(row["context"]) if row else {}
+
+
+def _remember(chat_id, user, search, files, incomplete=False):
+    if not search:
+        return
+    marker, prior = search
+    state = prior.copy() if files == [prior.get("path")] else {}
+    state["turn"] = uuid4().hex
+    with db.get_conn() as conn:
+        conn.execute("UPDATE workspace_selections SET files=?,incomplete=?,context=?"
+                     " WHERE chat_id=? AND open_id=? AND context=?",
+                     (json.dumps(files), incomplete, json.dumps(state), chat_id, user["open_id"], marker))
 
 
 def selection(user, chat_id):
@@ -441,9 +456,6 @@ def update_selection(user, chat_id, selected, **state):
 
 
 def query(user, operation, project_name, argument="", *, chat_id="", expected_directory=None, previous=None):
-    if chat_id and operation in ("find", "ls", "read"):
-        with db.get_conn() as conn:
-            conn.execute("DELETE FROM workspace_selections WHERE chat_id=? AND open_id=?", (chat_id, user["open_id"]))
     project = project_for(user, project_name)
     if operation == "fields":
         with db.get_conn() as conn:
@@ -478,6 +490,7 @@ def query(user, operation, project_name, argument="", *, chat_id="", expected_di
     state = directory_state(directory, published)
     access = directory_access(project["name"], directory)
     whole_directory = access in ("directory_read", "selected_summary")
+    search = _start_search(chat_id, user, project["id"], directory) if chat_id and operation in ("find", "ls", "read") else None
     if operation == "status":
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         scope = "可读取绑定目录内的项目文件" if whole_directory else f"允许读取 {len(files)} 份 Markdown"
@@ -507,14 +520,14 @@ def query(user, operation, project_name, argument="", *, chat_id="", expected_di
                 raise WorkspaceError("该项目仅启用本地读取。可用 /workspace read 查看正文。")
             return file_access(root, relative, excerpt=True, size=MODEL_CHARS, previous=previous)
         part = file_access(root, relative, excerpt=True, page=page)
-        _remember(chat_id, user, project["id"], directory, [relative])
+        _remember(chat_id, user, search, [relative])
         result = f"{LOCAL_EXCERPT}{relative} · 第 {page} 页\n" + (part.text or "（空文档）")
         if part.next_offset is not None:
             result += f"\n\n下一页：/workspace read {shlex.quote(project['name'])} --page {page+1} {relative}"
         return result
     if access and operation in ("ls", "find"):
         message, found, incomplete = search_names(root, project["name"], operation, argument)
-        _remember(chat_id, user, project["id"], directory, found, incomplete)
+        _remember(chat_id, user, search, found, incomplete)
         return message
     if operation == "ls":
         folder = safe_relative(argument or ".", directory=True)
