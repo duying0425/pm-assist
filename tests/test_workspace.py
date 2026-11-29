@@ -293,20 +293,71 @@ class WorkspaceTests(unittest.TestCase):
             found = ask("找一下1126的材料")
             self.assertIn("结果不完整", found)
             self.assertIn(path, found)
-            self.assertIn(workspace.DOCUMENT_ANSWER, ask("找到的这份md说了什么"))
+            self.assertEqual(ask("找到的这份md说了什么"), f"NFS 性能待验证。\n\n{workspace.FILE_SOURCE}{path}")
             self.assertIn("原文仅列为候选", ask("那性能最后定了吗？"))
             first, planner, last = [a.kwargs["messages"] for a in api.await_args_list]
             self.assertEqual(json.loads(first[-1]["content"])["正文"], (self.root / path).read_text(encoding="utf-8"))
             self.assertNotIn("候选协议", str(planner))
-            self.assertIn("上次围绕此版本的问答", json.loads(last[-1]["content"]))
+            self.assertIn("同版文件近期问答", json.loads(last[-1]["content"]))
             (self.root / path).write_text("新版本记录了复测结果。", encoding="utf-8")
             self.assertIn("已复测", ask("找到的这份md说了什么"))
             changed = json.loads(api.await_args.kwargs["messages"][-1]["content"])
-            self.assertNotIn("上次围绕此版本的问答", changed)
+            self.assertNotIn("同版文件近期问答", changed)
             self.assertEqual(changed["正文"], "新版本记录了复测结果。")
             db.clear_history("chat")
             self.assertIn("先在这个私聊", ask("找到的这份md说了什么"))
         self.assertEqual(api.await_count, 4)
+
+    def test_discussion_compaction_and_topic_switch(self):
+        self.bind()
+        workspace.CATALOG.with_name("name-search.json").write_text(json.dumps({
+            "719": {"path": self.nas, "access": "selected_summary"}}))
+        path = "讨论.md"
+        (self.root / path).write_text("00:08 方案仍待验证。", encoding="utf-8")
+        workspace.command("pm", "/workspace read 719 " + path, chat_id="chat")
+        actor = workspace.actor("pm")
+        selected = workspace.selection(actor, "chat")
+        identity = workspace.query(actor, "model_text", "719", path).identity
+        workspace.update_selection(actor, "chat", selected, path=path, identity=identity,
+                                   question="旧版会话的问题", answer="旧版会话的答案")
+        calls = []
+        def response(**kw):
+            last = kw["messages"][-1]["content"]
+            msg = {"role": "assistant", "content": "按原文仍待验证。"}
+            if "tools" in kw:
+                general = "周末" in str(kw["messages"][-1])
+                name = "reply_without_file" if general else "answer_from_selected_file"
+                args = {"answer": "周末可以去散步。"} if general else {"project": "719"}
+                msg["tool_calls"] = [{"id": "pick", "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args)}}]
+            else:
+                data = json.loads(last)
+                calls.append(data)
+                if "较早问答" in data:
+                    msg["content"] = "00:08 当时待验证。"
+            return ChatCompletion.model_validate({"id":"t", "object":"chat.completion", "created":0,
+                "model":"test", "choices":[{"index":0,"finish_reason":"stop","message":msg}]})
+        def ask(q):
+            return asyncio.run(ai_client.workspace_chat([{"role":"user","content":q}], {}, "", "pm", "pm", q, "chat"))
+        with patch.object(ai_client._client.chat.completions, "create", AsyncMock(side_effect=response)):
+            for i in range(5):
+                answer, used = ask(f"第 {i + 1} 轮我该怎么跟进？")
+                self.assertTrue(used)
+                self.assertTrue(answer.endswith(workspace.FILE_SOURCE + path))
+            self.assertEqual(calls[0]["同版文件近期问答"], [["旧版会话的问题", "旧版会话的答案"]])
+            compact = next(c for c in calls if "较早问答" in c)
+            self.assertEqual(compact["较早问答"][0][0], "旧版会话的问题")
+            self.assertEqual(calls[-1]["较早讨论笔记"], "00:08 当时待验证。")
+            self.assertEqual(calls[-1]["正文"], "00:08 方案仍待验证。")
+            count = len(calls)
+            self.assertEqual(ask("周末如何放松？"), ("周末可以去散步。", False))
+            self.assertEqual(len(calls), count)
+            (self.root / path).write_text("新版已有另一结论。", encoding="utf-8")
+            ask("这份材料说了什么")
+            self.assertNotIn("较早讨论笔记", calls[-1])
+            self.assertNotIn("同版文件近期问答", calls[-1])
+            db.clear_history("chat")
+            self.assertIsNone(workspace.selection(actor, "chat"))
 
     def test_document_task_repairs_missing_evidence_and_resumes_choice(self):
         self.bind()
