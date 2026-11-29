@@ -131,6 +131,19 @@ class WorkspaceTests(unittest.TestCase):
         db.clear_history("chat")
         self.assertEqual(cmd("jobs 719"), "暂无任务。")
 
+    def test_named_inputs_must_be_read_before_finishing(self):
+        self.enable_reader()
+        q = "读取 `README.md` 与 `日期/方案.md`，比较两者内容。"
+        api = AsyncMock(side_effect=[self.model_response(text="草率的单文件结论"),
+                                     self.model_response("read_document", {"path":"日期/方案.md"}),
+                                     self.model_response(text="两份均已核对。")])
+        with patch.object(ai_client._client.chat.completions, "create", api):
+            answer, used = asyncio.run(ai_client.workspace_chat([], {}, "", "pm", "pm", q, "chat"))
+        self.assertTrue(used)
+        self.assertNotIn("草率", answer)
+        self.assertTrue(answer.endswith(workspace.FILE_SOURCE + "README.md\n日期/方案.md"))
+        self.assertEqual(json.loads(api.await_args.kwargs["messages"][-1]["content"])["正文"], "sample")
+
     def test_repeat_lookup_keeps_same_source_and_clear_wins(self):
         self.enable_reader()
         actor = workspace.actor("pm")
