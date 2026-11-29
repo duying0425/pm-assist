@@ -179,6 +179,66 @@ class WorkspaceTests(unittest.TestCase):
         for question in ("查1126的待办", "把1126的文件删除", "找一下1131的材料", "找一下1126的材料里提到的合同"):
             self.assertEqual(ai_client._material_date(question), "")
 
+    def test_search_then_read_and_summarize_the_selected_file(self):
+        self.bind()
+        config = workspace.CATALOG.with_name("name-search.json")
+        config.write_text(json.dumps({"719": {"path": self.nas, "access": "selected_summary"}}))
+        folder = self.root / "1126"
+        folder.mkdir()
+        content = "周会沟通。\n" * 700 + "最终约定由甲方周五交付样件。"
+        (folder / "会议记录.txt").write_text(content, encoding="utf-8")
+        (self.root / "无关.txt").write_text("无关文件的正文", encoding="utf-8")
+        api = AsyncMock(return_value=ChatCompletion.model_validate({"id": "summary", "object": "chat.completion",
+            "created": 0, "model": "test", "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "甲方周五交付样件。"}}]}))
+        def ask(q, history=None, chat_id="private"):
+            return asyncio.run(ai_client.workspace_chat(history or [], {}, "", "pm", "pm", q, chat_id))[0]
+        with patch.object(ai_client._client.chat.completions, "create", api):
+            self.assertIn("1126/会议记录.txt", ask("找一下1126的材料"))
+            api.assert_not_awaited()
+            self.assertIn("甲方周五交付", ask("这份材料说了什么"))
+            data = json.loads(api.await_args.kwargs["messages"][-1]["content"])
+            self.assertEqual(data["正文"], content)
+            self.assertEqual(data["文件"], "1126/会议记录.txt")
+            self.assertNotIn("无关文件的正文", str(api.await_args))
+            self.assertEqual(api.await_count, 1)
+            self.assertIn("先在这个私聊", ask("这份材料说了什么", chat_id="other-chat"))
+            db.clear_history("private")
+            self.assertIn("甲方周五交付", ask("这份材料说了什么", [{"role": "user", "content": "找一下1126的材料"}]))
+            (folder / "第二份.txt").touch()
+            ask("找一下1126的材料")
+            self.assertIn("请选择", ask("这份材料说了什么"))
+            self.assertEqual(api.await_count, 2)
+            self.assertIn("甲方周五交付", ask("总结第 1 份"))
+            with patch.object(workspace, "MODEL_CHARS", 2000):
+                ask("总结第 1 份")
+            parts = [json.loads(call.kwargs["messages"][-1]["content"]) for call in api.await_args_list[3:]]
+            self.assertEqual("".join(p["正文"] for p in parts), content)
+            self.assertIn("此前段落的解读", parts[-1])
+            workspace.command("admin", "/workspace bind 719 " + self.nas + "/日期")
+            self.assertIn("先在这个私聊", ask("这份材料说了什么"))
+            self.assertEqual(api.await_count, 3 + len(parts))
+
+    def test_read_all_normal_text_and_model_policy(self):
+        self.bind()
+        workspace.CATALOG.with_name("name-search.json").write_text(json.dumps({
+            "719": {"path": self.nas, "access": "directory_read"}}))
+        content = "段" * workspace.PAGE_CHARS + "后续条款"
+        (self.root / "旧资料").write_bytes(content.encode("utf-16"))
+        self.assertIn("下一页", workspace.command("pm", "/workspace read 719 旧资料"))
+        self.assertIn("后续条款", workspace.command("pm", "/workspace read 719 --page 2 旧资料"))
+        with self.assertRaisesRegex(workspace.WorkspaceError, "本地读取"):
+            workspace.query(workspace.actor("pm"), "model_text", "719", "旧资料")
+        (self.root / "图像.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        with self.assertRaisesRegex(workspace.WorkspaceError, "格式"):
+            workspace.command("pm", "/workspace read 719 图像.png")
+        with self.assertRaises(workspace.WorkspaceError):
+            workspace.command("pm", "/workspace read 719 ../旧资料")
+        if sys.platform.startswith("linux"):
+            (self.root / "链接.txt").symlink_to(workspace.CATALOG)
+            with self.assertRaisesRegex(workspace.WorkspaceError, "链接"):
+                workspace.command("pm", "/workspace read 719 链接.txt")
+
     def test_status_cannot_replace_a_file_search(self):
         def tool(name, args):
             return ChatCompletion.model_validate({"id": "t", "object": "chat.completion", "created": 0,

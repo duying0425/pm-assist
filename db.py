@@ -170,6 +170,11 @@ def init_db():
                 chat_id TEXT NOT NULL,
                 PRIMARY KEY (open_id, chat_id)
             );
+            CREATE TABLE IF NOT EXISTS workspace_selections (
+                chat_id TEXT NOT NULL, open_id TEXT NOT NULL, project_id INTEGER NOT NULL,
+                directory TEXT NOT NULL, files TEXT NOT NULL, incomplete INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, open_id)
+            );
             CREATE INDEX IF NOT EXISTS idx_facts_status_project    ON facts(status, project);
             CREATE INDEX IF NOT EXISTS idx_todos_status_project     ON todos(status, project);
             CREATE INDEX IF NOT EXISTS idx_conversations_chat_id    ON conversations(chat_id);
@@ -307,6 +312,7 @@ def add_message(chat_id: str, role: str, content: str):
 def clear_history(chat_id: str):
     with get_conn() as conn:
         conn.execute("DELETE FROM conversations WHERE chat_id=?", (chat_id,))
+        conn.execute("DELETE FROM workspace_selections WHERE chat_id=?", (chat_id,))
 
 
 def record_user_chat(open_id: str, chat_id: str):

@@ -1,6 +1,7 @@
 """Project-scoped NAS reads shared by the Feishu bot and administration UI."""
 import codecs
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import heapq
 import io
@@ -20,12 +21,15 @@ NAS_FILESYSTEM = Path("/")
 NODE = "nas"
 LOCAL_EXCERPT = "【项目文件本地摘录】"
 LOCAL_NAMES = "【项目目录检索】"
+DOCUMENT_ANSWER = "【项目文件解读】"
+PAGE_CHARS = 3000
+MODEL_CHARS = 48000
 SEARCH_ENTRIES = 50000
 SEARCH_SECONDS = 8
 DISPLAY_LIMIT = 40
 USAGE = (
     "/workspace bind 项目 NAS绝对路径\n/workspace unbind 项目\n/workspace ls 项目 .\n"
-    "/workspace find 项目 文件名或目录名关键词\n/workspace read 项目 相对路径\n"
+    "/workspace find 项目 文件名或目录名关键词\n/workspace read 项目 [--page 页码] 相对路径\n"
     "/workspace status 项目\n/workspace fields 项目\n/workspace todo 项目 ID"
 )
 FIELD_LABELS = {
@@ -38,6 +42,13 @@ FIELD_LABELS = {
 
 class WorkspaceError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class DocumentPage:
+    text: str
+    next_offset: int | None
+    identity: tuple
 
 
 def safe_relative(value, *, directory=False):
@@ -223,35 +234,68 @@ def set_binding(user, project_name, directory):
     with db.get_conn() as conn:
         if directory is None:
             conn.execute("DELETE FROM project_workspaces WHERE project_id=? AND node=?", (project["id"], NODE))
+            conn.execute("DELETE FROM workspace_selections WHERE project_id=?", (project["id"],))
             return f"{project_name} 的 NAS 工作区绑定已解除。"
-        conn.execute("""
+        changed = conn.execute("""
             INSERT INTO project_workspaces(project_id,node,root_alias) VALUES (?,?,?)
             ON CONFLICT(project_id,node) DO UPDATE SET root_alias=excluded.root_alias,
             updated_at=CURRENT_TIMESTAMP WHERE root_alias<>excluded.root_alias
         """, (project["id"], NODE, directory))
+        if changed.rowcount:
+            conn.execute("DELETE FROM workspace_selections WHERE project_id=?", (project["id"],))
     return f"已绑定 {project_name} → {directory}（NAS，只读）。"
 
 
-def file_access(root, relative, *, excerpt=False):
+def _text_encoding(sample):
+    for bom, encoding in ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+                          (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"),
+                          (codecs.BOM_UTF8, "utf-8-sig")):
+        if sample.startswith(bom):
+            return encoding
+    if not sample.startswith((b"%PDF-", b"PK\x03\x04")) and not any(
+            b < 32 and b not in (9, 10, 12, 13) for b in sample):
+        for encoding in ("utf-8", "gb18030"):
+            try:
+                codecs.getincrementaldecoder(encoding)().decode(sample, final=False)
+                return encoding
+            except UnicodeError:
+                continue
+    raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。")
+
+
+def file_access(root, relative, *, excerpt=False, page=1, size=PAGE_CHARS, previous=None):
     """Check the actual open descriptor before reading any bytes on the NAS."""
     path = root / relative
     try:
         if path.resolve(strict=True) != path:
             raise WorkspaceError("资料路径含链接，超出允许范围。")
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_BINARY", 0))
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.readlink(f"/proc/self/fd/{fd}") != str(path):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (
+                    os.name == "posix" and os.readlink(f"/proc/self/fd/{fd}") != str(path)):
                 raise WorkspaceError("资料路径已变化或不是普通文件。")
             if excerpt:
-                data = os.read(fd, 16385)
-                # Drop an incomplete final UTF-8 character at the byte boundary.
-                decoder = codecs.getincrementaldecoder("utf-8-sig")()
-                content = decoder.decode(data[:16384], final=len(data) <= 16384)
-                lines = content.splitlines()[:32]
-                if not lines:
-                    return f"{relative}（空文档）"
-                snippet = "\n".join(lines)[:2400]
-                return f"{LOCAL_EXCERPT}{relative} · 第 1–{len(snippet.splitlines())} 行\n{snippet}"
+                identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+                if previous and identity != previous.identity:
+                    raise WorkspaceError("文件在阅读过程中已更新，请重新打开。")
+                encoding = _text_encoding(os.read(fd, 8192))
+                os.lseek(fd, 0, os.SEEK_SET)
+                with open(fd, encoding=encoding, closefd=False) as stream:
+                    if previous is not None:
+                        stream.seek(previous.next_offset)
+                    for _ in range(page - 1):
+                        if len(stream.read(size)) < size:
+                            raise WorkspaceError("该页超出文件正文范围。")
+                    chunk = stream.read(size)
+                    end = stream.tell()
+                    next_offset = end if stream.read(1) else None
+                if not chunk and page > 1:
+                    raise WorkspaceError("该页超出文件正文范围。")
+                if any(ord(c) < 32 and c not in "\t\r\n\f" for c in chunk):
+                    raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。")
+                return DocumentPage(chunk, next_offset, identity)
         finally:
             os.close(fd)
     except FileNotFoundError as exc:
@@ -259,7 +303,7 @@ def file_access(root, relative, *, excerpt=False):
     except PermissionError as exc:
         raise WorkspaceError("服务账号没有读取权限。") from exc
     except (OSError, UnicodeError, RuntimeError) as exc:
-        raise WorkspaceError("文件无法作为普通 UTF-8 文档读取。") from exc
+        raise WorkspaceError("无法读取该文件的文本正文，请检查文件格式和字符编码。") from exc
 
 
 def visible_name(name):
@@ -267,22 +311,25 @@ def visible_name(name):
             and all(ch.isprintable() for ch in name))
 
 
-def searches_bound_directory(project, directory):
+def directory_access(project, directory):
     try:
         config = json.loads(CATALOG.with_name("name-search.json").read_text(encoding="utf-8"))
         if not isinstance(config, dict):
             raise ValueError
         if project not in config:
-            return False
-        approved = nas_path(config[project])
+            return None
+        entry = config[project]
+        if isinstance(entry, str):
+            approved, access = nas_path(entry), "names"
+        else:
+            if not isinstance(entry, dict) or entry.get("access") not in ("directory_read", "selected_summary"):
+                raise ValueError
+            approved, access = nas_path(entry.get("path")), entry["access"]
     except FileNotFoundError:
-        return False
+        return None
     except (OSError, ValueError) as exc:
         raise WorkspaceError("工作区名称检索配置无效。") from exc
-    if directory == approved:
-        return True
-    return directory.startswith(approved + "/") and all(
-        visible_name(part) for part in directory[len(approved)+1:].split("/"))
+    return access if directory == approved or directory.startswith(approved + "/") else None
 
 
 def search_names(root, project, operation, argument):
@@ -333,20 +380,44 @@ def search_names(root, project, operation, argument):
     title = f"{project} · 目录 {folder}" if listing else f"{project} · 搜索「{argument.strip()}」"
     lines = [LOCAL_NAMES + title]
     length = 0
+    files = []
     for item in sorted(results)[:DISPLAY_LIMIT]:
         if length + len(item) > 6500:
             limited = True
             break
         lines.append(item)
+        if not item.endswith("/"):
+            files.append(start + "/" + item if listing and start else item)
         length += len(item) + 1
     if not results:
         lines.append("已检查的范围内没有匹配项。" if limited or partial else "没有找到可见的匹配项。")
     if limited or partial:
         lines.append("结果不完整。可指定更具体的关键词，或用 /workspace ls 查看具体子目录。")
-    return "\n".join(lines)
+    return "\n".join(lines), files, limited or partial
 
 
-def query(user, operation, project_name, argument=""):
+def _remember(chat_id, user, project_id, directory, files, incomplete=False):
+    if chat_id:
+        with db.get_conn() as conn:
+            conn.execute("INSERT OR REPLACE INTO workspace_selections "
+                         "(chat_id,open_id,project_id,directory,files,incomplete) VALUES (?,?,?,?,?,?)",
+                         (chat_id, user["open_id"], project_id, directory, json.dumps(files), incomplete))
+
+
+def selection(user, chat_id):
+    with db.get_conn() as conn:
+        row = conn.execute("SELECT s.*,p.name FROM workspace_selections s JOIN projects p ON p.id=s.project_id "
+                           "WHERE s.chat_id=? AND s.open_id=?", (chat_id, user["open_id"])).fetchone()
+    if not row:
+        return None
+    project_for(user, row["name"])
+    return row["name"], row["directory"], json.loads(row["files"]), bool(row["incomplete"])
+
+
+def query(user, operation, project_name, argument="", *, chat_id="", expected_directory=None, previous=None):
+    if chat_id and operation in ("find", "ls", "read"):
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM workspace_selections WHERE chat_id=? AND open_id=?", (chat_id, user["open_id"]))
     project = project_for(user, project_name)
     if operation == "fields":
         with db.get_conn() as conn:
@@ -371,20 +442,24 @@ def query(user, operation, project_name, argument=""):
     directory = binding["path"]
     if not directory:
         raise WorkspaceError("原绑定的 NAS 目录已不可用，请管理员重新选择。")
+    if expected_directory is not None and expected_directory != directory:
+        raise WorkspaceError("项目绑定目录已变更，请重新查找文件。")
     roots = catalog()
     published, subdir = locate(directory, roots)
     prefix = subdir + "/" if subdir else ""
     files = [f[len(prefix):] for f in roots[published] if f.startswith(prefix)]
     root = NAS_FILESYSTEM / directory[1:]
     state = directory_state(directory, published)
-    name_search = operation in ("status", "ls", "find") and searches_bound_directory(project["name"], directory)
+    access = directory_access(project["name"], directory)
+    whole_directory = access in ("directory_read", "selected_summary")
     if operation == "status":
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        lines = [f"{project['name']} · NAS · {directory}（{state}）", f"允许读取 {len(files)} 份 Markdown",
+        scope = "可读取绑定目录内的项目文件" if whole_directory else f"允许读取 {len(files)} 份 Markdown"
+        lines = [f"{project['name']} · NAS · {directory}（{state}）", scope,
                  f"绑定更新时间 {binding['updated_at']} UTC · 本次检查 {now}"]
-        if name_search:
+        if access:
             lines.insert(1, "可按文件名和目录名搜索整个绑定目录")
-        if state == "可读":
+        if state == "可读" and not whole_directory:
             for path in files[:40]:
                 try:
                     file_access(root, path)
@@ -394,13 +469,27 @@ def query(user, operation, project_name, argument=""):
         return "\n".join(lines)
     if state != "可读":
         raise WorkspaceError(f"NAS 目录 {directory} 当前{state}。")
-    if operation == "read":
+    if operation in ("read", "model_text"):
+        page = 1
+        if operation == "read" and (m := re.fullmatch(r"--page ([1-9][0-9]{0,8}) (.+)", argument)):
+            page, argument = int(m[1]), m[2]
         relative = safe_relative(argument)
-        if relative not in files:
+        if not whole_directory and relative not in files:
             raise WorkspaceError("该文件超出允许读取的资料范围。")
-        return file_access(root, relative, excerpt=True)
-    if name_search:
-        return search_names(root, project["name"], operation, argument)
+        if operation == "model_text":
+            if access != "selected_summary":
+                raise WorkspaceError("该项目仅启用本地读取。可用 /workspace read 查看正文。")
+            return file_access(root, relative, excerpt=True, size=MODEL_CHARS, previous=previous)
+        part = file_access(root, relative, excerpt=True, page=page)
+        _remember(chat_id, user, project["id"], directory, [relative])
+        result = f"{LOCAL_EXCERPT}{relative} · 第 {page} 页\n" + (part.text or "（空文档）")
+        if part.next_offset is not None:
+            result += f"\n\n下一页：/workspace read {shlex.quote(project['name'])} --page {page+1} {relative}"
+        return result
+    if access and operation in ("ls", "find"):
+        message, found, incomplete = search_names(root, project["name"], operation, argument)
+        _remember(chat_id, user, project["id"], directory, found, incomplete)
+        return message
     if operation == "ls":
         folder = safe_relative(argument or ".", directory=True)
         prefix = "" if folder == "." else folder + "/"
@@ -428,7 +517,7 @@ def query(user, operation, project_name, argument=""):
     return "\n".join([message, *sorted(errors)])
 
 
-def command(open_id, text):
+def command(open_id, text, chat_id=""):
     user = actor(open_id)
     try:
         stream = io.StringIO(text)
@@ -468,5 +557,5 @@ def command(open_id, text):
     if op == "unbind" and not argument:
         return set_binding(user, project, None)
     if op in ("status", "ls", "find", "read", "fields", "todo"):
-        return query(user, op, project, argument)
+        return query(user, op, project, argument, chat_id=chat_id)
     return USAGE
