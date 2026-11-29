@@ -359,6 +359,14 @@ class WorkspaceTests(unittest.TestCase):
             db.clear_history("chat")
             self.assertIsNone(workspace.selection(actor, "chat"))
 
+    def test_unavailable_compactor_keeps_excerpts_and_recent_questions(self):
+        turns = [[f"问题{i}", f"答复{i}"] for i in range(5)]
+        with patch.object(ai_client._client.chat.completions, "create", AsyncMock(side_effect=TimeoutError)):
+            note, recent = asyncio.run(ai_client._fit_discussion("原笔记", turns))
+        self.assertIn("原笔记", note)
+        self.assertIn("答复2", note)
+        self.assertEqual(recent, turns[-2:])
+
     def test_document_task_repairs_missing_evidence_and_resumes_choice(self):
         self.bind()
         workspace.CATALOG.with_name("name-search.json").write_text(
