@@ -131,12 +131,19 @@ class WorkspaceTests(unittest.TestCase):
             cmd("result 719 1", who="admin", chat="chat2")
         with patch.object(ai_client._client.chat.completions, "create", AsyncMock(
                 side_effect=[self.model_response(text="证据甲"), self.model_response(text="证据乙"),
-                             self.model_response(text="两份材料核对完成")])) as api:
+                             self.model_response(text="仅核对了甲"),
+                             self.model_response(text='{"verdict":"revise","reason":"还要根据乙核对结论"}'),
+                             self.model_response(text="两份材料核对完成"),
+                             self.model_response(text='{"verdict":"met","reason":"两份记录均已覆盖"}')])) as api:
             asyncio.run(agent_work.run_next())
             self.assertEqual(api.await_count, 2)
             asyncio.run(agent_work.run_next())
-            reports = json.loads(api.await_args.kwargs["messages"][-1]["content"])["独立核对结果"]
+            checked = json.loads(api.await_args.kwargs["messages"][-1]["content"])
+            reports = checked["独立核对结果"]
             self.assertEqual({r["文件"] for r in reports}, {"README.md", "日期/方案.md"})
+            self.assertEqual(checked["候选答复"], "两份材料核对完成")
+            revision = json.loads(api.await_args_list[-2].kwargs["messages"][-1]["content"])
+            self.assertEqual(revision["独立复核意见"], "还要根据乙核对结论")
         self.assertIn("两份材料核对完成", cmd("result 719 1"))
         (self.root/"日期/方案.md").write_text("已换版", encoding="utf-8")
         with self.assertRaisesRegex(workspace.WorkspaceError, "换版"):
@@ -153,6 +160,20 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(agent_work.claim())
         db.clear_history("chat")
         self.assertEqual(cmd("jobs 719"), "暂无任务。")
+
+    def test_comparison_stops_with_gaps_or_budget(self):
+        reports = [{"文件": "甲.md", "核对结果": "缺交付回执"}, {"文件": "乙.md", "核对结果": "只记录计划"}]
+        with patch.object(agent_work, "team_reports", return_value=reports):
+            for verdict, attempts, expected in [("insufficient", 1, "材料不足"), ("revise", 2, "仍有待核对")]:
+                with self.subTest(verdict=verdict):
+                    api = AsyncMock(side_effect=[self.model_response(text="全都交付了"),
+                        self.model_response(text=json.dumps({"verdict": verdict, "reason": "缺回执"}))] * attempts)
+                    result = asyncio.run(agent_work.review_comparison({"id": 1, "question": "交付了吗？"}, api, {}))
+                    self.assertEqual(api.await_count, attempts * 2)
+                    self.assertIn(expected, result)
+                    self.assertIn("缺回执", result)
+                    self.assertNotIn("全都交付了", result)
+                    self.assertTrue(result.endswith("甲.md\n乙.md"))
 
     def test_named_inputs_must_be_read_before_finishing(self):
         self.enable_reader()
