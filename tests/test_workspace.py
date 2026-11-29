@@ -265,6 +265,86 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("绑定更新时间", reply)
         self.assertNotIn("沟通-周会.pdf", str(api.await_args_list))
 
+    def test_incomplete_search_then_md_answer_and_implicit_followup(self):
+        self.bind()
+        workspace.CATALOG.with_name("name-search.json").write_text(
+            json.dumps({"719": {"path": self.nas, "access": "selected_summary"}}))
+        (self.root / "1126").mkdir()
+        path = "1126/微信记录.md"
+        (self.root / path).write_text("NFS 是候选协议，性能有待验证。", encoding="utf-8")
+        entries = workspace.directory_entries
+        def skip_one(folder):
+            if folder.name == "日期":
+                raise workspace.WorkspaceError("无法列出所选目录。")
+            return entries(folder)
+        def reply(text=None, tool=None):
+            msg = {"role": "assistant", "content": text}
+            if tool:
+                msg["tool_calls"] = [{"id": "ask", "type": "function", "function": {
+                    "name": tool, "arguments": '{"project":"719"}'}}]
+            return ChatCompletion.model_validate({"id": "t", "object": "chat.completion", "created": 0,
+                "model": "test", "choices": [{"index": 0, "finish_reason": "stop", "message": msg}]})
+        api = AsyncMock(side_effect=[reply("NFS 性能待验证。"), reply(tool="answer_from_selected_file"),
+                                     reply("原文仅列为候选。"), reply("已复测。")])
+        def ask(q):
+            return asyncio.run(ai_client.workspace_chat([{"role": "user", "content": q}], {}, "", "pm", "pm", q, "chat"))[0]
+        with patch.object(workspace, "directory_entries", skip_one), patch.object(ai_client._client.chat.completions, "create", api):
+            db.clear_history("chat")
+            found = ask("找一下1126的材料")
+            self.assertIn("结果不完整", found)
+            self.assertIn(path, found)
+            self.assertIn(workspace.DOCUMENT_ANSWER, ask("找到的这份md说了什么"))
+            self.assertIn("原文仅列为候选", ask("那性能最后定了吗？"))
+            first, planner, last = [a.kwargs["messages"] for a in api.await_args_list]
+            self.assertEqual(json.loads(first[-1]["content"])["正文"], (self.root / path).read_text(encoding="utf-8"))
+            self.assertNotIn("候选协议", str(planner))
+            self.assertIn("上次围绕此版本的问答", json.loads(last[-1]["content"]))
+            (self.root / path).write_text("新版本记录了复测结果。", encoding="utf-8")
+            self.assertIn("已复测", ask("找到的这份md说了什么"))
+            changed = json.loads(api.await_args.kwargs["messages"][-1]["content"])
+            self.assertNotIn("上次围绕此版本的问答", changed)
+            self.assertEqual(changed["正文"], "新版本记录了复测结果。")
+            db.clear_history("chat")
+            self.assertIn("先在这个私聊", ask("找到的这份md说了什么"))
+        self.assertEqual(api.await_count, 4)
+
+    def test_document_task_repairs_missing_evidence_and_resumes_choice(self):
+        self.bind()
+        workspace.CATALOG.with_name("name-search.json").write_text(
+            json.dumps({"719": {"path": self.nas, "access": "selected_summary"}}))
+        for name in ("议程甲.md", "议程乙.md"):
+            (self.root / name).write_text(name + "内容", encoding="utf-8")
+        def message(name=None, query=None, content=None):
+            msg = {"role": "assistant", "content": content}
+            if name:
+                args = {"project": "719", "query": query, "goal": "answer"}
+                msg.update(reasoning_content="protocol-field", tool_calls=[{"id": name + query, "type":"function",
+                    "function": {"name":name, "arguments":json.dumps(args)}}])
+            return ChatCompletion.model_validate({"id":"t", "created":0, "model":"test", "object":"chat.completion",
+                "choices":[{"index":0, "finish_reason":"stop","message":msg}]})
+        api = AsyncMock(side_effect=[message(content="猜测的答案"), message("find_files","未命中词"),
+                                     message("find_files","议程"), message(content="来自所选议程的解读")])
+        def ask(q):
+            return asyncio.run(ai_client.workspace_chat([], {}, "", "pm", "pm", q, "chat"))[0]
+        with patch.object(ai_client._client.chat.completions, "create", api):
+            options = ask("找出议程文件并总结要点")
+            self.assertIn("请选择", options)
+            self.assertNotIn("猜测的答案", options)
+            second_file = options.split("2. ")[1].splitlines()[0]
+            answer = ask("2")
+            self.assertIn(second_file, answer)
+            sent = json.loads(api.await_args.kwargs["messages"][-1]["content"])
+            self.assertEqual(sent["正文"], second_file + "内容")
+            self.assertEqual(sent["问题"], "找出议程文件并总结要点")
+            self.assertTrue(any(m.get("reasoning_content") == "protocol-field"
+                                for m in api.await_args_list[2].kwargs["messages"]))
+            api.side_effect = [message("find_files","不存在")] * 4
+            with patch.object(workspace, "search_names", wraps=workspace.search_names) as searches:
+                blocked = ask("找出缺失文件并总结要点")
+                self.assertIn("尚未取得正文", blocked)
+                self.assertNotIn(workspace.LOCAL_NAMES, blocked)
+                self.assertEqual(searches.call_count, 1)
+
     def test_model_round_trip(self):
         def response(message):
             return ChatCompletion.model_validate({"id": "fixture", "object": "chat.completion", "created": 0,

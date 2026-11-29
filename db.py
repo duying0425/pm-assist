@@ -173,6 +173,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS workspace_selections (
                 chat_id TEXT NOT NULL, open_id TEXT NOT NULL, project_id INTEGER NOT NULL,
                 directory TEXT NOT NULL, files TEXT NOT NULL, incomplete INTEGER NOT NULL,
+                context TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY (chat_id, open_id)
             );
             CREATE INDEX IF NOT EXISTS idx_facts_status_project    ON facts(status, project);
@@ -180,6 +181,9 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_conversations_chat_id    ON conversations(chat_id);
             CREATE INDEX IF NOT EXISTS idx_processed_events_id      ON processed_events(event_id);
         """)
+        selection_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_selections)")}
+        if "context" not in selection_columns:
+            conn.execute("ALTER TABLE workspace_selections ADD COLUMN context TEXT NOT NULL DEFAULT '{}'")
         # upgrade: add dimension column if coming from old schema
         try:
             conn.execute("ALTER TABLE facts ADD COLUMN dimension TEXT NOT NULL DEFAULT ''")

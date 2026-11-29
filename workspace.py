@@ -12,6 +12,7 @@ import re
 import shlex
 import stat
 import time
+from uuid import uuid4
 
 import db
 
@@ -49,6 +50,15 @@ class DocumentPage:
     text: str
     next_offset: int | None
     identity: tuple
+
+
+@dataclass(frozen=True)
+class FileSelection:
+    project: str
+    directory: str
+    files: list[str]
+    incomplete: bool
+    context: dict
 
 
 def safe_relative(value, *, directory=False):
@@ -400,8 +410,9 @@ def _remember(chat_id, user, project_id, directory, files, incomplete=False):
     if chat_id:
         with db.get_conn() as conn:
             conn.execute("INSERT OR REPLACE INTO workspace_selections "
-                         "(chat_id,open_id,project_id,directory,files,incomplete) VALUES (?,?,?,?,?,?)",
-                         (chat_id, user["open_id"], project_id, directory, json.dumps(files), incomplete))
+                         "(chat_id,open_id,project_id,directory,files,incomplete,context) VALUES (?,?,?,?,?,?,?)",
+                         (chat_id, user["open_id"], project_id, directory, json.dumps(files), incomplete,
+                          json.dumps({"turn": uuid4().hex})))
 
 
 def selection(user, chat_id):
@@ -411,7 +422,16 @@ def selection(user, chat_id):
     if not row:
         return None
     project_for(user, row["name"])
-    return row["name"], row["directory"], json.loads(row["files"]), bool(row["incomplete"])
+    return FileSelection(row["name"], row["directory"], json.loads(row["files"]),
+                         bool(row["incomplete"]), json.loads(row["context"]))
+
+
+def update_selection(user, chat_id, selected, **state):
+    # A slow response must not restore older state after a new search, /clear or rebind.
+    context = {"turn": uuid4().hex, **state}
+    with db.get_conn() as conn:
+        conn.execute("UPDATE workspace_selections SET context=? WHERE chat_id=? AND open_id=? AND context=?",
+                     (json.dumps(context), chat_id, user["open_id"], json.dumps(selected.context)))
 
 
 def query(user, operation, project_name, argument="", *, chat_id="", expected_directory=None, previous=None):
