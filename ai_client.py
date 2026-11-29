@@ -327,9 +327,12 @@ async def _work_with_document(user, project, path, directory, question, *, chat_
     requested = set(_attached_paths(question)) if not job else set()
     attempted = set()
     note, exchanges = "", []
-    used_ledger = bool(continuation and any(
-        c["function"]["name"] == "lookup_project_context"
-        for m in continuation[0] for c in m.get("tool_calls", [])))
+    ledger_consulted = False
+    if continuation:
+        prior_messages = continuation[0]
+        ledger_calls = {c["id"] for m in prior_messages for c in m.get("tool_calls", [])
+                        if c["function"]["name"] == "lookup_project_context"}
+        ledger_consulted = any(m.get("tool_call_id") in ledger_calls for m in prior_messages)
     previews = {}
 
     def check_access():
@@ -439,8 +442,8 @@ async def _work_with_document(user, project, path, directory, question, *, chat_
                     key = args["query"]
                     if not isinstance(key, str) or not 1 <= len(key.strip()) <= 100:
                         raise ValueError
-                    used_ledger = True
                     result = agent_work.lookup_context(check_access(), project, key)
+                    ledger_consulted = True
                 elif not job and name == "inspect_documents" and set(args) == {"paths", "question"}:
                     paths, topic = args["paths"], args["question"]
                     if (not isinstance(paths, list) or not 2 <= len(paths) <= 3 or
@@ -501,8 +504,10 @@ async def _work_with_document(user, project, path, directory, question, *, chat_
         check_access()
         if getattr(choice, "finish_reason", None) == "length":
             answer += "\n（本次模型回复达到已配置的输出长度。）"
-        if selected and len(pages) == 1 and not used_ledger:
-            note, exchanges = await _fit_discussion(note, [*exchanges, [question[:500], answer[:1600]]])
+        if selected and len(pages) == 1:
+            # Track the user's question, but do not attribute a mutable ledger answer to this file version.
+            remembered = "本轮也查过项目台账；后续涉及台账的结论需重新查询。" if ledger_consulted else answer[:1600]
+            note, exchanges = await _fit_discussion(note, [*exchanges, [question[:500], remembered]])
             workspace.update_selection(user, chat_id, selected, path=path, identity=first.identity,
                                        note=note, exchanges=exchanges)
         if previews:

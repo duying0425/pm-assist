@@ -97,6 +97,29 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("其他资料", str(messages))
         self.assertEqual((self.root/"甲.md").read_text(encoding="utf-8"), "当时待验证")
 
+    def test_file_discussion_tracks_mixed_turns_without_reusing_ledger_facts(self):
+        self.enable_reader()
+        db.add_todo("复测尚待回执", project="719")
+        workspace.command("pm", "/workspace find 719 README", "chat")
+        actor = workspace.actor("pm")
+        for i in range(5):
+            selected = workspace.selection(actor, "chat")
+            question = f"对照原文和台账核对第 {i + 1} 项"
+            replies = [self.model_response("lookup_project_context", {"query": "复测"}),
+                       self.model_response(text="当时台账说复测尚待回执")]
+            if i == 4:
+                replies.append(self.model_response(text="较早问题涉及台账，需重新核实。"))
+            with patch.object(ai_client._client.chat.completions, "create", AsyncMock(side_effect=replies)) as api:
+                answer = asyncio.run(ai_client._work_with_document(
+                    actor, "719", "README.md", self.nas, question, chat_id="chat", selected=selected))
+            self.assertIn("复测尚待回执", answer)
+        state = workspace.selection(actor, "chat").context
+        self.assertIn("重新核实", state["note"])
+        self.assertEqual(state["exchanges"][-1][0], question)
+        old = json.loads(api.await_args.kwargs["messages"][-1]["content"])["较早问答"]
+        self.assertEqual(len(old), 3)
+        self.assertTrue(all("台账" in a and "复测尚待回执" not in a for _, a in old + state["exchanges"]))
+
     def test_team_jobs_delivery_and_scope(self):
         self.enable_reader()
         def cmd(text, who="pm", chat="chat"):
