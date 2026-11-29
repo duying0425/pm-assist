@@ -32,7 +32,10 @@ DISPLAY_LIMIT = 40
 USAGE = (
     "/workspace bind 项目 NAS绝对路径\n/workspace unbind 项目\n/workspace ls 项目 .\n"
     "/workspace find 项目 文件名或目录名关键词\n/workspace read 项目 [--page 页码] 相对路径\n"
-    "/workspace status 项目\n/workspace fields 项目\n/workspace todo 项目 ID"
+    "/workspace status 项目\n/workspace fields 项目\n/workspace todo 项目 ID\n"
+    "/workspace task 项目 文件相对路径 | 问题\n/workspace jobs 项目\n"
+    "/workspace compare 项目 文件一 | 文件二 | 问题\n"
+    "/workspace result 项目 任务ID\n/workspace cancel 项目 任务ID"
 )
 FIELD_LABELS = {
     "id": "记录编号", "name": "项目名称", "description": "项目说明", "active": "启用状态",
@@ -246,6 +249,7 @@ def set_binding(user, project_name, directory):
         if directory is None:
             conn.execute("DELETE FROM project_workspaces WHERE project_id=? AND node=?", (project["id"], NODE))
             conn.execute("DELETE FROM workspace_selections WHERE project_id=?", (project["id"],))
+            conn.execute("DELETE FROM workspace_jobs WHERE project_id=?", (project["id"],))
             return f"{project_name} 的 NAS 工作区绑定已解除。"
         changed = conn.execute("""
             INSERT INTO project_workspaces(project_id,node,root_alias) VALUES (?,?,?)
@@ -254,6 +258,7 @@ def set_binding(user, project_name, directory):
         """, (project["id"], NODE, directory))
         if changed.rowcount:
             conn.execute("DELETE FROM workspace_selections WHERE project_id=?", (project["id"],))
+            conn.execute("DELETE FROM workspace_jobs WHERE project_id=?", (project["id"],))
     return f"已绑定 {project_name} → {directory}（NAS，只读）。"
 
 
@@ -573,6 +578,9 @@ def command(open_id, text, chat_id=""):
         return USAGE
     project = parts[2]
     argument = " ".join(parts[3:])
+    if op in ("task", "compare", "jobs", "result", "cancel"):
+        import agent_work
+        return agent_work.command(user, chat_id, project, op, argument)
     if op == "bind" and argument:
         return set_binding(user, project, argument)
     if op == "unbind" and not argument:

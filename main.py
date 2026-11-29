@@ -14,6 +14,7 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import ai_client
+import agent_work
 import db
 import feishu
 import workspace
@@ -587,6 +588,8 @@ async def lifespan(app: FastAPI):
     log.info("Bot open_id fetched: %s", BOT_OPEN_ID)
     _scheduler.add_job(_morning_review_and_report, "cron", hour=9, minute=0, id="morning_report")
     _scheduler.add_job(_backup_db, "cron", hour=3, minute=0, id="db_backup")
+    _scheduler.add_job(agent_work.run_next, "interval", seconds=10, id="workspace_jobs",
+                       max_instances=1, coalesce=True)
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
     startup_notice = None

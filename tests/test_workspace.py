@@ -16,6 +16,7 @@ from openai.types.chat import ChatCompletion
 
 import db
 import workspace
+import agent_work
 
 with patch.dict(os.environ, {key: "test" for key in (
         "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_VERIFICATION_TOKEN", "OPENROUTER_API_KEY")}):
@@ -53,6 +54,82 @@ class WorkspaceTests(unittest.TestCase):
 
     def bind(self):
         workspace.command("admin", "/workspace bind 719 " + self.nas)
+
+    def enable_reader(self):
+        self.bind()
+        workspace.CATALOG.with_name("name-search.json").write_text(json.dumps({
+            "719": {"path": self.nas, "access": "selected_summary"}}))
+
+    @staticmethod
+    def model_response(name=None, args=None, text=""):
+        msg = {"role": "assistant", "content": text}
+        if name:
+            msg["tool_calls"] = [{"id": "tool-" + name, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args)}}]
+        return ChatCompletion.model_validate({"id":"t", "object":"chat.completion", "created":0,
+            "model":"test", "choices":[{"index":0,"finish_reason":"stop","message":msg}]})
+
+    def test_compose_files_ledger_plan_and_revision(self):
+        self.enable_reader()
+        for path, content in [("甲.md","当时待验证"),("乙.md","已经完成验证"),("私人.md","其他资料")]:
+            (self.root / path).write_text(content, encoding="utf-8")
+        db.add_todo("核对样品交付", project="719")
+        q = "请对照甲.md 与乙.md 并查看样品交付待办，拟出修订。"
+        response = self.model_response
+        api = AsyncMock(side_effect=[
+            response("read_document", {"project": "719", "path": "甲.md"}),
+            response("update_plan", {"steps": [{"step":"对照后来的记录", "status":"active"}]}),
+            response("load_guide", {"name":"compare"}),
+            response("read_document", {"path": "乙.md"}),
+            response("lookup_project_context", {"query": "样品交付"}),
+            response("read_document", {"path": "私人.md"}),
+            response("preview_edit", {"path":"甲.md","before":"当时待验证","after":"当时待验证，后续已完成"}),
+            response(text="前后记录有更新。")])
+        with patch.object(ai_client._client.chat.completions, "create", api):
+            answer, used = asyncio.run(ai_client.workspace_chat([{"role":"user","content":q}], {}, "", "pm","pm",q,"chat"))
+        self.assertTrue(used)
+        self.assertIn("+当时待验证，后续已完成", answer)
+        self.assertTrue(answer.endswith(workspace.FILE_SOURCE+"甲.md\n乙.md"))
+        messages = api.await_args.kwargs["messages"]
+        observations = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertIn("已经完成验证", str(observations))
+        self.assertIn("核对样品交付", str(observations))
+        self.assertNotIn("其他资料", str(messages))
+        self.assertEqual((self.root/"甲.md").read_text(encoding="utf-8"), "当时待验证")
+
+    def test_team_jobs_delivery_and_scope(self):
+        self.enable_reader()
+        def cmd(text, who="pm", chat="chat"):
+            return workspace.command(who, "/workspace "+text, chat)
+        msg = cmd("compare 719 README.md | 日期/方案.md | 比较结论")
+        self.assertIn("#1", msg)
+        self.assertIn("排队中", cmd("result 719 1"))
+        with self.assertRaises(workspace.WorkspaceError):
+            cmd("result 719 1", who="admin", chat="chat2")
+        with patch.object(ai_client._client.chat.completions, "create", AsyncMock(
+                side_effect=[self.model_response(text="证据甲"), self.model_response(text="证据乙"),
+                             self.model_response(text="两份材料核对完成")])) as api:
+            asyncio.run(agent_work.run_next())
+            self.assertEqual(api.await_count, 2)
+            asyncio.run(agent_work.run_next())
+            reports = json.loads(api.await_args.kwargs["messages"][-1]["content"])["独立核对结果"]
+            self.assertEqual({r["文件"] for r in reports}, {"README.md", "日期/方案.md"})
+        self.assertIn("两份材料核对完成", cmd("result 719 1"))
+        (self.root/"日期/方案.md").write_text("已换版", encoding="utf-8")
+        with self.assertRaisesRegex(workspace.WorkspaceError, "换版"):
+            cmd("result 719 1")
+        cmd("task 719 README.md | 单项核对")
+        first = agent_work.claim()
+        self.assertIsNotNone(first)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE workspace_jobs SET until_at=0 WHERE id=?", (first["id"],))
+        retry = agent_work.claim()
+        self.assertEqual(retry["id"], first["id"])
+        self.assertNotEqual(retry["lease"], first["lease"])
+        self.assertIn("已取消", cmd(f"cancel 719 {retry['id']}"))
+        self.assertIsNone(agent_work.claim())
+        db.clear_history("chat")
+        self.assertEqual(cmd("jobs 719"), "暂无任务。")
 
     def test_binding_shared_and_persistent(self):
         url = f"/admin/api/workspaces/{self.pid}"
@@ -281,10 +358,10 @@ class WorkspaceTests(unittest.TestCase):
             msg = {"role": "assistant", "content": text}
             if tool:
                 msg["tool_calls"] = [{"id": "ask", "type": "function", "function": {
-                    "name": tool, "arguments": '{"project":"719"}'}}]
+                    "name": tool, "arguments": '{"project":"719","path":""}'}}]
             return ChatCompletion.model_validate({"id": "t", "object": "chat.completion", "created": 0,
                 "model": "test", "choices": [{"index": 0, "finish_reason": "stop", "message": msg}]})
-        api = AsyncMock(side_effect=[reply("NFS 性能待验证。"), reply(tool="answer_from_selected_file"),
+        api = AsyncMock(side_effect=[reply("NFS 性能待验证。"), reply(tool="read_document"),
                                      reply("原文仅列为候选。"), reply("已复测。")])
         def ask(q):
             return asyncio.run(ai_client.workspace_chat([{"role": "user", "content": q}], {}, "", "pm", "pm", q, "chat"))[0]
@@ -324,10 +401,10 @@ class WorkspaceTests(unittest.TestCase):
         def response(**kw):
             last = kw["messages"][-1]["content"]
             msg = {"role": "assistant", "content": "按原文仍待验证。"}
-            if "tools" in kw:
+            if "tools" in kw and not last.startswith("{"):
                 general = "周末" in str(kw["messages"][-1])
-                name = "reply_without_file" if general else "answer_from_selected_file"
-                args = {"answer": "周末可以去散步。"} if general else {"project": "719"}
+                name = "reply_without_file" if general else "read_document"
+                args = {"answer": "周末可以去散步。"} if general else {"project": "719", "path": ""}
                 msg["tool_calls"] = [{"id": "pick", "type": "function", "function": {
                     "name": name, "arguments": json.dumps(args)}}]
             else:
@@ -397,7 +474,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(sent["问题"], "找出议程文件并总结要点")
             self.assertTrue(any(m.get("reasoning_content") == "protocol-field"
                                 for m in api.await_args_list[2].kwargs["messages"]))
-            api.side_effect = [message("find_files","不存在")] * 4
+            api.side_effect = [message("find_files","不存在")] * 8
             with patch.object(workspace, "search_names", wraps=workspace.search_names) as searches:
                 blocked = ask("查找缺失文件，再总结找到的这份md")
                 self.assertIn("尚未取得正文", blocked)

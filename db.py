@@ -177,6 +177,17 @@ def init_db():
                 PRIMARY KEY (chat_id, open_id)
             );
             CREATE INDEX IF NOT EXISTS idx_facts_status_project    ON facts(status, project);
+            CREATE TABLE IF NOT EXISTS workspace_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, open_id TEXT NOT NULL,
+                project_id INTEGER NOT NULL, directory TEXT NOT NULL, path TEXT NOT NULL,
+                identity TEXT NOT NULL, question TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued', lease TEXT, until_at REAL,
+                attempts INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '',
+                parent_id INTEGER REFERENCES workspace_jobs(id), is_group INTEGER NOT NULL DEFAULT 0,
+                plan TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS idx_workspace_jobs_queue ON workspace_jobs(status, id);
+            CREATE INDEX IF NOT EXISTS idx_workspace_jobs_parent ON workspace_jobs(parent_id);
             CREATE INDEX IF NOT EXISTS idx_todos_status_project     ON todos(status, project);
             CREATE INDEX IF NOT EXISTS idx_conversations_chat_id    ON conversations(chat_id);
             CREATE INDEX IF NOT EXISTS idx_processed_events_id      ON processed_events(event_id);
@@ -317,6 +328,7 @@ def clear_history(chat_id: str):
     with get_conn() as conn:
         conn.execute("DELETE FROM conversations WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM workspace_selections WHERE chat_id=?", (chat_id,))
+        conn.execute("DELETE FROM workspace_jobs WHERE chat_id=?", (chat_id,))
 
 
 def record_user_chat(open_id: str, chat_id: str):
