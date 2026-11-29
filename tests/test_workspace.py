@@ -340,7 +340,7 @@ class WorkspaceTests(unittest.TestCase):
                                 for m in api.await_args_list[2].kwargs["messages"]))
             api.side_effect = [message("find_files","不存在")] * 4
             with patch.object(workspace, "search_names", wraps=workspace.search_names) as searches:
-                blocked = ask("找出缺失文件并总结要点")
+                blocked = ask("查找缺失文件，再总结找到的这份md")
                 self.assertIn("尚未取得正文", blocked)
                 self.assertNotIn(workspace.LOCAL_NAMES, blocked)
                 self.assertEqual(searches.call_count, 1)

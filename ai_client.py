@@ -351,6 +351,7 @@ async def workspace_chat(history, context, sender_info, role, open_id, question=
     selected = named[0] if len(named) == 1 else ""
     reference = _FILE_REFERENCE.search(question)
     needs_body = bool(_DOCUMENT_TASK.search(question) and _NEEDS_TEXT.search(question))
+    new_lookup = bool(re.search("查找|检索|搜索|找出|找一下|先找", question))
     pick = re.fullmatch(r"\s*(?:选|选择)?\s*第?\s*([1-9][0-9]?|[一二三四五六七八九十])\s*[份篇个]?\s*[。！!]?\s*", question)
     if chat_id and pick:
         try:
@@ -360,7 +361,7 @@ async def workspace_chat(history, context, sender_info, role, open_id, question=
                                           interpret=previous.context["interpret"]), True
         except workspace.WorkspaceError as exc:
             return str(exc), True
-    if chat_id and reference and "/" not in question and (_CONTENT_QUESTION.search(question) or re.search("读|看|打开|原文", question)):
+    if chat_id and reference and not new_lookup and "/" not in question and (_CONTENT_QUESTION.search(question) or re.search("读|看|打开|原文", question)):
         try:
             return await _follow_file(user, chat_id, named, question, history, reference,
                                       interpret=bool(_CONTENT_QUESTION.search(question))), True
@@ -395,7 +396,7 @@ async def workspace_chat(history, context, sender_info, role, open_id, question=
             messages[0]["content"] += f"\n当前会话已有 {len(current.files)} 个已展示文件。"
             if current.context.get("path"):
                 messages[0]["content"] += "上轮文件解读有可继续核对的原文。"
-                focused_question = _continues_topic(question, current.context) and not re.search("另|换|再找", question)
+                focused_question = not new_lookup and _continues_topic(question, current.context) and not re.search("另|换|再找", question)
                 needs_body = needs_body or focused_question
     options = dict(model=_model(), max_tokens=_chat_max_tokens(), timeout=_chat_timeout())
     specs = _workspace_specs()
@@ -457,6 +458,10 @@ async def workspace_chat(history, context, sender_info, role, open_id, question=
                     return await _follow_file(user, chat_id, named, question, history), True
                 if goal == "answer":
                     needs_body = True
+                if op == "answer" and new_lookup and not observation:
+                    messages.append({"role": "tool", "tool_call_id": call.id,
+                                     "content": "用户要求查找新的资料，请先按本次关键词调用 find_files。"})
+                    continue
                 if op == "answer":
                     return await _follow_file(user, chat_id, named, question, history, reference,
                                               use_displayed=not observation), True
@@ -476,6 +481,10 @@ async def workspace_chat(history, context, sender_info, role, open_id, question=
                     path = args[key]
                     if path and re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w./-])", question, re.ASCII):
                         return await _answer_from_file(user, project, path, None, question), True
+                    if new_lookup and not observation:
+                        messages.append({"role": "tool", "tool_call_id": call.id,
+                                         "content": "请先查找本次指定的文件，再读取命中结果。"})
+                        continue
                     return await _follow_file(user, chat_id, named, question, history, reference), True
                 if needs_body and op not in ("find", "ls", "read"):
                     raise workspace.WorkspaceError("此请求需要文件正文，请使用文件工具。")
