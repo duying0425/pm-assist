@@ -200,6 +200,7 @@ class WorkspaceTests(unittest.TestCase):
             data = json.loads(api.await_args.kwargs["messages"][-1]["content"])
             self.assertEqual(data["正文"], content)
             self.assertEqual(data["文件"], "1126/会议记录.txt")
+            self.assertEqual(api.await_args.kwargs["max_tokens"], ai_client._chat_max_tokens())
             self.assertNotIn("无关文件的正文", str(api.await_args))
             self.assertEqual(api.await_count, 1)
             self.assertIn("先在这个私聊", ask("这份材料说了什么", chat_id="other-chat"))
@@ -218,6 +219,13 @@ class WorkspaceTests(unittest.TestCase):
             workspace.command("admin", "/workspace bind 719 " + self.nas + "/日期")
             self.assertIn("先在这个私聊", ask("这份材料说了什么"))
             self.assertEqual(api.await_count, 3 + len(parts))
+            workspace.command("admin", "/workspace bind 719 " + self.nas)
+            workspace.command("pm", "/workspace read 719 1126/会议记录.txt", chat_id="private")
+            empty = api.return_value.model_copy(deep=True)
+            empty.choices[0].finish_reason = "length"
+            empty.choices[0].message.content = ""
+            api.side_effect = [empty, api.return_value]
+            self.assertIn("甲方周五交付", ask("这份材料说了什么"))
 
     def test_read_all_normal_text_and_model_policy(self):
         self.bind()
