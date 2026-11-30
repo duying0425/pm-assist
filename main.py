@@ -1633,7 +1633,7 @@ async def _handle_bot_menu(event: dict):
 
         # 全员可用
         if event_key == "show_help":
-            await send(_help_text(user_role))
+            await send(_help_text(user_role, user_status))
             return
         if event_key == "show_version":
             await send(f"pm-assist v{_VERSION}")
@@ -2112,7 +2112,7 @@ async def _handle_message(event: dict):
 
     # ── 所有人可用命令 ──
     if text == "/help":
-        await feishu.send_reply(chat_id, _help_text(user_role), FEISHU_APP_ID, FEISHU_APP_SECRET)
+        await feishu.send_reply(chat_id, _help_text(user_role, user_status), FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
     if text == "/version":
@@ -2235,13 +2235,7 @@ async def _handle_message(event: dict):
                                    FEISHU_APP_ID, FEISHU_APP_SECRET)
             reply = await _handle_review_run(text, project=project, user_role=user_role)
         else:
-            reply = (
-                "洗盘命令：\n"
-                "/review run             立即洗盘，报告和建议卡片发送给所有管理员和 PM\n"
-                "/review run report      按仅报告模式执行一次\n"
-                "/review run direct      按直接清洗模式执行一次\n\n"
-                "（洗盘模式设置请联系管理员使用 /admin review mode）"
-            )
+            reply = _REVIEW_HELP
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
@@ -2258,7 +2252,7 @@ async def _handle_message(event: dict):
                                    FEISHU_APP_ID, FEISHU_APP_SECRET)
             reply = await _handle_status_run(project=project, user_role=user_role)
         else:
-            reply = "/status run    立即生成项目状态汇报，结果发送给所有管理员和 PM"
+            reply = _STATUS_HELP
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
@@ -2604,34 +2598,14 @@ async def _extract_todos_and_card(chat_id: str, text: str, project: str = "默�
         log.exception("extract_todos_and_card error")
 
 
-# ── Todo 命令（所有用户）────────────────────────────────────
-
-def _todo_help() -> str:
-    return (
-        "待办事项命令：\n"
-        "/todo list                        查看进行中的待办\n"
-        "/todo list all                    查看全部（含已完成）\n"
-        "/todo list risk [ID]              查看某风险关联的待办\n"
-        "/todo list plan [ID]              查看某里程碑挂载的待办\n"
-        "/todo show [ID]                   查看待办详情\n"
-        "/todo [内容]                       新建独立待办\n"
-        "/todo [内容] risk [ID]             从 risk 分解新建\n"
-        "/todo [内容] plan [ID]             挂到里程碑新建\n"
-        "/todo update [ID] [字段] [值]      更新待办字段\n"
-        "  字段：title|body|priority|owner|due_date\n"
-        "  priority: high|medium|low\n"
-        "/todo done [ID]                   标记完成\n"
-        "/todo cancel [ID]                 取消\n\n"
-        "管理员分解命令：\n"
-        "/admin fact decompose [ID]  AI 自动分解 risk 为待办列表"
-    )
+# ── Todo 命令（PM / 管理员）─────────────────────────────────
 
 
 def _handle_todo(text: str, project: str | None = "默认") -> str:
     import re
     rest = text[len("/todo"):].strip()
     if not rest or rest.lower() == "help":
-        return _todo_help()
+        return _TODO_HELP
 
     parts = rest.split()
     sub = parts[0].lower()
@@ -3016,15 +2990,7 @@ def _handle_admin_review(args: list[str]) -> str:
     current = _get_review_mode()
 
     if sub in ("", "status"):
-        return (
-            f"当前 AI 洗盘模式：{_review_mode_label(current)}\n"
-            "可用命令：\n"
-            "/admin review mode report     设置为仅报告\n"
-            "/admin review mode direct     设置为直接清洗\n"
-            "/admin review run             立即洗盘并发送给管理员和 PM\n"
-            "/admin review run report      按仅报告模式立即执行一次\n"
-            "/admin review run direct      按直接清洗模式立即执行一次"
-        )
+        return f"当前 AI 洗盘模式：{_review_mode_label(current)}\n\n{_ADMIN_REVIEW_HELP}"
 
     if sub == "mode":
         if len(args) < 2:
@@ -3035,13 +3001,7 @@ def _handle_admin_review(args: list[str]) -> str:
         db.set_setting(_REVIEW_MODE_KEY, mode)
         return f"✓ 已设置 AI 洗盘模式：{_review_mode_label(mode)}"
 
-    return (
-        "review 命令：\n"
-        "/admin review status              查看洗盘模式\n"
-        "/admin review mode report         仅生成报告，不改数据\n"
-        "/admin review mode direct         根据白名单命令直接清洗\n"
-        "/admin review run [report|direct] 立即洗盘并发送给管理员和 PM"
-    )
+    return _ADMIN_REVIEW_HELP
 
 
 # ── 管理员命令 ────────────────────────────────────────────
@@ -3125,7 +3085,7 @@ def _handle_admin(text: str, sender_open_id: str = "",
     if cmd == "trace":
         return _handle_admin_trace(admin_args)
 
-    return _admin_help()
+    return _admin_help() + "\n\n发送 `/help` 查看当前账号的全部命令。"
 
 
 def _handle_admin_trace(args: list[str]) -> str:
@@ -3177,12 +3137,7 @@ def _handle_schedule(args: list[str], project: str | None = "默认") -> str | d
         open_todos = db.list_todos(status="open", plan_id=fid)
         return feishu.build_milestone_show_card(dict(fact), [dict(t) for t in open_todos])
 
-    return (
-        "里程碑命令：\n"
-        "/schedule list           查看进行中的里程碑\n"
-        "/schedule list all       查看全部里程碑\n"
-        "/schedule show [ID]      查看里程碑详情（含关联待办）"
-    )
+    return _SCHEDULE_HELP
 
 
 def _handle_admin_risk(args: list[str], project: str = "默认") -> str:
@@ -3243,17 +3198,7 @@ def _handle_admin_risk(args: list[str], project: str = "默认") -> str:
         rid = db.add_risk(type_, title, desc, priority=priority, project=project)
         return f"✓ 已新增 #{rid} [{type_}·{priority}] {title}（{project}）"
 
-    return (
-        "风险命令：\n"
-        "/risk list [open|all]              查看风险列表\n"
-        "/risk show [ID]                    查看风险详情（含正文和关联待办）\n"
-        "/risk close [ID]                   关闭风险\n"
-        "/risk reopen [ID]                  重新打开\n"
-        "/risk owner [ID] [姓名]            设置负责人\n"
-        "/risk add [type] [priority] [标题] | [描述]  新增风险\n"
-        "  type: risk|issue|blocker|dependency\n"
-        "  priority: high|medium|low"
-    )
+    return _RISK_HELP
 
 
 def _handle_admin_fact(args: list[str], project: str = "默认") -> str:
@@ -3347,20 +3292,7 @@ def _handle_admin_fact(args: list[str], project: str = "默认") -> str:
         fid = db.add_fact(type_, title, body, source="manual", project=project)
         return f"✓ 已新增 #{fid} [{type_}] {title}（{project}）"
 
-    return (
-        "fact 命令：\n"
-        "/admin fact list [type] [active|archived|all]  列出条目\n"
-        "/admin fact list all                           列出全部\n"
-        "/admin fact show [ID]                          查看完整内容\n"
-        "/admin fact update [ID] [field] [值]           更新字段\n"
-        "  field: status|owner|priority|due_date|title|body\n"
-        "  status: open|resolved|archived\n"
-        "/admin fact archive [ID]                       归档\n"
-        "/admin fact delete [ID]                        删除\n"
-        "/admin fact add [type] [标题] | [正文]         新增\n"
-        "  type: risk|issue|milestone|decision|team|client|knowledge|process|org\n"
-        "/admin fact decompose [ID]                     AI 分解 risk 为待办列表"
-    )
+    return _ADMIN_FACT_HELP
 
 
 def _handle_admin_assumption(args: list[str]) -> str:
@@ -3451,17 +3383,7 @@ def _handle_admin_assumption(args: list[str]) -> str:
         db.delete_assumption(aid)
         return f"✓ 已删除预设 #{aid}"
 
-    return (
-        "assumption 命令（部门预设假设管理）：\n"
-        "/admin assumption list [dept|project|client]  列出预设\n"
-        "/admin assumption show [ID]                   查看详情\n"
-        "/admin assumption add [scope] [confidence] [标题] | [正文]\n"
-        "  scope: dept|project/项目名|client|global\n"
-        "  confidence: universal（铁律）|common（通常）|assumed（推测）\n"
-        "/admin assumption update [ID] [field] [值]\n"
-        "/admin assumption archive [ID]\n"
-        "/admin assumption delete [ID]"
-    )
+    return _ADMIN_ASSUMPTION_HELP
 
 
 def _handle_admin_org(args: list[str]) -> str:
@@ -3486,12 +3408,7 @@ def _handle_admin_org(args: list[str]) -> str:
         oid = db.add_org_unit(type_, name, parent_id=parent_id)
         return f"✓ 已添加组织单元 #{oid} [{type_}] {name}"
 
-    return (
-        "org 命令（组织结构管理）：\n"
-        "/admin org list [type?]               列出组织单元\n"
-        "/admin org add [type] [名称] [父ID?]  新增\n"
-        "  type: company|dept|team|role|client_org"
-    )
+    return _ADMIN_ORG_HELP
 
 
 def _handle_admin_user(args: list[str]) -> str:
@@ -3566,16 +3483,7 @@ def _handle_admin_user(args: list[str]) -> str:
         db.update_user(open_id, project=new_project)
         return f"✓ 已将 {name} 的项目绑定改为「{new_project}」"
 
-    return (
-        "用户管理命令：\n"
-        "/admin user list                                     列出所有用户\n"
-        "/admin user show [姓名/open_id]                      查看用户详情\n"
-        "/admin user role [open_id] [pm|member|super_admin]   修改角色\n"
-        "/admin user project [open_id] [项目名|-]              修改或清除项目绑定\n"
-        "/admin user approve [open_id]                        手动批准申请（含通知）\n"
-        "/admin user reject [open_id]                         拒绝申请（含通知）\n"
-        "/admin user remove [open_id]                         删除用户"
-    )
+    return _ADMIN_USER_HELP
 
 
 def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: str = "") -> str:
@@ -3649,16 +3557,7 @@ def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: st
             return "暂无群聊绑定"
         return "\n".join(f"{r['chat_id']} → {r['project']}" for r in rows)
 
-    return (
-        "项目管理命令：\n"
-        "/admin project list                  列出所有项目\n"
-        "/admin project add [名称] | [描述]   创建项目\n"
-        "/admin project close [ID]            关闭项目\n"
-        "/admin project open [ID]             重新开启项目\n"
-        "/admin project bind [项目名]         将当前群聊绑定到项目\n"
-        "/admin project unbind                解除当前群聊绑定\n"
-        "/admin project bindings              查看所有群聊绑定"
-    )
+    return _ADMIN_PROJECT_HELP
 
 
 def _handle_admin_stats() -> str:
@@ -3703,89 +3602,172 @@ def _handle_admin_stats() -> str:
     return "\n".join(lines)
 
 
-def _help_text(role: str = "unknown") -> str:
-    common = (
-        "pm-assist 使用说明\n\n"
-        "所有人可用：\n"
-        "  /start                   查看可用项目并申请加入\n"
-        "  /join [项目] [pm|member] 申请加入项目\n"
-        "  /version                 查看版本号\n"
-        "  /help                    显示本说明\n"
-    )
-    if role in ("unknown", "pending"):
-        return common + "\n（注册并审批通过后可使用更多功能）"
+_SCHEDULE_HELP = (
+    "**里程碑**\n\n"
+    "- `/schedule` 或 `/schedule list` 查看进行中的里程碑\n"
+    "- `/schedule list all` 查看全部里程碑\n"
+    "- `/schedule show [ID]` 查看里程碑详情和关联待办\n"
+    "- `/schedule help` 查看用法"
+)
+_RISK_HELP = (
+    "**风险和问题**\n\n"
+    "- `/risk` 或 `/risk help` 查看用法\n"
+    "- `/risk list [open|closed|archived|all]` 按状态查看，默认 `open`，`resolved` 等同于 `closed`\n"
+    "- `/risk show [ID]` 查看正文和关联待办\n"
+    "- `/risk close [ID]` 关闭风险\n"
+    "- `/risk reopen [ID]` 重开风险\n"
+    "- `/risk owner [ID] [姓名]` 设置负责人\n"
+    "- `/risk add [类型] [优先级] [标题] [| 描述]` 新增风险\n"
+    "  类型可用 `risk|issue|blocker|dependency`，优先级可用 `high|medium|low`"
+)
+_TODO_HELP = (
+    "**待办事项**\n\n"
+    "- `/todo` 或 `/todo help` 查看用法\n"
+    "- `/todo list` 查看进行中的待办\n"
+    "- `/todo list all` 查看全部待办\n"
+    "- `/todo list risk [ID]` 查看风险关联的待办\n"
+    "- `/todo list plan [ID]` 查看里程碑关联的待办\n"
+    "- `/todo show [ID]` 查看待办详情\n"
+    "- `/todo [内容]` 新建独立待办\n"
+    "- `/todo [内容] risk [ID]` 新建待办并关联风险\n"
+    "- `/todo [内容] plan [ID]` 新建待办并关联里程碑\n"
+    "- `/todo update [ID] [字段] [值]` 更新 `title|body|priority|owner|due_date`，"
+    "优先级可用 `high|medium|low`\n"
+    "- `/todo done [ID]` 标记完成\n"
+    "- `/todo cancel [ID]` 取消待办"
+)
+_REVIEW_HELP = (
+    "**AI 洗盘**\n\n"
+    "- `/review` 或 `/review help` 查看用法\n"
+    "- `/review run [report|direct]` 立即洗盘。省略模式沿用当前设置，"
+    "`report` 仅报告，`direct` 直接清洗。PM 执行当前项目，管理员执行所有活跃项目\n"
+    "- `report` 也可写作 `report_only`、`only_report` 或 `仅报告`，"
+    "`direct` 也可写作 `direct_cleanup`、`cleanup` 或 `直接清洗`"
+)
+_STATUS_HELP = (
+    "**项目状态汇报**\n\n"
+    "- `/status` 或 `/status help` 查看用法\n"
+    "- `/status run` 立即生成项目状态汇报并发送给相关管理员和 PM。"
+    "PM 执行当前项目，管理员执行所有活跃项目"
+)
 
-    registered_section = (
-        "\n已注册用户可用：\n"
-        "  @Bot [消息]              AI对话（里程碑、组织信息等）\n"
-        "  /leave                   退出当前项目绑定\n"
-        "  /clear                   清除当前会话历史\n"
-    )
-
-    if role == "member":
-        return (
-            common + registered_section +
-            "\n（你的角色为项目成员，可通过 @Bot 咨询里程碑进展和团队组织信息；"
-            "\n 风险、待办等PM工作功能需申请 pm 角色）"
-        )
-
-    pm_section = (
-        "\nPM / 管理员可用：\n"
-        "  /workspace               私聊查询工作区、查找和读取项目文件\n"
-        "  /remind list             查看定时任务（私聊说“每周五提醒我…”即可创建，需卡片确认）\n"
-        "  /remind cancel [ID]      取消定时任务\n"
-        "  /note [内容]             快速记录笔记到知识库\n"
-        "  /risk list [open|all]    查看风险/问题列表\n"
-        "  /risk show [ID]          查看风险详情（含正文和关联待办）\n"
-        "  /risk close/reopen [ID]  关闭/重开风险\n"
-        "  /risk owner [ID] [姓名]  设置负责人\n"
-        "  /risk add [type] [priority] [标题] | [描述]  新增风险\n"
-        "    type: risk|issue|blocker|dependency  priority: high|medium|low\n"
-        "  /todo list               查看进行中的待办\n"
-        "  /todo list all           查看全部待办（含已完成）\n"
-        "  /todo list risk/plan [ID] 查看关联待办\n"
-        "  /todo show [ID]          查看待办详情\n"
-        "  /todo [内容]              新建独立待办\n"
-        "  /todo [内容] risk/plan [ID]  关联新建待办\n"
-        "  /todo update [ID] [字段] [值]  更新字段\n"
-        "    字段：title|body|priority|owner|due_date\n"
-        "  /todo done/cancel [ID]   标记完成/取消\n"
-        "  /review run              立即 AI 洗盘，报告和建议卡片发给所有管理员和PM\n"
-        "  /review run report|direct  指定本次洗盘模式\n"
-        "  /status run              立即生成 AI 项目状态汇报，结果发给所有管理员和PM\n"
-    )
-
-    if role == "pm":
-        return common + registered_section + pm_section
-
-    # super_admin
-    admin_section = (
-        "\n管理员专用：\n"
-        "  /admin stats\n"
-        "  /admin user list/show/role/project/approve/reject/remove\n"
-        "  /admin project list/add/close/open/bind/unbind/bindings\n"
-        "  /admin fact list/show/update/archive/delete/add/decompose\n"
-        "  /admin review status/mode  查看/设置洗盘模式（run 已移至 /review）\n"
-        "  /admin assumption list/show/add/update/archive/delete\n"
-        "  /admin org list/add\n"
-    )
-    return common + registered_section + pm_section + admin_section
+_ADMIN_USER_HELP = (
+    "**用户管理**\n\n"
+    "- `/admin user` 查看用法\n"
+    "- `/admin user list` 列出所有用户\n"
+    "- `/admin user show [姓名或open_id]` 查看用户详情\n"
+    "- `/admin user role [open_id] [pm|member|super_admin]` 修改角色\n"
+    "- `/admin user project [open_id] [项目名|-]` 修改项目绑定，`-` 清除绑定\n"
+    "- `/admin user approve [open_id]` 批准申请并通知用户\n"
+    "- `/admin user reject [open_id]` 拒绝申请并通知用户\n"
+    "- `/admin user remove [open_id]` 删除用户"
+)
+_ADMIN_PROJECT_HELP = (
+    "**项目和群聊绑定**\n\n"
+    "- `/admin project` 查看用法\n"
+    "- `/admin project list` 列出所有项目\n"
+    "- `/admin project add [名称] [| 描述]` 创建项目\n"
+    "- `/admin project close [ID]` 关闭项目\n"
+    "- `/admin project open [ID]` 重新开启项目\n"
+    "- `/admin project bind [项目名]` 绑定当前群聊并清除本群会话历史和文件任务\n"
+    "- `/admin project unbind` 解除当前群聊绑定\n"
+    "- `/admin project bindings` 查看所有群聊绑定"
+)
+_ADMIN_FACT_HELP = (
+    "**项目台账**\n\n"
+    "- `/admin fact` 查看用法\n"
+    "- `/admin fact list [类型] [active|resolved|archived]` 列出台账，默认 `active`\n"
+    "- `/admin fact list all` 列出所有状态的条目\n"
+    "- `/admin fact show [ID]` 查看完整条目\n"
+    "- `/admin fact update [ID] [字段] [值]` 更新 `status|owner|priority|due_date|title|body`。"
+    "状态 `open` 等同于 `active`，`closed` 等同于 `resolved`\n"
+    "- `/admin fact archive [ID]` 归档条目\n"
+    "- `/admin fact delete [ID]` 删除条目\n"
+    "- `/admin fact add [类型] [标题] [| 正文]` 新增条目。常用类型包括 "
+    "`risk|issue|blocker|dependency|milestone|decision|team|client|knowledge|process|org`\n"
+    "- `/admin fact decompose [ID]` 用 AI 将风险拆成待办，卡片确认后入库"
+)
+_ADMIN_REVIEW_HELP = (
+    "**洗盘管理**\n\n"
+    "- `/admin review`、`/admin review status` 或 `/admin review mode` 查看当前模式\n"
+    "- `/admin review mode [report|direct]` 修改默认洗盘模式\n"
+    "- `/admin review run [report|direct]` 立即洗盘所有活跃项目，模式同 `/review run`"
+)
+_ADMIN_ASSUMPTION_HELP = (
+    "**预设假设**\n\n"
+    "- `/admin assumption` 查看用法\n"
+    "- `/admin assumption list [dept|project|client|global]` 列出预设假设\n"
+    "- `/admin assumption show [ID]` 查看详情\n"
+    "- `/admin assumption add [范围] [置信度] [标题] [| 正文]` 新增预设。"
+    "范围可用 `dept|project|client|global`，可用 `project/项目名` 指定范围参考。"
+    "置信度可用 `universal|common|assumed`\n"
+    "- `/admin assumption update [ID] [字段] [值]` 更新 `title|body|scope|scope_ref|confidence`\n"
+    "- `/admin assumption archive [ID]` 归档预设\n"
+    "- `/admin assumption delete [ID]` 删除预设"
+)
+_ADMIN_ORG_HELP = (
+    "**组织结构**\n\n"
+    "- `/admin org` 查看用法\n"
+    "- `/admin org list [类型]` 列出组织单元\n"
+    "- `/admin org add [类型] [名称] [父ID]` 新增组织单元，"
+    "类型可用 `company|dept|team|role|client_org`，父 ID 可省略"
+)
+_ADMIN_BLOCK_HELP = (
+    "**旧版知识条目命令**\n\n"
+    "- `/admin list` 列出条目\n"
+    "- `/admin add [类别] [标题] [正文]` 新增条目，标题使用单个词\n"
+    "- `/admin update [ID] [正文]` 更新正文，正文使用单个词\n"
+    "- `/admin disable [ID]` 禁用条目\n"
+    "- `/admin enable [ID]` 启用条目\n"
+    "- `/admin delete [ID]` 删除条目"
+)
 
 
 def _admin_help() -> str:
-    return (
-        "管理员命令：\n"
-        "/admin stats\n"
-        "/admin trace [轮数]  查看最近几轮 AI 对话的工具调用轨迹\n"
-        "/admin user list/show/role/project/approve/reject/remove\n"
-        "/admin project list/add/close/open/bind/unbind/bindings\n"
-        "/admin fact list/show/update/archive/delete/add/decompose\n"
-        "/admin review status/mode  查看/设置洗盘模式\n"
-        "/admin assumption list/show/add/update/archive/delete\n"
-        "/admin org list/add\n\n"
-        "PM/管理员：/risk list/show/close/reopen/owner/add\n"
-        "           /todo list/show/update/done/cancel/[内容]\n"
-        "           /review run [report|direct]  立即洗盘\n"
-        "           /status run                  立即生成项目状态汇报\n"
-        "           /note [内容]"
+    system = (
+        "**管理员命令**\n\n"
+        "- `/admin` 或 `/admin help` 查看管理命令\n"
+        "- `/admin stats` 查看系统统计\n"
+        "- `/admin trace [轮数]` 查看最近的 AI 工具调用轨迹，默认 3 轮，最多 10 轮"
     )
+    return "\n\n".join((system, _ADMIN_USER_HELP, _ADMIN_PROJECT_HELP, _ADMIN_FACT_HELP,
+                        _ADMIN_REVIEW_HELP, _ADMIN_ASSUMPTION_HELP, _ADMIN_ORG_HELP, _ADMIN_BLOCK_HELP))
+
+
+def _help_text(role: str, status: str) -> str:
+    common = (
+        "**pm-assist 命令帮助**\n\n"
+        "群聊请先 @机器人，再输入命令。\n\n"
+        "**账号和帮助**\n\n"
+        "- `/start` 查看可加入的项目\n"
+        "- `/join [项目名] [pm|member]` 申请加入项目\n"
+        "- `/version` 查看当前版本\n"
+        "- `/help` 查看当前账号可用的命令"
+    )
+    if status != "active" or role not in ("member", "pm", "super_admin"):
+        return common + "\n\n注册并通过审批后可使用更多功能。"
+
+    if role == "super_admin":
+        common += "\n- `/join [项目名] pm` 直接切换管理员账号的项目绑定"
+    else:
+        common += "\n- `/leave` 退出当前项目，角色变为普通成员"
+
+    conversation = (
+        "**会话**\n\n"
+        "- 私聊可直接发消息与 AI 对话\n"
+        "- `/clear` 清除当前会话历史、待确认项和后台文件任务"
+    )
+    sections = [common, conversation, _SCHEDULE_HELP]
+    if role in ("pm", "super_admin"):
+        notes_and_reminders = (
+            "**笔记和定时任务**\n\n"
+            "- `/note [内容]` 快速记录笔记到知识库\n"
+            "- `/remind` 或 `/remind list` 查看自己的定时任务\n"
+            "- `/remind cancel [ID]` 取消定时任务\n\n"
+            "创建定时任务可在私聊说「每周五下午五点提醒我检查到期待办」，然后确认卡片。"
+        )
+        sections.extend((_RISK_HELP, _TODO_HELP, _REVIEW_HELP, _STATUS_HELP,
+                         notes_and_reminders, workspace.command_help(role)))
+    if role == "super_admin":
+        sections.append(_admin_help())
+    return "\n\n".join(sections)

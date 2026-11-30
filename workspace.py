@@ -42,15 +42,29 @@ GREP_FILE_BYTES = 5 * 1024 * 1024
 DISPLAY_LIMIT = 40
 # Sensitive folders are excluded for users and the model alike, before any file system access.
 DEFAULT_EXCLUDES = ("personal", "私人", "个人", "私人录音", "个人聊天")
-USAGE = (
-    "/workspace bind 项目 NAS绝对路径\n/workspace unbind 项目\n/workspace ls 项目 .\n"
-    "/workspace find 项目 文件名或目录名关键词\n/workspace read 项目 [--page 页码] 相对路径\n"
-    "/workspace status 项目\n/workspace fields 项目\n/workspace todo 项目 ID\n"
-    "/workspace model 项目 on|off（管理员：是否允许模型读取项目文件）\n"
-    "/workspace exclude 项目 [add|remove 模式]（管理员：敏感排除规则）\n"
-    "/workspace task 项目 文件相对路径 | 问题\n/workspace jobs 项目\n"
-    "/workspace compare 项目 文件一 | 文件二 | 问题\n"
-    "/workspace result 项目 任务ID\n/workspace cancel 项目 任务ID"
+_WORKSPACE_HELP = (
+    "**项目工作区（私聊）**\n\n"
+    "- `/workspace` 查看可访问的项目工作区，`/workspace help` 查看用法\n"
+    "- `/workspace status 项目` 查看工作区配置和目录状态\n"
+    "- `/workspace ls 项目 [相对目录]` 列出目录内容，默认从项目根目录开始\n"
+    "- `/workspace find 项目 关键词` 按文件名或目录名查找\n"
+    "- `/workspace read 项目 [--page 页码] 相对路径` 分页读取文本文件\n"
+    "- `/workspace fields 项目` 查看台账字段及含义\n"
+    "- `/workspace todo 项目 待办ID` 查看指定待办\n\n"
+    "**后台文件任务（私聊）**\n\n"
+    "- `/workspace task 项目 文件相对路径 | 问题` 后台处理一份文件\n"
+    "- `/workspace compare 项目 文件一 | 文件二 | 问题` 后台对照两份文件，可在问题前加 `| 文件三`\n"
+    "- `/workspace jobs 项目` 查看本会话的任务\n"
+    "- `/workspace result 项目 任务ID` 查看任务状态或结果\n"
+    "- `/workspace cancel 项目 任务ID` 取消排队中或执行中的任务"
+)
+_WORKSPACE_ADMIN_HELP = (
+    "**工作区配置（管理员，私聊）**\n\n"
+    "- `/workspace bind 项目 NAS绝对路径` 绑定项目工作区\n"
+    "- `/workspace unbind 项目` 解除工作区绑定并清除该项目的后台文件任务\n"
+    "- `/workspace model 项目 on|off` 开关模型读取项目文件的权限\n"
+    "- `/workspace exclude 项目` 查看敏感排除规则\n"
+    "- `/workspace exclude 项目 add|remove 模式` 添加或移除排除规则"
 )
 FIELD_LABELS = {
     "id": "记录编号", "name": "项目名称", "description": "项目说明", "active": "启用状态",
@@ -959,6 +973,12 @@ def query(user, operation, project_name, argument="", *, chat_id=""):
     raise WorkspaceError("请提供文件名关键词。")
 
 
+def command_help(role: str) -> str:
+    if role == "super_admin":
+        return _WORKSPACE_HELP + "\n\n" + _WORKSPACE_ADMIN_HELP
+    return _WORKSPACE_HELP
+
+
 def command(open_id, text, chat_id=""):
     user = actor(open_id)
     try:
@@ -977,6 +997,7 @@ def command(open_id, text, chat_id=""):
                 break
     except ValueError:
         raise WorkspaceError("参数引号未闭合。")
+    usage = command_help(user["role"])
     if len(parts) == 1:
         info = overview(user)
         lines = ["项目工作区 · NAS"]
@@ -989,10 +1010,10 @@ def command(open_id, text, chat_id=""):
                 for item in info["roots"]:
                     if p["name"] == PurePosixPath(item["path"]).name and not p["path"]:
                         lines.append(f"/workspace bind {shlex.quote(p['name'])} {shlex.quote(item['path'])}")
-        return "\n".join(lines) + "\n\n" + USAGE
+        return "\n".join(lines) + "\n\n" + usage
     op = parts[1]
     if len(parts) < 3:
-        return USAGE
+        return usage
     project = parts[2]
     argument = " ".join(parts[3:])
     if op in ("task", "compare", "jobs", "result", "cancel"):
@@ -1007,8 +1028,8 @@ def command(open_id, text, chat_id=""):
     if op == "exclude":
         sub, _, pattern = argument.partition(" ")
         if sub and sub not in ("add", "remove"):
-            return USAGE
+            return usage
         return set_excludes(user, project, sub, pattern)
     if op in ("status", "ls", "find", "read", "fields", "todo"):
         return query(user, op, project, argument, chat_id=chat_id)
-    return USAGE
+    return usage
