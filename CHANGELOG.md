@@ -2,6 +2,9 @@
 
 ## v1.8.1 — 会议接入与内部分拣
 
+2026-11-30 21:01 在 NAS 上线，镜像 `pm-assist:1.8.1-ac8b1df`（发布目录 `releases/intake-ac8b1df`，新增依赖 PyYAML 以固定哈希的 wheel 离线安装）。
+
+
 - 新增 `meetings.py` 处理器，用 PyYAML 解析 `pm-meeting/1`，归一摘要、决议、行动项和逐字稿；区分拒收错误与可保守登记的正文告警；提供无 `.env` 也能运行的 `python -m intake check`。
 - 新增统一收件接口 `POST /api/ingest`，按 `INGEST_KEYS` 验证渠道和上传人，支持 Markdown/JSON、2 MB 上限和 `dry_run`。按 `schema` 分发到注册处理器，接口报告统一使用 `item_id`，会议保留 `meeting_id`。托管原件按资料类型原子写入 `INTAKE_STORE_DIR`（默认 `data/intake`），SQLite 中保存相对路径。入库失败时回收本次原件，重试可覆盖未登记的同名原件。
 - 格式校验只对 `visibility`、时间和文件头结构拒收；`category`、`side`、`artifact`、`mapping` 等推荐取值以外的值告警照收，避免模型生成的一个词导致整份纪要被拒。

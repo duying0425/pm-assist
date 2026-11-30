@@ -12,17 +12,18 @@
 - 协作风格：直接给可运行代码；说"你决定"时直接选最优方案执行，无需再问
 
 ## 部署信息
-> [!WARNING]
-> 业务已迁到 NAS 镜像发布（见 `docs/项目自动化/实施与验收计划.md` 阶段 2A 与各版本发布记录）。本节和「服务管理规范」仍是迁移前的阿里云 systemd / scp 流程，待按 NAS 实际发布步骤改写，发布前先向用户确认流程。
-
-- 服务器：SSH 配置名 `aliyun`（本地 `~/.ssh/config` 中预设），用户 `duyingfang`，Ubuntu 24.04
-- 项目目录：`~/pm-assist`（虚拟环境在 `~/pm-assist/venv`）
-- 服务管理：systemd 用户服务（`~/.config/systemd/user/pm-assist.service`），开机自启
-- 日志：`~/pm-assist/logs/app.log`（systemd 直接追加，无需 nohup 重定向）
-- 公网地址：`https://pm.tmhcorps.cn`（Cloudflare 代理 HTTP→HTTPS）
-- nginx 配置：`/etc/nginx/conf.d/apps.conf`（与 chat.tmhcorps.cn 共用）
-- 飞书 Webhook：`https://pm.tmhcorps.cn/webhook/feishu`
-- .env 位置：`~/pm-assist/.env`（含 FEISHU_APP_ID/SECRET/TOKEN、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、INGEST_KEYS、INTAKE_STORE_DIR、SESSION_SECRET、ADMIN_REDIRECT_URI）
+业务运行在 NAS（Synology DS220+）的 Docker 中，2026-11-28 从阿里云迁入。
+- SSH：`ssh nas-cf`（经 Cloudflare Access，本地 `~/.ssh/config` 已配置；局域网的 `nas` 会在握手时被断开），用户 `duyingfang`，可直接用 `/usr/local/bin/docker`、`docker-compose`，无需 sudo
+- 部署目录：`/volume2/docker/pm-assist`
+  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，其余转 business）。容器只读、非 root（`1027:100`）
+  - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、ADMIN_REDIRECT_URI 等
+  - `business/`：业务的 `/state`（工作目录），含 `pm_assist.db`、每日备份 `backups/`、收件原件 `intake/`
+  - `releases/<名称>-<提交>/`：每次发布的目录，含 `Dockerfile`、`app/`（相对上一镜像变化的文件）、`tests/`、`ship.py`、`live.py`、`check.log`、`switch.log`
+  - `backups/`：发布前的数据库、compose 和 `.env` 备份
+- 镜像：`pm-assist:<版本>-<提交>`，每版 `FROM` 上一版镜像，只复制变化的文件；离线构建（`--network=none`），新增 Python 依赖用固定哈希的 wheel 放进发布目录
+- 公网：`https://pm.tmhcorps.cn` → Cloudflare → NAS 反向代理 → `127.0.0.1:18080` gateway
+- 飞书 Webhook：`https://pm.tmhcorps.cn/webhook/feishu`；统一收件：`https://pm.tmhcorps.cn/api/ingest`
+- 项目资料：`/volume2/homes/duyingfang/work/719` 只读挂载到同路径
 
 ## AI 调用规范
 **必须用 OpenRouter 兼容接口，不得使用 anthropic 包。**
@@ -58,22 +59,27 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 详细说明、权限矩阵和可调参数见 `docs/项目自动化/Agent开发原则与简化指导.md`「v1.8.0 实现说明」。
 
 ## 服务管理规范
-用**用户态 systemd**运行（`~/.config/systemd/user/pm-assist.service`），开机自启，崩溃自动恢复。
-- 重启：`systemctl --user restart pm-assist`
-- 状态：`systemctl --user status pm-assist`
-- 日志：`journalctl --user -u pm-assist -f`（或直接看 `logs/app.log`）
-- 部署新代码后：`scp` 上传文件，然后 `systemctl --user restart pm-assist`
+在 NAS 上（`ssh nas-cf`，`export PATH=/usr/local/bin:$PATH`，`cd /volume2/docker/pm-assist`）：
+- 状态：`docker ps --format '{{.Names}} {{.Image}} {{.Status}}'`
+- 日志：`docker logs --tail 200 -f pm-assist-business-1`
+- 重启业务：`docker-compose -p pm-assist -f compose.yaml up -d --no-deps business`（只改 `.env` 时也用这条，容器重建后才读到新值）
+- 发布新版本：
+  1. 本地组装 `releases/<名称>-<提交>/`：`Dockerfile`（`FROM` 当前镜像 + `COPY app/ /app/`）、`app/`（`git diff --name-only <上一版提交> HEAD` 中的运行文件）、`tests/`、`ship.py`、`live.py`。`ship.py` 以上一版为模板，改 `old`、`new` 镜像名；`live.py` 写本版上线后的只读检查
+  2. 打包后用 `scp -O`（Synology 的 SFTP 路径不同，需用旧协议）上传并解压到 `releases/`
+  3. `nohup sh -c "python3 ship.py check > check.log 2>&1; echo \$? > check.status" &`：离线构建镜像并在隔离容器内跑全量测试，不碰生产。经 Cloudflare 的 SSH 长连接会断，长任务一律 `nohup` 后台运行再查状态文件
+  4. 同样方式运行 `ship.py switch`：备份数据库、compose 和 `.env`，只切换 business，检查网关就绪和 `/api/ingest` 返回 401，在新容器内执行 `live.py`；任一步失败自动切回旧镜像
+- 回退：把 `compose.yaml` 中 business 的镜像改回上一版（或用 `backups/<时间>-pre-*/compose.yaml`），再执行重启业务命令
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
 - 版本号存于 `VERSION` 文件（当前 `1.8.1`），语义化：`major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
-- 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，scp 时一并上传
+- 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
 ## 开发工作流程
 1. 本地修改代码 + 更新md（版本号、功能描述、已知坑、履历）
 2. `git commit`（本地提交）
-3. `scp` 推送到服务器，`systemctl --user restart pm-assist`，飞书测试验证
+3. 按「服务管理规范」的发布步骤在 NAS 上 `ship.py check` → `ship.py switch`，飞书测试验证
 4. 测试通过后 `git push` 推送到 GitHub
 
 ## 代码结构
@@ -590,15 +596,15 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 
 ## 服务器当前状态
-- **代码版本：v1.8.1（2026-11-30 本地完成，未部署）**；线上运行版本以飞书 `/version` 为准。v1.8.0 的 NAS 真实模型回放，以及 v1.8.1 的豆包 HTTP、飞书 `im:resource`、公网 `/api/ingest` 和真实 OpenRouter 分拣均待现场验证。
+- **线上版本：v1.8.1，镜像 `pm-assist:1.8.1-ac8b1df`（2026-11-30 21:01 切换）**；以飞书 `/version` 为准。发布检查 103 项测试在 Linux 全部通过，上线后 `live.py` 与公网 `/api/ingest`（无密钥 401、豆包模板试运行分到 719）均通过。豆包正式推送、飞书 `im:resource`（私聊发文件）、待分拣卡片真实点击和真实模型分拣待现场验证。
 - Web 后台地址：`https://pm.tmhcorps.cn/admin/`（飞书 OAuth 认证，super_admin / pm 可访问）
 - Web 后台头部显示当前版本号（`/api/version` 接口读取 VERSION 文件）
 - Web 后台支持完整 URL 路由：tab 切换和编辑框均同步地址栏，支持浏览器前进/后退，可直接分享 `?tab=facts&edit=82` 深链
 - `init_db()` 自动创建所有表、索引、幂等执行种子数据，**无需手动迁移**（seed.py / seed_yadi.py / migrate_v2.py 均已内化删除）
 - 首次启动：自动创建 users/projects 表并种入「雅迪」项目；ADMIN_OPEN_IDS 用户首次发消息时自动注册为 super_admin
 - notify.py 已删除（早报卡片构建逻辑内联至 main.py，由 APScheduler 统一调度）
-- DB 每日 03:00 自动备份到 `~/pm-assist/backups/`，保留最近 7 份
-- 用户态 systemd 服务已启用（`pm-assist.service`），开机自启，崩溃自动恢复
+- DB 每日 03:00 自动备份到 `/state/backups/`（NAS 上 `business/backups/`），保留最近 7 份。收件原件 `business/intake/` 尚未纳入每日备份（见待开发）
+- Docker 容器 `restart: unless-stopped`，NAS 重启后自动恢复
 
 > 历史版本部署记录见 `CHANGELOG.md`；面向 PM 用户的操作手册见 `PM手册.md`（新增命令或交互变更时同步更新）
 
@@ -618,4 +624,4 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] fact 正文重写：低质量描述生成结构化改写建议，建议走确认卡片，不直接自动覆盖
 - [ ] 多人协作卡片同步：同一批清洗建议或待分拣卡片任意一人处理后同步刷新其他人卡片状态（当前使用率不高，暂缓）
-- [ ] v1.8.1 上线前：每日备份加入 `INTAKE_STORE_DIR` 原件；已有卡片动作（注册审批、建议卡、洗盘卡）校验点击人
+- [ ] v1.8.1 上线后补强：每日备份加入 `INTAKE_STORE_DIR` 原件；已有卡片动作（注册审批、建议卡、洗盘卡）校验点击人
