@@ -21,6 +21,7 @@ import shlex
 import stat
 import time
 
+import access
 import db
 
 
@@ -235,21 +236,19 @@ def browse(directory=None):
 
 def actor(open_id):
     user = db.get_user(open_id) or {}
-    if user.get("status") != "active" or user.get("role") not in ("pm", "super_admin"):
+    if not access.is_active_staff(user):
         raise WorkspaceError("仅已启用的项目经理和管理员可访问工作区。", code="no_permission")
     return user
 
 
 def project_for(user, name):
-    name = name or user.get("project", "")
-    if not name:
-        raise WorkspaceError("请指定项目名称。", code="invalid_argument", hint="传入 project 参数。")
-    if user["role"] != "super_admin" and name != user.get("project"):
-        raise WorkspaceError("无权访问该项目。", code="no_permission")
-    project = db.get_project_by_name(name)
-    if not project or not project["active"]:
-        raise WorkspaceError("项目不存在或已停用。", code="not_found")
-    return project
+    try:
+        return access.check_project(user, name or user.get("project", ""), scope_first=True)
+    except access.ProjectAccessError as exc:
+        if exc.reason == "invalid_argument":
+            raise WorkspaceError("请指定项目名称。", code=exc.reason, hint="传入 project 参数。") from exc
+        message = "无权访问该项目。" if exc.reason == "no_permission" else "项目不存在或已停用。"
+        raise WorkspaceError(message, code=exc.reason) from exc
 
 
 # ── 项目配置 ────────────────────────────────────────────────────

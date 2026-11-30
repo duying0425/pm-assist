@@ -18,7 +18,10 @@ import ai_client
 import agent_work
 import db
 import feishu
+import intake
+import routing
 import workspace
+from intake_handlers import meetings
 from web_admin import router as admin_router
 from config import (
     ADMIN_OPEN_IDS,
@@ -651,6 +654,71 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(admin_router)
 
 
+# ── 统一收件 ──────────────────────────────────────────────
+
+@app.post("/api/ingest")
+async def api_ingest(request: Request, background_tasks: BackgroundTasks):
+    length = request.headers.get("content-length", "")
+    try:
+        if length and int(length) > intake.MAX_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "资料超过 2 MB"})
+    except ValueError:
+        return JSONResponse(status_code=422, content={"detail": "Content-Length 格式无效"})
+
+    try:
+        credential = intake.authenticate(request.headers.get("authorization", ""))
+    except intake.IntakeError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+    raw = await request.body()
+    if len(raw) > intake.MAX_BYTES:
+        return JSONResponse(status_code=413, content={"detail": "资料超过 2 MB"})
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    project = None
+    json_dry_run = False
+    try:
+        if content_type == "text/markdown":
+            markdown = raw.decode("utf-8-sig")
+        elif content_type == "application/json":
+            payload = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("markdown"), str):
+                raise ValueError("JSON 请求体必须包含字符串字段 markdown")
+            markdown = payload["markdown"]
+            project_value = payload.get("project")
+            if project_value is not None and not isinstance(project_value, str):
+                raise ValueError("JSON 字段 project 必须是字符串或 null")
+            dry_run_value = payload.get("dry_run", False)
+            if not isinstance(dry_run_value, bool):
+                raise ValueError("JSON 字段 dry_run 必须是 true 或 false")
+            project = project_value.strip() or None if isinstance(project_value, str) else None
+            json_dry_run = dry_run_value
+        else:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "只接受 text/markdown 或 application/json"},
+            )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+    query_dry_run = request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes", "on")
+    dry_run = query_dry_run or json_dry_run
+    try:
+        report = await asyncio.to_thread(
+            intake.receive, markdown, channel=credential.channel,
+            uploader=credential.uploader, project=project, dry_run=dry_run,
+        )
+    except intake.IntakeError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+    except Exception:
+        log.exception("intake failed channel=%s bytes=%d", credential.channel, len(raw))
+        return JSONResponse(status_code=500, content={"detail": "登记失败，请联系管理员查看服务日志"})
+    if report.errors:
+        return JSONResponse(status_code=422, content=report.error_response())
+    intake.log_received(report, credential.channel, len(raw))
+    if not dry_run and report.status != "duplicate":
+        background_tasks.add_task(intake.after_receive, report)
+    return report.to_dict()
+
+
 # ── Webhook 入口 ──────────────────────────────────────────
 
 @app.post("/webhook/feishu")
@@ -721,6 +789,9 @@ async def _handle_card_callback(body: dict) -> dict:
     action = value.get("action")
     chat_id = value.get("chat_id", "")
     log.info("card callback action=%s chat_id=%s", action, chat_id)
+
+    if action == "intake_assign":
+        return routing.handle_assign(value, feishu.card_operator(body))
 
     # ── 合并确认卡片 ──
     if action == "merge_one":
@@ -1397,6 +1468,9 @@ async def _handle_card_trigger(event: dict) -> dict:
         action = value.get("action")
         chat_id = value.get("chat_id", "")
         log.info("card trigger action=%s chat_id=%s", action, chat_id)
+
+        if action == "intake_assign":
+            return routing.handle_assign(value, feishu.card_operator(event))
 
         # ── 注册审批 ──
         if action == "approve_user":
@@ -2092,23 +2166,27 @@ async def _handle_message(event: dict):
         if not bot_mentioned:
             return
 
+    # 通过飞书消息中的发送者信息获取姓名
+    sender_name = sender.get("sender_id", {}).get("name", "") or ""
+
+    # 获取/初始化用户信息；文件入口也使用相同角色与状态判断。
+    user = _get_or_init_user(sender_open_id, sender_name)
+    user_role = user.get("role", "unknown")
+    user_status = user.get("status", "unknown")
+
+    if msg_type == "file":
+        payload = _decode_message_content(_message_content_payload(message))
+        await intake.receive_file(message, payload, user)
+        return
     if msg_type not in ("text", "post"):
         return
 
     text = _extract_message_text(message)
 
-    # 通过飞书消息中的发送者信息获取姓名
-    sender_name = sender.get("sender_id", {}).get("name", "") or ""
-
     reference_context = await _build_reference_context(message)
     log.info("text: %r reference=%s", text, bool(reference_context))
     if not text and not reference_context:
         return
-
-    # 获取/初始化用户信息
-    user = _get_or_init_user(sender_open_id, sender_name)
-    user_role = user.get("role", "unknown")
-    user_status = user.get("status", "unknown")
 
     # ── 所有人可用命令 ──
     if text == "/help":
@@ -2162,6 +2240,14 @@ async def _handle_message(event: dict):
                 reply = str(exc)
         if reply.startswith((workspace.LOCAL_NAMES, workspace.LOCAL_EXCERPT)):
             reply = feishu.build_file_list_card(reply)
+        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return
+
+    if text.split(maxsplit=1)[:1] == ["/meeting"]:
+        if chat_type != "p2p":
+            reply = "请在私聊中使用 /meeting。"
+        else:
+            reply = meetings.command(user, text)
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
@@ -3076,6 +3162,11 @@ def _handle_admin(text: str, sender_open_id: str = "",
     if cmd == "project":
         return _handle_admin_project(admin_args, sender_open_id, chat_id)
 
+    if cmd == "meeting":
+        if admin_args[:1] != ["reindex"]:
+            return "用法：/admin meeting reindex"
+        return meetings.reindex_message(meetings.reindex())
+
     if cmd == "review":
         return _handle_admin_review(admin_args)
 
@@ -3499,7 +3590,8 @@ def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: st
             status = "✓" if r["active"] else "✗"
             bound = f"（已绑群聊）" if r["name"] in bindings else ""
             desc = f"（{r['description']}）" if r["description"] else ""
-            lines.append(f"#{r['id']} {status} {r['name']}{desc}{bound}")
+            aliases = f" [别名：{r['aliases']}]" if r.get("aliases") else ""
+            lines.append(f"#{r['id']} {status} {r['name']}{desc}{aliases}{bound}")
         return "\n".join(lines)
 
     if sub == "add" and len(args) >= 2:
@@ -3530,6 +3622,28 @@ def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: st
             return "ID 必须是数字"
         db.update_project(pid, active=1)
         return f"✓ 项目 #{pid} 已重新开启"
+
+    if sub == "alias" and len(args) >= 2:
+        rest = args[1:]
+        project = None
+        alias_parts: list[str] = []
+        for split_at in range(len(rest), 0, -1):
+            candidate = " ".join(rest[:split_at])
+            found = db.get_project_by_name(candidate)
+            if found:
+                project = found
+                alias_parts = rest[split_at:]
+                break
+        if not project:
+            return f"找不到项目「{' '.join(rest)}」。用 /admin project list 查看项目名。"
+        aliases = []
+        if alias_parts:
+            aliases = [item.strip() for item in " ".join(alias_parts).split(",") if item.strip()]
+        aliases = list(dict.fromkeys(aliases))
+        db.update_project(project["id"], aliases=",".join(aliases))
+        if aliases:
+            return f"✓ 项目「{project['name']}」的别名已设为：{'、'.join(aliases)}"
+        return f"✓ 已清空项目「{project['name']}」的别名"
 
     if sub == "bind" and len(args) >= 2:
         # /admin project bind [项目名]  — 绑定当前 chat 到项目
@@ -3650,7 +3764,6 @@ _STATUS_HELP = (
     "- `/status run` 立即生成项目状态汇报并发送给相关管理员和 PM。"
     "PM 执行当前项目，管理员执行所有活跃项目"
 )
-
 _ADMIN_USER_HELP = (
     "**用户管理**\n\n"
     "- `/admin user` 查看用法\n"
@@ -3669,6 +3782,7 @@ _ADMIN_PROJECT_HELP = (
     "- `/admin project add [名称] [| 描述]` 创建项目\n"
     "- `/admin project close [ID]` 关闭项目\n"
     "- `/admin project open [ID]` 重新开启项目\n"
+    "- `/admin project alias [项目名] [别名1,别名2]` 设置别名；不带别名表示清空\n"
     "- `/admin project bind [项目名]` 绑定当前群聊并清除本群会话历史和文件任务\n"
     "- `/admin project unbind` 解除当前群聊绑定\n"
     "- `/admin project bindings` 查看所有群聊绑定"
@@ -3721,6 +3835,10 @@ _ADMIN_BLOCK_HELP = (
     "- `/admin enable [ID]` 启用条目\n"
     "- `/admin delete [ID]` 删除条目"
 )
+_ADMIN_MEETING_HELP = (
+    "**会议索引管理**\n\n"
+    "- `/admin meeting reindex` 从原件重建会议索引，跳过有效原件缺失或无法解析的会议"
+)
 
 
 def _admin_help() -> str:
@@ -3730,8 +3848,9 @@ def _admin_help() -> str:
         "- `/admin stats` 查看系统统计\n"
         "- `/admin trace [轮数]` 查看最近的 AI 工具调用轨迹，默认 3 轮，最多 10 轮"
     )
-    return "\n\n".join((system, _ADMIN_USER_HELP, _ADMIN_PROJECT_HELP, _ADMIN_FACT_HELP,
-                        _ADMIN_REVIEW_HELP, _ADMIN_ASSUMPTION_HELP, _ADMIN_ORG_HELP, _ADMIN_BLOCK_HELP))
+    return "\n\n".join((system, _ADMIN_USER_HELP, _ADMIN_PROJECT_HELP, _ADMIN_MEETING_HELP,
+                        _ADMIN_FACT_HELP, _ADMIN_REVIEW_HELP, _ADMIN_ASSUMPTION_HELP,
+                        _ADMIN_ORG_HELP, _ADMIN_BLOCK_HELP))
 
 
 def _help_text(role: str, status: str) -> str:
@@ -3766,7 +3885,7 @@ def _help_text(role: str, status: str) -> str:
             "- `/remind cancel [ID]` 取消定时任务\n\n"
             "创建定时任务可在私聊说「每周五下午五点提醒我检查到期待办」，然后确认卡片。"
         )
-        sections.extend((_RISK_HELP, _TODO_HELP, _REVIEW_HELP, _STATUS_HELP,
+        sections.extend((_RISK_HELP, _TODO_HELP, _REVIEW_HELP, _STATUS_HELP, meetings.HELP,
                          notes_and_reminders, workspace.command_help(role)))
     if role == "super_admin":
         sections.append(_admin_help())

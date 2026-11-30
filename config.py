@@ -1,8 +1,11 @@
 import os
 import secrets
+import logging
 from dotenv import load_dotenv
 
 load_dotenv()
+
+log = logging.getLogger(__name__)
 
 FEISHU_APP_ID = os.environ["FEISHU_APP_ID"]
 FEISHU_APP_SECRET = os.environ["FEISHU_APP_SECRET"]
@@ -18,6 +21,28 @@ NOTIFY_SERVICE_STATUS = os.getenv("NOTIFY_SERVICE_STATUS", "false").strip().lowe
     "1", "true", "yes", "on"
 )
 MAX_HISTORY = int(os.getenv("MAX_HISTORY", "20"))
+
+
+def _parse_ingest_keys(raw: str) -> list[dict[str, str]]:
+    """Parse channel:uploader:key entries without ever logging credential material."""
+    entries: list[dict[str, str]] = []
+    for index, item in enumerate(raw.split(","), start=1):
+        item = item.strip()
+        if not item:
+            continue
+        parts = item.split(":", 2)
+        if len(parts) != 3 or not all(part.strip() for part in parts):
+            log.warning("Skipping malformed INGEST_KEYS entry at position %d", index)
+            continue
+        channel, uploader_open_id, key = (part.strip() for part in parts)
+        entries.append({"channel": channel, "uploader_open_id": uploader_open_id, "key": key})
+    return entries
+
+
+INGEST_KEYS = _parse_ingest_keys(os.getenv("INGEST_KEYS", ""))
+INTAKE_STORE_DIR = os.getenv(
+    "INTAKE_STORE_DIR", os.path.join(os.path.dirname(__file__), "data", "intake")
+)
 
 # Web 管理后台 session 签名密钥。未配置时每次重启生成新密钥（重启后需重新登录）。
 SESSION_SECRET = os.getenv("SESSION_SECRET") or secrets.token_hex(32)

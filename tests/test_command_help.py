@@ -36,6 +36,7 @@ class CommandHelpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("`/schedule list all`", member)
         self.assertIn("`/schedule show [ID]`", member)
         self.assertNotIn("`/workspace", member)
+        self.assertNotIn("`/meeting", member)
 
         pm = await self.help_for("pm")
         self.assertIn(workspace.command("pm", "/workspace help"), pm)
@@ -43,6 +44,8 @@ class CommandHelpTests(unittest.IsolatedAsyncioTestCase):
                         "task", "compare", "jobs", "result", "cancel"):
             self.assertIn(f"`/workspace {command} 项目", pm)
         self.assertIn("`/remind cancel [ID]`", pm)
+        for command in ("list", "show", "move"):
+            self.assertIn(f"`/meeting {command}", pm)
         self.assertNotIn("`/admin", pm)
         self.assertNotIn("`/workspace bind", pm)
 
@@ -52,6 +55,8 @@ class CommandHelpTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"`/workspace {command} 项目", admin)
         for command in ("trace", "list", "add", "update", "enable", "disable", "delete", "review run"):
             self.assertIn(f"`/admin {command}", admin)
+        self.assertIn("`/admin meeting reindex`", admin)
+        self.assertIn("`/admin project alias", admin)
 
     async def test_inactive_accounts_see_only_public_commands(self):
         db.update_user("pm", status="pending")

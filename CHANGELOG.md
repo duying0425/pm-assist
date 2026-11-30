@@ -1,5 +1,15 @@
 # pm-assist 变更历史
 
+## v1.8.1 — 会议接入与内部分拣
+
+- 新增 `meetings.py` 处理器，用 PyYAML 解析 `pm-meeting/1`，归一摘要、决议、行动项和逐字稿；区分拒收错误与可保守登记的正文告警；提供无 `.env` 也能运行的 `python -m intake check`。
+- 新增统一收件接口 `POST /api/ingest`，按 `INGEST_KEYS` 验证渠道和上传人，支持 Markdown/JSON、2 MB 上限和 `dry_run`。按 `schema` 分发到注册处理器，接口报告统一使用 `item_id`，会议保留 `meeting_id`。托管原件按资料类型原子写入 `INTAKE_STORE_DIR`（默认 `data/intake`），SQLite 中保存相对路径。入库失败时回收本次原件，重试可覆盖未登记的同名原件。
+- 格式校验只对 `visibility`、时间和文件头结构拒收；`category`、`side`、`artifact`、`mapping` 等推荐取值以外的值告警照收，避免模型生成的一个词导致整份纪要被拒。
+- 新增 `meetings`、`meeting_sources`、`meeting_items`、`meeting_lines` 索引与 `projects.aliases`。同渠道内容哈希去重，按 `minute_token` / `audio_sha256` 合并，同渠道同 token 的新版替代派生索引但保留旧原件。
+- 内部分拣依次使用已关联会议的原归属、上传人有权指定的项目、项目名称或别名、限时的异步模型和人工卡片。私人会议按上传人隔离。
+- PM 和管理员可用私聊 `.md` 文件登记及 `/meeting list`、`/meeting show`、`/meeting move` 核对。`/admin meeting reindex` 跳过有效原件无法读取或校验失败的会议，并保留匹配条目的 `todo_id`。管理员可用 `/admin project alias` 维护别名。
+- 统一收件、权限、分拣分别由 `intake.py`、`access.py`、`routing.py` 提供。通用回执和待分拣卡片沿用会议展示文案。携带 `kind`、`id`、`target` 的 `intake_assign` 支持飞书新旧回调，拒绝时仅弹出提示，成功和幂等点击时更新卡片。
+
 ## v1.8.0 — 统一工具循环（参照 learn-claude-code s01–s17）
 
 - 所有对话入口（私聊、群聊、澄清卡回调、定时任务）共用 `agent.py` 的一个工具循环。模型能看到授权项目内的文件路径、类型、大小、修改时间和路径日期，可读取自己找到的任意文件，答复由模型组织，服务端只在末尾附实际读过的文件来源。

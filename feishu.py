@@ -5,6 +5,8 @@ import time
 import logging
 import httpx
 
+import routing
+
 _token_cache: dict = {"value": None, "expires_at": 0}
 log = logging.getLogger(__name__)
 
@@ -227,6 +229,48 @@ async def get_message(message_id: str, app_id: str, app_secret: str) -> dict | N
         return None
 
 
+async def download_message_resource(message_id: str, file_key: str,
+                                    app_id: str | None = None,
+                                    app_secret: str | None = None) -> bytes:
+    """Download a file attached to a Feishu message.
+
+    The optional credentials keep the helper convenient for direct use while
+    avoiding a config import unless the two-argument form is actually called.
+    """
+    if not message_id or not file_key:
+        raise RuntimeError("文件消息缺少 message_id 或 file_key")
+    if app_id is None or app_secret is None:
+        import config
+        app_id, app_secret = config.FEISHU_APP_ID, config.FEISHU_APP_SECRET
+    token = await get_tenant_token(app_id, app_secret)
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                f"{FEISHU_BASE}/im/v1/messages/{message_id}/resources/{file_key}",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"type": "file"},
+            )
+        if resp.status_code != 200:
+            code = ""
+            message = ""
+            try:
+                payload = resp.json()
+                code, message = payload.get("code", ""), payload.get("msg", "")
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"飞书文件下载失败（HTTP {resp.status_code}，code={code or '未知'}"
+                f"{f'，{message}' if message else ''}）。请确认应用已开通 im:resource 权限"
+            )
+        return resp.content
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"飞书文件下载失败：{type(exc).__name__}。请确认网络和 im:resource 权限"
+        ) from exc
+
+
 def _split(text: str, limit: int) -> list[str]:
     if len(text) <= limit:
         return [text]
@@ -327,6 +371,100 @@ def build_file_list_card(text: str) -> dict:
 def card_skipped_response() -> dict:
     """通用跳过/错误响应（用于澄清回调等兜底场景）。"""
     return _resp("info", "已跳过", [_md("⏭ 已跳过。")])
+
+
+# ── 资料接入卡片 ──────────────────────────────────────────────
+
+def card_operator(payload: dict) -> str:
+    operator = payload.get("operator", {})
+    if isinstance(operator, dict) and operator.get("open_id"):
+        return str(operator["open_id"])
+    direct = payload.get("open_id", "")
+    if direct:
+        return str(direct)
+    operator_id = payload.get("operator_id", {})
+    if isinstance(operator_id, str):
+        return operator_id
+    if isinstance(operator_id, dict) and operator_id.get("open_id"):
+        return str(operator_id["open_id"])
+    nested = operator.get("operator_id", {}) if isinstance(operator, dict) else {}
+    if isinstance(nested, str):
+        return nested
+    if isinstance(nested, dict) and nested.get("open_id"):
+        return str(nested["open_id"])
+    return str(payload.get("user_id", ""))
+
+
+def build_intake_receipt_card(item: dict, kind: str, evidence: dict, status: str) -> dict:
+    label = item.get("label") or kind
+    routed_by = evidence.get("routed_by", "")
+    missing = item.get("missing") or []
+    warnings = item.get("warnings") or []
+    project = "私人" if item["visibility"] == "personal" else (item["project"] or ("待分拣" if status == "sorting" else "未分配"))
+    reason_suffix = f"：{evidence['reason']}" if evidence.get("reason") else ""
+    lines = [
+        f"**{label}编号**  {item.get('item_id') or '（试运行）'}",
+        f"**标题**  {item.get('title') or '（未填写）'}",
+        f"**日期**  {(item.get('start') or '（未填写）')[:10]}",
+        f"**项目**  {project}",
+        f"**分拣依据**  {routing.method_label(routed_by, label, '待模型分拣')}"
+        f"{reason_suffix}",
+        f"**缺失项**  {'、'.join(missing) if missing else '无'}",
+    ]
+    if item.get("count_text"):
+        lines.insert(-1, f"**内容计数**  {item['count_text']}")
+    if warnings:
+        lines.append("**告警**\n" + "\n".join(f"- {item}" for item in warnings[:10]))
+        if len(warnings) > 10:
+            lines.append(f"另有 {len(warnings) - 10} 条告警{item.get('warning_hint', '')}。")
+    color = "yellow" if status in ("sorting", "unassigned") else "green"
+    return _card(
+        [_md("\n\n".join(lines))],
+        header=_header(f"{label}登记回执 · {item.get('item_id') or ''}", color),
+        forward=False,
+    )
+
+
+def build_intake_sorting_card(item: dict, kind: str, projects: list[dict], reason: str = "") -> dict:
+    label = item.get("label") or kind
+    orgs = item.get("participant_orgs") or []
+    summary = (item.get("summary") or "（无摘要）").strip()
+    if len(summary) > 300:
+        summary = summary[:300] + "…"
+    details = [
+        f"**{label}编号**  {item['item_id']}",
+        f"**标题**  {item.get('title') or '（未填写）'}",
+        f"**日期**  {(item.get('start') or '（未填写）')[:10]}",
+        f"**参与方单位**  {'、'.join(orgs) if orgs else '（未填写）'}",
+        f"**摘要片段**\n{summary}",
+        f"**分拣理由**\n{reason or item['routing'].get('reason') or '规则和模型均未能确定项目'}",
+    ]
+    elements: list[dict] = [_md("\n\n".join(details)), {"tag": "hr"}]
+    choices = [(project["name"], "primary") for project in projects] + [("私人", ""), ("忽略", "danger")]
+    buttons = [{
+        "tag": "button", "text": {"tag": "plain_text", "content": target},
+        "value": {"action": "intake_assign", "kind": kind, "id": item["id"], "target": target},
+        **({"type": style} if style else {}),
+    } for target, style in choices]
+    for index in range(0, len(buttons), 2):
+        elements.append(_button_row(buttons[index:index + 2]))
+    return _card(elements, header=_header(f"{label}待分拣", "yellow"), forward=False)
+
+
+def card_intake_assignment_response(item: dict | None, message: str,
+                                    *, toast_type: str = "success") -> dict:
+    if item is None:
+        return {"toast": {"type": "error", "content": message}}
+    label = item["label"]
+    return _resp(
+        toast_type,
+        message,
+        [_md(
+            f"**{item['item_id']} {item['title'] or f'未命名{label}'}**\n\n"
+            f"处理结果：{routing.project_label(item)}\n\n{message}"
+        )],
+        header=_header(f"{label}分拣结果", "green" if toast_type == "success" else "yellow"),
+    )
 
 
 # ── 注册审批卡片 ───────────────────────────────────────────────

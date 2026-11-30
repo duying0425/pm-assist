@@ -12,6 +12,9 @@
 - 协作风格：直接给可运行代码；说"你决定"时直接选最优方案执行，无需再问
 
 ## 部署信息
+> [!WARNING]
+> 业务已迁到 NAS 镜像发布（见 `docs/项目自动化/实施与验收计划.md` 阶段 2A 与各版本发布记录）。本节和「服务管理规范」仍是迁移前的阿里云 systemd / scp 流程，待按 NAS 实际发布步骤改写，发布前先向用户确认流程。
+
 - 服务器：SSH 配置名 `aliyun`（本地 `~/.ssh/config` 中预设），用户 `duyingfang`，Ubuntu 24.04
 - 项目目录：`~/pm-assist`（虚拟环境在 `~/pm-assist/venv`）
 - 服务管理：systemd 用户服务（`~/.config/systemd/user/pm-assist.service`），开机自启
@@ -19,7 +22,7 @@
 - 公网地址：`https://pm.tmhcorps.cn`（Cloudflare 代理 HTTP→HTTPS）
 - nginx 配置：`/etc/nginx/conf.d/apps.conf`（与 chat.tmhcorps.cn 共用）
 - 飞书 Webhook：`https://pm.tmhcorps.cn/webhook/feishu`
-- .env 位置：`~/pm-assist/.env`（含 FEISHU_APP_ID/SECRET/TOKEN、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、SESSION_SECRET、ADMIN_REDIRECT_URI）
+- .env 位置：`~/pm-assist/.env`（含 FEISHU_APP_ID/SECRET/TOKEN、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、INGEST_KEYS、INTAKE_STORE_DIR、SESSION_SECRET、ADMIN_REDIRECT_URI）
 
 ## AI 调用规范
 **必须用 OpenRouter 兼容接口，不得使用 anthropic 包。**
@@ -63,7 +66,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前 `1.8.0`），语义化：`major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前 `1.8.1`），语义化：`major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，scp 时一并上传
 
@@ -82,6 +85,11 @@ pm-assist/
 ├── CHANGELOG.md     # 版本部署记录（每次发版更新）
 ├── VERSION          # 版本号文件，格式 x.y.z
 ├── main.py          # FastAPI 主入口，Webhook 处理，管理员命令，卡片回调，/todo 命令，_agent_turn 对话入口
+├── access.py         # 启用用户与项目权限、资料可见范围
+├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
+├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
+├── routing.py        # 规则与模型分拣、卡片归属动作
+├── meetings.py       # pm-meeting/1 解析、合并重建、会议展示和命令
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
@@ -101,7 +109,8 @@ pm-assist/
 │   ├── setup.sh          # 一键部署脚本
 │   └── start.sh          # 启动脚本
 ├── backups/         # DB 每日自动备份（03:00 执行，保留最近 7 份，服务器上）
-└── logs/app.log     # 运行日志（服务器上）
+├── logs/app.log     # 运行日志（服务器上）
+└── data/intake/   # 统一收件原件托管区（INTAKE_STORE_DIR 可改写）
 ```
 
 ## 数据库结构
@@ -197,11 +206,21 @@ open_id / name / role(super_admin|pm|member) / project / status(pending|active|r
 
 **projects**
 ```
-name / description / created_by / active / updated_at
+name / description / aliases（逗号分隔）/ created_by / active / updated_at
 ```
 默认种入「雅迪」项目；`init_db()` 自动处理 updated_at 列升级（幂等）。
 
 ### 其他表
+
+**meetings**：一场合并后的会议卡片。`id / project / title / start / end / day / category / visibility / uploader / participants(JSON) / summary / transcript_source_id / status(active|unassigned|archived) / missing / inferred / warnings / routed_by / routing_reason / routing_history / created_at / updated_at`。`M{id}` 是对外编号；`transcript_source_id` 指向卡片优先使用的逐字稿，其他来源行仍保留；`routing_history` 保留模型、人工卡片和 `/meeting move` 的历次分拣。
+
+**meeting_sources**：一份来源原件。`id / meeting_id / channel / producer / artifact / minute_url / minute_token / audio_sha256 / content_sha256 / location / path / uploader / version / superseded_by / received_at / report(JSON)`。同渠道同 token 新版用 `superseded_by` 替代旧版派生索引，旧行和旧原件不删除。
+
+**meeting_items**：派生的决议/行动项。`id / meeting_id / source_id / kind(decision|action) / owner / due / done / text / todo_id`。
+
+**meeting_lines**：各有效逐字稿来源的逐行索引。`source_id / seq / ts / speaker / name / text`，联合主键为 `(source_id, seq)`；卡片计数按 `meetings.transcript_source_id` 的优先来源计算。
+
+会议索引：`meetings(project, day)`、`meeting_items(owner)`、`meeting_lines(source_id, seq)`；另有来源哈希、token、音频哈希和 meeting_id 索引用于去重与重建。
 
 **conversations**：`id / chat_id / role(user|assistant) / content / project / uses_files / trace / created_at`，按 chat_id 隔离，`/clear` 清空。`project` 记录消息涉及的项目（多项目逗号分隔），`uses_files` 标记用过项目文件，`trace` 是工具轨迹附注（不含正文）；加载历史时按当前权限过滤。
 
@@ -219,7 +238,7 @@ name / description / created_by / active / updated_at
 
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
-**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`。
+**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -228,6 +247,15 @@ name / description / created_by / active / updated_at
 `init_db()` 自动创建全部表和索引（幂等），含 facts/todos/conversations/processed_events 四个查询索引。
 
 ## 关键函数（db.py）
+
+**统一收件与会议接入**：
+- `meetings.parse(text)` → 解析校验不读取台账和飞书配置；空值如实进 `missing`，正文坏行保守登记并给章节/行号告警。
+- `intake.receive(...)` → 读取 YAML 的 `schema`，交给注册的处理器。会议处理器调用规则分拣，托管原件后登记来源、去重合并并重算索引。`project` 按上传人权限校验，已完成分拣的关联会议保留原归属，私人会议按上传人隔离。并入时若已有有效原件无法读取或校验失败，本次入库回滚并清理新原件。
+- `routing.classify_with_model(input, projects)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。处理器写回时校验资料仍待分拣。
+- `meetings.reindex()` → 依据原件重建卡片、条目和逐字稿行，保留分拣历史和匹配条目的 `todo_id`。有效原件无法读取或校验失败时，保留该会议的现有索引并报告会议编号、来源编号和原因。
+- `meetings.card(id)` → 会议详情、回执和待分拣卡共用的序列化数据。通用报告返回 `item_id`，会议同时返回相同的 `meeting_id`。
+- `access.check_project / access.visible_items_sql` → 统一显式项目权限和资料查询范围。
+- `db.get_meeting* / list_meeting* / set_meeting_route` → 会议查询、写入与重建使用，可在同一事务中传入连接。归属更新集中写入分拣历史。
 
 **四层上下文**：
 - `get_full_context(project)` → 返回结构化 dict（dept_assumptions / project_assumptions / risks / schedule / decisions / references / todos）；v1.8.0 起只用于洗盘、状态汇报和 `agent_context=full` 回退
@@ -361,6 +389,11 @@ name / description / created_by / active / updated_at
 # 项目状态汇报
 /status run                      立即生成项目状态汇报，结果发送给所有管理员和 PM
 
+# 会议索引（仅私聊）
+/meeting list [起始日期 [结束日期]]
+/meeting show M12
+/meeting move M12 项目名|私人
+
 # 风险管理
 /risk list [open|all]
 /risk show [ID]                                 完整正文 + 关联待办
@@ -411,7 +444,11 @@ name / description / created_by / active / updated_at
 # 项目管理
 /admin project list  /admin project add [名称] | [描述]
 /admin project close [ID]  /admin project open [ID]
+/admin project alias [项目名] [别名1,别名2]   不带别名表示清空
 /admin project bind [项目名]  /admin project unbind  /admin project bindings
+
+# 会议索引
+/admin meeting reindex
 
 # AI 洗盘模式配置（管理员专用）
 /admin review status
@@ -438,15 +475,20 @@ name / description / created_by / active / updated_at
 ```
 ADMIN_OPEN_IDS=ou_d1ccad1071d7daf767337953ffeb317a,ou_佟海鹏的open_id
 NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
+INGEST_KEYS=doubao:ou_上传人的open_id:高熵随机密钥
+INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 ```
 - `ADMIN_OPEN_IDS`：有权使用 `/admin` 命令；审批卡片发给所有管理员
 - `NOTIFY_OPEN_IDS`：只收日报，无管理权限
+- `INGEST_KEYS`：统一收件密钥，格式 `渠道:上传人open_id:密钥`，多项逗号分隔。格式错误项启动时跳过并只记录位置，不打印密钥。密钥对应的上传人必须是 active 的 `pm` 或 `super_admin`。
+- `INTAKE_STORE_DIR` 是统一收件的托管原件目录，默认 `<仓库>/data/intake`。原件按 `<kind>/<YYYY-MM>/<来源编号>-<哈希前 8 位>.<扩展名>` 存放。托管来源保存相对路径，读取兼容已有绝对路径。
 - APScheduler 早报发送给 `ADMIN_OPEN_IDS | NOTIFY_OPEN_IDS` 全量
 - 手动 `/review run` 发送给 `.env ADMIN_OPEN_IDS` + 数据库中 active 的 `super_admin` 和 `pm`
 - 获取 open_id：让对方发一条消息，从 `logs/app.log` 找 `sender=ou_xxx`
 
 ## 飞书应用配置要点
 - 事件订阅：`im.message.receive_v1` + `card.action.trigger` + `application.bot.menu_v6`（三个都必须订阅）
+- 权限：私聊下载 `.md` 文件需要应用开通 `im:resource`；缺少时下载接口会返回可读错误。
 - 快捷菜单：在飞书开放平台 → 应用能力 → 机器人 → 快捷菜单中配置，event_key 须与下表完全一致
 - 回调地址：`https://pm.tmhcorps.cn/webhook/feishu`
 - 卡片回调响应格式：`{"toast":..., "card":{"type":"raw","data":{...}}}`（缺少此格式会报错200672）
@@ -496,6 +538,8 @@ NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 | 14 | AI 澄清问题 | `build_clarify_card(question, opts, chat_id, sender_open_id)` | 解析到 `===CLARIFY===` 块 |
 | 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today)` | 定时09:00 / `/review run` / `/status run` |
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
+| 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, status)` | 正式登记且非重复时发上传人；`system_settings.intake_receipt=0` 可关闭 |
+| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时发上传人和全部管理员 |
 
 **卡片交互 action 汇总**：
 
@@ -514,6 +558,7 @@ NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 | `view_todo_detail` | 原地更新为卡片11 |
 | `view_fact_detail` | 原地更新为卡片7 |
 | `clarify_option` | 原地占位 + 异步 `_clarify_and_respond` |
+| `intake_assign` | `value` 带 `kind`、`id`、`target`。管理员，或上传人且有目标项目权限，可选择项目、私人或忽略。重复点击幂等 |
 
 **卡片2分组**（kind/type 决定所在分组，无内容的组不显示）：
 - ⚠️ 风险/问题：`kind=new_fact`，type∈{risk,issue,blocker,dependency}
@@ -528,6 +573,10 @@ NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 - 飞书卡片回调响应 body 必须包含 `card.type="raw"` 和 `data` 包装层
 - APScheduler 的定时任务在服务重启后重新注册，若服务在 09:00 后重启，当天洗盘+早报会跳过（次日才补跑）
 - 飞书更新卡片消息：必须用 `PATCH /im/v1/messages/{id}`（不带 `/body`），`/body` 子路径只支持 text/post，不支持 interactive；schema 2.0 卡片更新时 config 中须加 `"update_multi": true`
+- 飞书私聊文件下载依赖 `im:resource` 权限；开通后需用真实 `.md` 文件验证资源下载。其他文件类型和非 PM/管理员保持原行为。
+- 公网 nginx/Cloudflare 网关必须把 `/api/ingest` 转发到业务实例；仅本机接口测试通过不代表豆包能从公网调用。
+- `INGEST_KEYS` 不绑定项目。生成密钥可用 `python -c "import secrets; print(secrets.token_urlsafe(32))"`；写入服务器 `.env` 后重启服务，不要把密钥放在 URL、日志或仓库。
+- `python -m intake check` 刻意不连接台账，因此不会执行关联会议、名称或别名分拣，报告注明「未连接台账，项目分拣未执行」。
 - **scp 注意**：本地路径必须用正斜杠 `/c/Users/...`，反斜杠在 bash 中会导致 scp 静默失败
 - AI 洗盘 `direct` 模式自动执行，请先用 `/review run report` 观察建议质量再切换；`report_only` 为默认推荐模式
 - 飞书 `mentions` 字段中**没有 `is_bot` 属性**；判断 Bot 是否被 @需对比 Bot 自身 open_id（启动时由 `/bot/v3/info` 拉取，存于全局 `BOT_OPEN_ID`）
@@ -541,7 +590,7 @@ NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 
 ## 服务器当前状态
-- **代码版本：v1.8.0（2026-11-30 本地完成，待 NAS 真实模型回放后部署）**；线上运行版本以飞书 `/version` 为准（NAS 上为 `1.7.1-ee05617`）
+- **代码版本：v1.8.1（2026-11-30 本地完成，未部署）**；线上运行版本以飞书 `/version` 为准。v1.8.0 的 NAS 真实模型回放，以及 v1.8.1 的豆包 HTTP、飞书 `im:resource`、公网 `/api/ingest` 和真实 OpenRouter 分拣均待现场验证。
 - Web 后台地址：`https://pm.tmhcorps.cn/admin/`（飞书 OAuth 认证，super_admin / pm 可访问）
 - Web 后台头部显示当前版本号（`/api/version` 接口读取 VERSION 文件）
 - Web 后台支持完整 URL 路由：tab 切换和编辑框均同步地址栏，支持浏览器前进/后退，可直接分享 `?tab=facts&edit=82` 深链
@@ -564,7 +613,9 @@ NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 - Aliyun 取 token 脚本：`tools/get_user_access_token.sh`，安装副本在 `~/get_user_access_token.sh`，含中文用法；读取现有 `.env`，输出 `~/user_access_token.json`（`0600`），支持立即更新和飞书身份验证。同步脚本不需要重启服务。
 
 ## 待开发
+完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] fact 正文重写：低质量描述生成结构化改写建议，建议走确认卡片，不直接自动覆盖
-- [ ] 多人协作卡片同步：同一批清洗建议任意一人处理后同步刷新其他人卡片状态（当前使用率不高，暂缓）
+- [ ] 多人协作卡片同步：同一批清洗建议或待分拣卡片任意一人处理后同步刷新其他人卡片状态（当前使用率不高，暂缓）
+- [ ] v1.8.1 上线前：每日备份加入 `INTAKE_STORE_DIR` 原件；已有卡片动作（注册审批、建议卡、洗盘卡）校验点击人

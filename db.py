@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 
 import json as _json
 import time as _time
+
+import access
 
 DB_PATH = "pm_assist.db"
 
@@ -148,10 +151,72 @@ def init_db():
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 name        TEXT    UNIQUE NOT NULL,
                 description TEXT    NOT NULL DEFAULT '',
+                aliases     TEXT    NOT NULL DEFAULT '',
                 created_by  TEXT    NOT NULL DEFAULT '',
                 active      INTEGER NOT NULL DEFAULT 1,
                 created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
                 updated_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS meetings (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                project         TEXT    NOT NULL DEFAULT '',
+                title           TEXT    NOT NULL DEFAULT '',
+                start           TEXT    NOT NULL DEFAULT '',
+                "end"           TEXT    NOT NULL DEFAULT '',
+                day             TEXT    NOT NULL DEFAULT '',
+                category        TEXT    NOT NULL DEFAULT '',
+                visibility      TEXT    NOT NULL DEFAULT 'project',
+                uploader        TEXT    NOT NULL DEFAULT '',
+                participants    TEXT    NOT NULL DEFAULT '[]',
+                summary         TEXT    NOT NULL DEFAULT '',
+                transcript_source_id INTEGER DEFAULT NULL,
+                status          TEXT    NOT NULL DEFAULT 'active',
+                missing         TEXT    NOT NULL DEFAULT '[]',
+                inferred        TEXT    NOT NULL DEFAULT '[]',
+                warnings        TEXT    NOT NULL DEFAULT '[]',
+                routed_by       TEXT    NOT NULL DEFAULT '',
+                routing_reason  TEXT    NOT NULL DEFAULT '',
+                routing_history TEXT    NOT NULL DEFAULT '[]',
+                created_at      TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+                updated_at      TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS meeting_sources (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                meeting_id      INTEGER NOT NULL REFERENCES meetings(id),
+                channel         TEXT    NOT NULL,
+                producer        TEXT    NOT NULL DEFAULT '',
+                artifact        TEXT    NOT NULL DEFAULT '',
+                minute_url      TEXT    NOT NULL DEFAULT '',
+                minute_token    TEXT    NOT NULL DEFAULT '',
+                audio_sha256    TEXT    NOT NULL DEFAULT '',
+                content_sha256  TEXT    NOT NULL,
+                location        TEXT    NOT NULL DEFAULT 'managed',
+                path            TEXT    NOT NULL,
+                uploader        TEXT    NOT NULL DEFAULT '',
+                version         INTEGER NOT NULL DEFAULT 1,
+                superseded_by   INTEGER DEFAULT NULL,
+                received_at     TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+                report          TEXT    NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS meeting_items (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                meeting_id  INTEGER NOT NULL REFERENCES meetings(id),
+                source_id   INTEGER NOT NULL REFERENCES meeting_sources(id),
+                kind        TEXT    NOT NULL,
+                owner       TEXT    NOT NULL DEFAULT '',
+                due         TEXT    NOT NULL DEFAULT '',
+                done        INTEGER NOT NULL DEFAULT 0,
+                text        TEXT    NOT NULL,
+                todo_id     INTEGER DEFAULT NULL
+            );
+            CREATE TABLE IF NOT EXISTS meeting_lines (
+                source_id   INTEGER NOT NULL REFERENCES meeting_sources(id),
+                seq         INTEGER NOT NULL,
+                ts          INTEGER DEFAULT NULL,
+                speaker     TEXT    NOT NULL DEFAULT '',
+                name        TEXT    NOT NULL DEFAULT '',
+                text        TEXT    NOT NULL,
+                PRIMARY KEY (source_id, seq)
             );
             CREATE TABLE IF NOT EXISTS system_settings (
                 key         TEXT    PRIMARY KEY,
@@ -215,6 +280,13 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_todos_status_project     ON todos(status, project);
             CREATE INDEX IF NOT EXISTS idx_conversations_chat_id    ON conversations(chat_id);
             CREATE INDEX IF NOT EXISTS idx_processed_events_id      ON processed_events(event_id);
+            CREATE INDEX IF NOT EXISTS idx_meetings_project_day     ON meetings(project, day);
+            CREATE INDEX IF NOT EXISTS idx_meeting_items_owner      ON meeting_items(owner);
+            CREATE INDEX IF NOT EXISTS idx_meeting_lines_source_seq ON meeting_lines(source_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_meeting_sources_hash     ON meeting_sources(channel, content_sha256);
+            CREATE INDEX IF NOT EXISTS idx_meeting_sources_token    ON meeting_sources(minute_token);
+            CREATE INDEX IF NOT EXISTS idx_meeting_sources_audio    ON meeting_sources(audio_sha256);
+            CREATE INDEX IF NOT EXISTS idx_meeting_sources_meeting  ON meeting_sources(meeting_id);
         """)
         selection_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_selections)")}
         if "context" not in selection_columns:
@@ -244,6 +316,12 @@ def init_db():
             conn.execute("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))")
         except Exception:
             pass
+        project_columns = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
+        if "aliases" not in project_columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN aliases TEXT NOT NULL DEFAULT ''")
+        meeting_columns = {r["name"] for r in conn.execute("PRAGMA table_info(meetings)")}
+        if "transcript_source_id" not in meeting_columns:
+            conn.execute("ALTER TABLE meetings ADD COLUMN transcript_source_id INTEGER DEFAULT NULL")
         _migrate_legacy(conn)
         _migrate_dimension(conn)
         _seed_initial_project(conn)
@@ -1508,7 +1586,9 @@ def delete_chat_binding(chat_id: str):
 
 def list_chat_bindings() -> list:
     with get_conn() as conn:
-        return conn.execute("SELECT * FROM chat_bindings ORDER BY chat_id").fetchall()
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM chat_bindings ORDER BY chat_id"
+        ).fetchall()]
 
 
 # ── 用户管理 CRUD ─────────────────────────────────────────
@@ -1606,8 +1686,8 @@ def delete_user(open_id: str):
 
 # ── 项目管理 CRUD ─────────────────────────────────────────
 
-def get_project_by_name(name: str) -> dict | None:
-    with get_conn() as conn:
+def get_project_by_name(name: str, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM projects WHERE name=?", (name,)).fetchone()
     return dict(row) if row else None
 
@@ -1627,17 +1707,19 @@ def add_project(name: str, description: str = "", created_by: str = "") -> int:
         return cur.lastrowid
 
 
-def list_projects(active_only: bool = True) -> list:
-    with get_conn() as conn:
+def list_projects(active_only: bool = True, *, conn=None) -> list:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         if active_only:
-            return conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM projects WHERE active=1 ORDER BY id"
             ).fetchall()
-        return conn.execute("SELECT * FROM projects ORDER BY id").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM projects ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
 
 
 def update_project(project_id: int, **kwargs):
-    allowed = {"name", "description", "active"}
+    allowed = {"name", "description", "aliases", "active"}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if not fields:
         return
@@ -1648,6 +1730,264 @@ def update_project(project_id: int, **kwargs):
             f"UPDATE projects SET {sets}, updated_at=datetime('now','localtime') WHERE id=?",
             (*vals, project_id),
         )
+
+
+# ── 会议索引 CRUD ─────────────────────────────────────────
+
+_MEETING_JSON_FIELDS = ("participants", "missing", "inferred", "warnings", "routing_history")
+
+
+def _meeting_row(row) -> dict | None:
+    if not row:
+        return None
+    item = dict(row)
+    for field in _MEETING_JSON_FIELDS:
+        try:
+            item[field] = _json.loads(item.get(field) or "[]")
+        except (TypeError, ValueError):
+            item[field] = []
+    return item
+
+
+def get_meeting(meeting_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM meetings WHERE id=?", (meeting_id,)).fetchone()
+    return _meeting_row(row)
+
+
+def _meeting_source_row(row) -> dict:
+    item = dict(row)
+    try:
+        item["report"] = _json.loads(item.get("report") or "{}")
+    except (TypeError, ValueError):
+        item["report"] = {}
+    return item
+
+
+def get_meeting_source(source_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM meeting_sources WHERE id=?", (source_id,)).fetchone()
+    return _meeting_source_row(row) if row else None
+
+
+def _meeting_sources(conn, meeting_id: int) -> list[dict]:
+    return [_meeting_source_row(row) for row in conn.execute(
+        "SELECT * FROM meeting_sources WHERE meeting_id=? ORDER BY id", (meeting_id,)
+    )]
+
+
+def list_meeting_sources(meeting_id: int, *, conn=None) -> list[dict]:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return _meeting_sources(conn, meeting_id)
+
+
+def _meeting_items(conn, meeting_id: int) -> list[dict]:
+    return [dict(row) for row in conn.execute(
+        "SELECT * FROM meeting_items WHERE meeting_id=? ORDER BY kind, id", (meeting_id,)
+    )]
+
+
+def list_meeting_items(meeting_id: int, *, conn=None) -> list[dict]:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return _meeting_items(conn, meeting_id)
+
+
+def list_meetings_for_user(user: dict, date_from: str = "", date_to: str = "",
+                           limit: int = 50) -> list[dict]:
+    predicate, params = access.visible_items_sql(user, "m")
+    clauses = [predicate, "m.status!='archived'"]
+    if date_from:
+        clauses.append("m.day>=?")
+        params.append(date_from)
+    if date_to:
+        clauses.append("m.day<=?")
+        params.append(date_to)
+    params.append(max(1, min(100, int(limit))))
+    with closing(get_conn()) as conn:
+        rows = conn.execute(
+            "SELECT m.*,"
+            " (SELECT COUNT(*) FROM meeting_items i WHERE i.meeting_id=m.id AND i.kind='decision') decisions_count,"
+            " (SELECT COUNT(*) FROM meeting_items i WHERE i.meeting_id=m.id AND i.kind='action') actions_count,"
+            " (SELECT COUNT(*) FROM meeting_lines l WHERE l.source_id=m.transcript_source_id) transcript_lines"
+            f" FROM meetings m WHERE {' AND '.join(clauses)}"
+            " ORDER BY m.start DESC, m.id DESC LIMIT ?",
+            params,
+        ).fetchall()
+    return [_meeting_row(r) for r in rows]
+
+
+def can_view_meeting(user: dict, meeting_id: int) -> bool:
+    with closing(get_conn()) as conn:
+        return _select_meeting(conn, meeting_id, user or {}) is not None
+
+
+def _select_meeting(conn, meeting_id: int, visible_to: dict | None):
+    predicate, params = access.visible_items_sql(visible_to, "m") if visible_to is not None else ("1", [])
+    return conn.execute(
+        f"SELECT m.* FROM meetings m WHERE m.id=? AND ({predicate})", [meeting_id, *params]
+    ).fetchone()
+
+
+@contextmanager
+def meeting_transaction(*, write: bool = False):
+    with closing(get_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield conn
+
+
+def get_meeting_details(meeting_id: int, *, visible_to: dict | None = None, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else meeting_transaction() as conn:
+        meeting = _meeting_row(_select_meeting(conn, meeting_id, visible_to))
+        if not meeting:
+            return None
+        sources = _meeting_sources(conn, meeting_id)
+        items = _meeting_items(conn, meeting_id)
+        row = conn.execute(
+            "SELECT COUNT(*) FROM meeting_lines WHERE source_id=?",
+            (meeting.get("transcript_source_id"),),
+        ).fetchone()
+    meeting["sources"] = sources
+    meeting["items"] = items
+    meeting["counts"] = {
+        "decisions": sum(i["kind"] == "decision" for i in items),
+        "actions": sum(i["kind"] == "action" for i in items),
+        "transcript_lines": row[0],
+    }
+    return meeting
+
+
+def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "project",
+                      status: str = "active", routed_by: str, reason: str,
+                      actor: str = "", only_unassigned: bool = False,
+                      visible_to: dict | None = None, conn=None, at: str | None = None) -> dict | None:
+    """Update assignment and append one entry to its audit history in the same transaction."""
+    with nullcontext(conn) if conn is not None else meeting_transaction(write=True) as conn:
+        current = _meeting_row(_select_meeting(conn, meeting_id, visible_to))
+        if not current:
+            return None
+        if only_unassigned and (current["status"] != "unassigned" or current["visibility"] == "personal"):
+            return None
+        history = current["routing_history"]
+        history.append({
+            "project": project,
+            "visibility": visibility,
+            "status": status,
+            "routed_by": routed_by,
+            "reason": reason,
+            "actor": actor,
+            "at": at or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        conn.execute(
+            "UPDATE meetings SET project=?, visibility=?, status=?, routed_by=?, routing_reason=?,"
+            " routing_history=?, updated_at=datetime('now','localtime') WHERE id=?",
+            (project, visibility, status, routed_by, reason,
+             _json.dumps(history, ensure_ascii=False), meeting_id),
+        )
+        return _meeting_row(_select_meeting(conn, meeting_id, None))
+
+
+def find_duplicate_meeting_source(conn, *, channel: str, content_hash: str,
+                                  uploader: str, visibility: str) -> dict | None:
+    row = conn.execute(
+        "SELECT s.id source_id, s.meeting_id, m.project, m.visibility, m.status meeting_status,"
+        " 0 blocked FROM meeting_sources s JOIN meetings m ON m.id=s.meeting_id"
+        " WHERE s.channel=? AND s.content_sha256=?"
+        " AND (m.uploader=? OR (m.visibility!='personal' AND ?!='personal'))"
+        " ORDER BY s.id LIMIT 1", (channel, content_hash, uploader, visibility),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def find_linked_meeting_source(conn, *, token: str, audio: str, uploader: str, visibility: str) -> dict | None:
+    clauses, params = [], []
+    for column, value in (("minute_token", token), ("audio_sha256", audio)):
+        if value:
+            clauses.append(f"s.{column}=?")
+            params.append(value)
+    if not clauses:
+        return None
+    row = conn.execute(
+        "SELECT s.*, m.project, m.visibility, m.status meeting_status,"
+        " ((m.visibility='personal' AND m.uploader!=?) OR"
+        " (?='personal' AND m.visibility!='personal' AND (m.status!='unassigned' OR m.uploader!=?)))"
+        " AS blocked FROM meeting_sources s JOIN meetings m ON m.id=s.meeting_id"
+        f" WHERE {' OR '.join(clauses)}"
+        " ORDER BY blocked, (s.superseded_by IS NULL) DESC, s.id DESC LIMIT 1",
+        [uploader, visibility, uploader, *params],
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def next_meeting_source_id(conn) -> int:
+    return conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM meeting_sources").fetchone()[0]
+
+
+def list_meeting_source_paths(conn) -> list[dict]:
+    return [dict(row) for row in conn.execute("SELECT path, location FROM meeting_sources")]
+
+
+def create_meeting(conn, uploader: str) -> int:
+    return conn.execute(
+        "INSERT INTO meetings(id,uploader) SELECT COALESCE(MAX(id),0)+1,? FROM meetings", (uploader,)
+    ).lastrowid
+
+
+def insert_meeting_source(conn, *, source_id: int, meeting_id: int, channel: str, token: str,
+                          content_hash: str, location: str, path: str, uploader: str,
+                          received_at: str, report: dict) -> int | None:
+    previous = conn.execute(
+        "SELECT id, version FROM meeting_sources WHERE meeting_id=? AND channel=?"
+        " AND minute_token=? AND superseded_by IS NULL ORDER BY id DESC LIMIT 1",
+        (meeting_id, channel, token),
+    ).fetchone() if token else None
+    version = int(previous["version"] or 1) + 1 if previous else 1
+    conn.execute(
+        "INSERT INTO meeting_sources(id,meeting_id,channel,minute_token,content_sha256,location,path,"
+        " uploader,version,received_at,report) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (source_id, meeting_id, channel, token, content_hash, location, path, uploader, version,
+         received_at, _json.dumps(report, ensure_ascii=False)),
+    )
+    if previous:
+        conn.execute("UPDATE meeting_sources SET superseded_by=? WHERE id=?", (source_id, previous["id"]))
+        return previous["id"]
+    return None
+
+
+def update_meeting_source(conn, source_id: int, *, producer: str, artifact: str, minute_url: str,
+                          minute_token: str, audio_sha256: str, report: dict) -> None:
+    conn.execute(
+        "UPDATE meeting_sources SET producer=?, artifact=?, minute_url=?, minute_token=?,"
+        " audio_sha256=?, report=? WHERE id=?",
+        (producer, artifact, minute_url, minute_token, audio_sha256, _json.dumps(report, ensure_ascii=False), source_id),
+    )
+
+
+def replace_meeting_index(conn, meeting_id: int, *, fields: dict, items: list[tuple], lines: list[tuple]) -> None:
+    conn.execute("DELETE FROM meeting_items WHERE meeting_id=?", (meeting_id,))
+    conn.execute(
+        "DELETE FROM meeting_lines WHERE source_id IN (SELECT id FROM meeting_sources WHERE meeting_id=?)",
+        (meeting_id,),
+    )
+    conn.executemany(
+        "INSERT INTO meeting_items(meeting_id,source_id,kind,owner,due,text,done,todo_id) VALUES(?,?,?,?,?,?,?,?)",
+        items,
+    )
+    conn.executemany("INSERT INTO meeting_lines(source_id,seq,ts,speaker,name,text) VALUES(?,?,?,?,?,?)", lines)
+    conn.execute(
+        'UPDATE meetings SET title=:title, start=:start, "end"=:end, day=:day, category=:category,'
+        ' participants=:participants, summary=:summary, transcript_source_id=:transcript_source_id,'
+        ' missing=:missing, inferred=:inferred, warnings=:warnings, updated_at=datetime(\'now\',\'localtime\')'
+        ' WHERE id=:id',
+        {"id": meeting_id, **fields, **{
+            field: _json.dumps(fields[field], ensure_ascii=False)
+            for field in ("participants", "missing", "inferred", "warnings")
+        }},
+    )
+
+
+def meeting_ids_and_source_count(conn) -> tuple[list[int], int]:
+    ids = [row[0] for row in conn.execute("SELECT id FROM meetings ORDER BY id")]
+    return ids, conn.execute("SELECT COUNT(*) FROM meeting_sources").fetchone()[0]
 
 
 # ── 系统统计 ──────────────────────────────────────────────
