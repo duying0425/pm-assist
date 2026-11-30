@@ -596,7 +596,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 
 ## 服务器当前状态
-- **线上版本：v1.8.1，镜像 `pm-assist:1.8.1-ac8b1df`（2026-11-30 21:01 切换）**；以飞书 `/version` 为准。发布检查 103 项测试在 Linux 全部通过，上线后 `live.py` 与公网 `/api/ingest`（无密钥 401、豆包模板试运行分到 719）均通过。豆包正式推送、飞书 `im:resource`（私聊发文件）、待分拣卡片真实点击和真实模型分拣待现场验证。
+- **线上版本：v1.8.1 补丁，镜像 `pm-assist:1.8.1-89257d7`（2026-11-30 21:49 切换，上一版 `1.8.1-ac8b1df`）**；以飞书 `/version` 为准。发布检查 113 项测试在 Linux 全部通过，上线后 `live.py`（分拣范围 719+默认、模型输出上限 1500、原件镜像 5/5、审批卡拒绝非管理员）和公网 `/api/ingest` 均通过。豆包已真实推送 5 场会议并经待分拣卡片处理；飞书 `im:resource`（私聊发文件）待验证。
 - Web 后台地址：`https://pm.tmhcorps.cn/admin/`（飞书 OAuth 认证，super_admin / pm 可访问）
 - Web 后台头部显示当前版本号（`/api/version` 接口读取 VERSION 文件）
 - Web 后台支持完整 URL 路由：tab 切换和编辑框均同步地址栏，支持浏览器前进/后退，可直接分享 `?tab=facts&edit=82` 深链
