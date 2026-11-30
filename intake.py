@@ -234,6 +234,32 @@ def store_original(text: str, *, kind: str, month: str, source_id: int, sha256: 
     return relative
 
 
+def backup_originals(dest: str | Path) -> int:
+    """Mirror stored originals into `dest`; returns how many files were copied.
+
+    Originals are only ever added (a new version is a new file), so copying new or changed
+    files and never deleting keeps a complete copy for restoring the store and reindexing.
+    """
+    import shutil
+
+    import config
+
+    root, dest = Path(config.INTAKE_STORE_DIR), Path(dest)
+    copied = 0
+    if not root.is_dir():
+        return copied
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.name.startswith("."):
+            continue
+        target = dest / path.relative_to(root)
+        if target.is_file() and target.stat().st_size == path.stat().st_size:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        copied += 1
+    return copied
+
+
 def receipt_enabled() -> bool:
     import db
 
@@ -257,12 +283,8 @@ async def finish_sorting(kind: str, item_id: int) -> dict:
     item = handler_for(kind).card(item_id)
     if not routing.is_pending(item):
         return result
-    recipients = set(config.ADMIN_OPEN_IDS)
-    recipients.update(user["open_id"] for user in db.list_users(role="super_admin", status="active"))
-    uploader = item["uploader"]
-    if uploader and access.is_active_staff(db.get_user(uploader)):
-        recipients.add(uploader)
-    card = feishu.build_intake_sorting_card(item, kind, db.list_projects(), result["routing"]["reason"])
+    projects, recipients = routing.sorting_scope(item)
+    card = feishu.build_intake_sorting_card(item, kind, projects, result["routing"]["reason"])
     for open_id in filter(None, recipients):
         try:
             await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)

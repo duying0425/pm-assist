@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -11,7 +12,10 @@ import access
 import db
 import intake
 
+log = logging.getLogger(__name__)
 MODEL_ROUTING_TIMEOUT = 60
+# deepseek-flash reasons before answering; 300 tokens left the answer empty for longer inputs.
+MODEL_ROUTING_MAX_TOKENS = 1500
 _LABELS = {
     "explicit": "调用方指定",
     "name": "名称/别名命中",
@@ -131,7 +135,8 @@ def route(item: RoutingInput, uploader: dict, *, conn=None) -> Route:
                      reason="文件头 visibility 为 personal", warnings=warnings)
     if allowed:
         return Route(explicit, routed_by="explicit", reason=f"调用方明确指定项目 {explicit}", warnings=warnings)
-    matches = _name_matches(item, db.list_projects(conn=conn))
+    candidates = access.intake_projects(uploader, conn=conn)
+    matches = _name_matches(item, [p for p in db.list_projects(conn=conn) if p["name"] in candidates])
     if len(matches) == 1:
         project, term = matches[0]
         return Route(project, routed_by="name", reason=f"project_hint 或标题唯一命中「{term}」", warnings=warnings)
@@ -154,6 +159,10 @@ def _model_payload(item: RoutingInput, projects: list[dict]) -> dict:
             "aliases": [alias for term in _aliases(project) if (alias := clean(term).strip())],
         } for project in projects],
     }
+
+
+class RoutingModelError(RuntimeError):
+    """The model answered without a usable decision."""
 
 
 async def _call_routing_model(payload: dict) -> dict:
@@ -179,9 +188,14 @@ async def _call_routing_model(payload: dict) -> dict:
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
             temperature=0,
-            max_tokens=300,
+            max_tokens=MODEL_ROUTING_MAX_TOKENS,
         )
-    content = response.choices[0].message.content or "{}"
+    choice = response.choices[0]
+    log.info("routing model finish=%s completion_tokens=%s", choice.finish_reason,
+             response.usage.completion_tokens if response.usage else None)
+    content = (choice.message.content or "").strip()
+    if choice.finish_reason == "length" or not content:
+        raise RoutingModelError("模型未给出结果（输出被截断或为空）")
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE)
     return json.loads(content)
 
@@ -197,7 +211,8 @@ async def classify_with_model(
         reason = intake.sanitize_text(str(decision.get("reason") or "")).strip()[:500]
         confidence = str(decision.get("confidence") or "").lower()
     except Exception as exc:
-        return Route(routed_by="manual", reason=f"模型分拣失败：{type(exc).__name__}")
+        reason = str(exc) if isinstance(exc, RoutingModelError) else f"模型分拣失败：{type(exc).__name__}"
+        return Route(routed_by="manual", reason=reason)
     if confidence == "high" and any(row["name"] == project for row in projects):
         return Route(project, routed_by="model", reason=reason or "模型高把握命中启用项目")
     if confidence == "high" and project:
@@ -221,11 +236,33 @@ def _sorting_result(item: dict | None) -> dict:
     }
 
 
+def sorting_scope(item: dict) -> tuple[list[dict], set[str]]:
+    """Projects a pending item may go to, and who may decide on its sorting card.
+
+    Normally the uploader decides among their own projects (access.intake_projects). Only when
+    the uploader can no longer act do admins decide, with every active project offered.
+    """
+    import config
+
+    uploader = db.get_user(item["uploader"]) if item.get("uploader") else None
+    projects = db.list_projects()
+    if access.is_active_staff(uploader):
+        names = access.intake_projects(uploader)
+        return sorted((p for p in projects if p["name"] in names), key=lambda p: names.index(p["name"])), {item["uploader"]}
+    admins = set(config.ADMIN_OPEN_IDS) | {u["open_id"] for u in db.list_users(role="super_admin", status="active")}
+    return projects, {open_id for open_id in admins if access.is_active_admin(db.get_user(open_id))}
+
+
 async def sort_with_model(kind: str, item_id: int, *, model_call=None) -> dict:
     handler = intake.handler_for(kind)
     item = handler.card(item_id)
     if is_pending(item):
-        decision = await classify_with_model(handler.routing_input(item), db.list_projects(), model_call=model_call)
+        projects, deciders = sorting_scope(item)
+        # The model only chooses for an uploader who can still act, and only among their projects.
+        if projects and item["uploader"] in deciders:
+            decision = await classify_with_model(handler.routing_input(item), projects, model_call=model_call)
+        else:
+            decision = Route(routed_by="manual", reason="没有可自动归入的项目，请在卡片上选择")
         item = handler.apply_route(item_id, decision=decision, actor="model", only_unassigned=True) or handler.card(item_id)
     return _sorting_result(item)
 
@@ -259,11 +296,13 @@ def handle_assign(value: dict, actor_open_id: str) -> dict:
         return respond(None, f"{label}不存在或已删除")
     actor = db.get_user(actor_open_id)
     is_uploader = access.is_active_staff(actor) and item["uploader"] == actor_open_id
-    if not (access.is_active_admin(actor) or is_uploader) or (item["visibility"] == "personal" and not is_uploader):
-        return respond(None, "无权限：只有管理员，或上传人且对目标项目有权限，才能处理")
+    projects, deciders = sorting_scope(item)
+    personal_of_other = item["visibility"] == "personal" and not is_uploader
+    if actor_open_id not in deciders or not access.is_active_staff(actor) or personal_of_other:
+        return respond(None, "无权限：只有上传人可以分拣自己上传的资料")
     target = str(value.get("target") or "").strip()
-    if target not in ("私人", "忽略") and not access.can_use_project(actor, target):
-        return respond(None, f"目标项目「{target}」不存在、未启用或你无权访问")
+    if target not in ("私人", "忽略") and target not in {p["name"] for p in projects}:
+        return respond(None, f"不能归入项目「{target}」：只能选择你自己的项目或「{access.GENERAL_PROJECT}」")
     if is_pending(item):
         decision, message = _assignment(item, target)
         updated = handler.apply_route(item_id, decision=decision, actor=actor_open_id, only_unassigned=True)

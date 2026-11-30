@@ -545,7 +545,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today)` | 定时09:00 / `/review run` / `/status run` |
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
 | 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, status)` | 正式登记且非重复时发上传人；`system_settings.intake_receipt=0` 可关闭 |
-| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时发上传人和全部管理员 |
+| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目、「默认」、私人、忽略；上传人不可用时发全部管理员 |
 
 **卡片交互 action 汇总**：
 
@@ -564,7 +564,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_todo_detail` | 原地更新为卡片11 |
 | `view_fact_detail` | 原地更新为卡片7 |
 | `clarify_option` | 原地占位 + 异步 `_clarify_and_respond` |
-| `intake_assign` | `value` 带 `kind`、`id`、`target`。管理员，或上传人且有目标项目权限，可选择项目、私人或忽略。重复点击幂等 |
+| `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目、「默认」、私人或忽略；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2分组**（kind/type 决定所在分组，无内容的组不显示）：
 - ⚠️ 风险/问题：`kind=new_fact`，type∈{risk,issue,blocker,dependency}
@@ -603,7 +603,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - `init_db()` 自动创建所有表、索引、幂等执行种子数据，**无需手动迁移**（seed.py / seed_yadi.py / migrate_v2.py 均已内化删除）
 - 首次启动：自动创建 users/projects 表并种入「雅迪」项目；ADMIN_OPEN_IDS 用户首次发消息时自动注册为 super_admin
 - notify.py 已删除（早报卡片构建逻辑内联至 main.py，由 APScheduler 统一调度）
-- DB 每日 03:00 自动备份到 `/state/backups/`（NAS 上 `business/backups/`），保留最近 7 份。收件原件 `business/intake/` 尚未纳入每日备份（见待开发）
+- DB 每日 03:00 自动备份到 `/state/backups/`（NAS 上 `business/backups/`），保留最近 7 份；收件原件同时增量镜像到 `backups/intake/`
 - Docker 容器 `restart: unless-stopped`，NAS 重启后自动恢复
 
 > 历史版本部署记录见 `CHANGELOG.md`；面向 PM 用户的操作手册见 `PM手册.md`（新增命令或交互变更时同步更新）
@@ -624,4 +624,4 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] fact 正文重写：低质量描述生成结构化改写建议，建议走确认卡片，不直接自动覆盖
 - [ ] 多人协作卡片同步：同一批清洗建议或待分拣卡片任意一人处理后同步刷新其他人卡片状态（当前使用率不高，暂缓）
-- [ ] v1.8.1 上线后补强：每日备份加入 `INTAKE_STORE_DIR` 原件；已有卡片动作（注册审批、建议卡、洗盘卡）校验点击人
+- [x] v1.8.1 补丁：每日备份加入收件原件；已有卡片动作（注册审批、建议卡、洗盘卡、澄清卡）校验点击人

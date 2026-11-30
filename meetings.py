@@ -726,7 +726,7 @@ def _register_source(conn, parsed: ParsedMeeting, channel: str, uploader: str,
     meeting_id = linked["meeting_id"] if linked else db.create_meeting(conn, uploader)
     if not linked or (linked["meeting_status"] == "unassigned" and decision.status == "active"):
         _save_route(meeting_id, decision, uploader, conn=conn, only_unassigned=bool(linked),
-                    at=datetime.now(TZ_SHANGHAI).isoformat())
+                    at=datetime.now(TZ_SHANGHAI).isoformat(timespec="seconds"))
     stored_path = relative.as_posix() if location == "managed" else str(intake.resolve_original(relative).absolute())
     evidence = decision.evidence()
     previous = db.insert_meeting_source(

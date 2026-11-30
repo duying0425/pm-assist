@@ -44,6 +44,27 @@ def can_use_project(user: dict | None, name: str, *, conn=None) -> bool:
     return True
 
 
+GENERAL_PROJECT = "默认"
+
+
+def intake_projects(uploader: dict | None, *, conn=None) -> list[str]:
+    """Projects an uploader's materials may be sorted into by rules, the model or a sorting card.
+
+    Only the uploader's own bound project plus the general project 默认, so nothing lands in
+    another PM's project unless someone moves it deliberately (/meeting move). An admin
+    without a bound project may use every active project, matching main._resolve_project.
+    """
+    import db
+
+    if not is_active_staff(uploader):
+        return []
+    active = [project["name"] for project in db.list_projects(conn=conn)]
+    own = uploader.get("project") or ""
+    if not own and is_active_admin(uploader):
+        return active
+    return sorted((name for name in active if name in (own, GENERAL_PROJECT)), key=lambda name: name != own)
+
+
 def visible_items_sql(user: dict, alias: str) -> tuple[str, list]:
     if not is_active_staff(user):
         return "0", []

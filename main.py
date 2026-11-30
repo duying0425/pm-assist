@@ -13,6 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+import access
 import agent
 import ai_client
 import agent_work
@@ -555,6 +556,11 @@ async def _backup_db():
     except Exception:
         log.exception("DB backup error")
     try:
+        copied = await asyncio.to_thread(intake.backup_originals, Path("backups") / "intake")
+        log.info("Intake originals backup: %d new file(s)", copied)
+    except Exception:
+        log.exception("intake originals backup error")
+    try:
         await asyncio.to_thread(db.prune_agent_traces, int(db.get_setting("agent_trace_days", "30")))
     except Exception:
         log.exception("agent trace pruning error")
@@ -784,6 +790,33 @@ def _save_fact_item(item: dict):
         )
 
 
+_ADMIN_CARD_ACTIONS = {"approve_user", "reject_user"}
+_LEDGER_CARD_ACTIONS = {
+    "merge_one", "merge_all", "skip_merges", "review_action_one", "review_action_all", "skip_review_actions",
+    "suggestion_save_one", "suggestion_skip_one", "suggestion_save_all", "suggestion_skip_all", "clarify_option",
+}
+
+
+def _card_refusal(action: str, chat_id: str, actor_open_id: str) -> dict | None:
+    """Who may press the older card buttons. Returns a toast-only refusal, or None to proceed.
+
+    Approvals need an active admin. Buttons that write or clear ledger items need an active PM or
+    admin, and on a card in a group bound to a project, someone who may use that project.
+    Read-only detail views stay open to whoever received the card.
+    """
+    actor = db.get_user(actor_open_id) if actor_open_id else None
+    refusal = ""
+    if action in _ADMIN_CARD_ACTIONS and not access.is_active_admin(actor):
+        refusal = "无权限：只有管理员可以审批"
+    elif action in _LEDGER_CARD_ACTIONS:
+        bound = db.get_chat_binding(chat_id) if chat_id else None
+        if not access.is_active_staff(actor):
+            refusal = "无权限：只有项目经理或管理员可以操作"
+        elif bound and not access.can_use_project(actor, bound):
+            refusal = f"无权限：你不能操作项目「{bound}」的台账"
+    return {"toast": {"type": "error", "content": refusal}} if refusal else None
+
+
 async def _handle_card_callback(body: dict) -> dict:
     value = body.get("action", {}).get("value", {})
     action = value.get("action")
@@ -792,6 +825,9 @@ async def _handle_card_callback(body: dict) -> dict:
 
     if action == "intake_assign":
         return routing.handle_assign(value, feishu.card_operator(body))
+    refusal = _card_refusal(action, chat_id, feishu.card_operator(body))
+    if refusal:
+        return refusal
 
     # ── 合并确认卡片 ──
     if action == "merge_one":
@@ -1471,6 +1507,9 @@ async def _handle_card_trigger(event: dict) -> dict:
 
         if action == "intake_assign":
             return routing.handle_assign(value, feishu.card_operator(event))
+        refusal = _card_refusal(action, chat_id, feishu.card_operator(event))
+        if refusal:
+            return refusal
 
         # ── 注册审批 ──
         if action == "approve_user":

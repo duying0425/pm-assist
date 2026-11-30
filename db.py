@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import closing, contextmanager, nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import json as _json
 import time as _time
@@ -11,6 +11,7 @@ import time as _time
 import access
 
 DB_PATH = "pm_assist.db"
+SHANGHAI = timezone(timedelta(hours=8))  # routing history and other audit times
 
 # sub_type → dimension mapping (universal PM taxonomy)
 TYPE_TO_DIMENSION = {
@@ -1875,7 +1876,7 @@ def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "
             "routed_by": routed_by,
             "reason": reason,
             "actor": actor,
-            "at": at or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "at": at or datetime.now(SHANGHAI).isoformat(timespec="seconds"),
         })
         conn.execute(
             "UPDATE meetings SET project=?, visibility=?, status=?, routed_by=?, routing_reason=?,"

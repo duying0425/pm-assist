@@ -8,7 +8,82 @@ import intake
 import routing
 
 
+def _buttons(card):
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("tag") == "button":
+                found.append(node)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk(card)
+    return found
+
+
+class _Response:
+    def __init__(self, content, finish_reason):
+        message = type("Message", (), {"content": content})()
+        self.choices = [type("Choice", (), {"message": message, "finish_reason": finish_reason})()]
+        self.usage = type("Usage", (), {"completion_tokens": 1500})()
+
+
+class _FakeClient:
+    def __init__(self, response):
+        async def create(**kwargs):
+            _FakeClient.calls.append(kwargs)
+            return response
+        self.chat = type("Chat", (), {"completions": type("Completions", (), {"create": staticmethod(create)})()})()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
 class RoutingTests(IntakeTestCase):
+    def test_sorting_scope_is_own_project_plus_general(self):
+        pm, admin = db.get_user("pm"), db.get_user("admin")
+        self.assertEqual(["719", "默认"], routing.access.intake_projects(pm))
+        self.assertEqual({p["name"] for p in db.list_projects()}, set(routing.access.intake_projects(admin)))
+        db.update_user("admin", project="719")
+        self.assertEqual(["719", "默认"], routing.access.intake_projects(db.get_user("admin")))
+        self.assertEqual([], routing.access.intake_projects(db.get_user("member")))
+
+    async def test_model_only_sees_uploaders_projects_and_skips_without_them(self):
+        report = self.ingest(meeting_doc(token="scope", title="无项目会议", project_hint=None))
+        model = AsyncMock(return_value={"project": "other", "reason": "像 other", "confidence": "high"})
+        result = await routing.sort_with_model("meeting", int(report["meeting_id"][1:]), model_call=model)
+        payload = model.await_args.args[0]
+        self.assertEqual(["719", "默认"], [p["name"] for p in payload["projects"]])
+        self.assertEqual("unassigned", result["status"])
+
+    async def test_empty_or_cut_off_model_answer_has_a_clear_reason(self):
+        for content, finish in (("", "stop"), ('{"project": "719"', "length")):
+            with self.subTest(finish=finish):
+                _FakeClient.calls = []
+                with patch("openai.AsyncOpenAI", lambda **kwargs: _FakeClient(_Response(content, finish))):
+                    route = await routing.classify_with_model(routing.RoutingInput(title="x"), db.list_projects())
+                self.assertEqual("manual", route.routed_by)
+                self.assertIn("模型未给出结果", route.reason)
+                self.assertEqual(routing.MODEL_ROUTING_MAX_TOKENS, _FakeClient.calls[0]["max_tokens"])
+
+    async def test_admins_decide_only_when_uploader_cannot(self):
+        report = self.ingest(meeting_doc(token="fallback", title="无项目会议", project_hint=None))
+        meeting_id = int(report["meeting_id"][1:])
+        refused = routing.handle_assign({"kind": "meeting", "id": meeting_id, "target": "719"}, "admin")
+        self.assertEqual({"toast"}, set(refused))
+        db.update_user("pm", status="inactive")
+        projects, deciders = routing.sorting_scope(routing.intake.handler_for("meeting").card(meeting_id))
+        self.assertEqual({p["name"] for p in db.list_projects()}, {p["name"] for p in projects})
+        self.assertEqual({"admin"}, deciders)
+        self.assertIn("card", routing.handle_assign({"kind": "meeting", "id": meeting_id, "target": "other"}, "admin"))
+        self.assertEqual("other", db.get_meeting(meeting_id)["project"])
+
     def test_routing_explicit_linked_name_alias_and_ambiguous(self):
         explicit = self.ingest(meeting_doc(token="explicit", title="普通会议", project_hint=None), project="719")
         self.assertEqual("explicit", explicit["routing"]["routed_by"])
@@ -20,15 +95,21 @@ class RoutingTests(IntakeTestCase):
         self.assertEqual("linked", linked["routing"]["routed_by"])
         self.assertEqual("719", linked["project"])
 
-        named = self.ingest(meeting_doc(token="named", title="other 例会", project_hint=None))
-        self.assertEqual("name", named["routing"]["routed_by"])
-        self.assertEqual("other", named["project"])
+        # A PM's upload never lands in another PM's project by name; an unbound admin's may.
+        foreign = self.ingest(meeting_doc(token="named", title="other 例会", project_hint=None))
+        self.assertEqual(("sorting", None), (foreign["status"], foreign["project"]))
+        named = self.ingest(meeting_doc(token="named-admin", title="other 例会", project_hint=None),
+                            uploader_open_id="admin")
+        self.assertEqual(("name", "other"), (named["routing"]["routed_by"], named["project"]))
 
         db.update_project(self.pid, aliases="Alpha")
         alias = self.ingest(meeting_doc(token="alias", title="Alpha 例会", project_hint=None))
         self.assertEqual("719", alias["project"])
 
-        ambiguous = self.ingest(meeting_doc(token="ambiguous", title="719 other 联席会", project_hint=None))
+        own_only = self.ingest(meeting_doc(token="own-only", title="719 other 联席会", project_hint=None))
+        self.assertEqual(("name", "719"), (own_only["routing"]["routed_by"], own_only["project"]))
+        ambiguous = self.ingest(meeting_doc(token="ambiguous", title="719 other 联席会", project_hint=None),
+                                uploader_open_id="admin")
         self.assertEqual("sorting", ambiguous["status"])
         self.assertIn("多个项目", ambiguous["routing"]["reason"])
 
@@ -87,9 +168,12 @@ class RoutingTests(IntakeTestCase):
         result = await intake.finish_sorting("meeting", int(low["meeting_id"][1:]))
         self.assertEqual("unassigned", result["status"])
         self.assertEqual("manual", db.get_meeting(int(low["meeting_id"][1:]))["routed_by"])
-        self.assertGreaterEqual(send.await_count, 2)
+        # Only the uploader decides, and only their own project, 默认, 私人 and 忽略 are offered.
+        self.assertEqual(["pm"], [call.args[0] for call in send.await_args_list])
         sent_card = send.await_args_list[0].args[1]
         self.assertEqual("会议待分拣", sent_card["header"]["title"]["content"])
+        targets = [button["value"]["target"] for button in _buttons(sent_card)]
+        self.assertEqual(["719", "默认", "私人", "忽略"], targets)
 
 
     async def test_model_timeout_falls_back_to_manual_sorting(self):
@@ -152,8 +236,8 @@ class RoutingTests(IntakeTestCase):
         before = db.get_meeting(meeting_id)
         cases = (
             (meeting_id, "719", "other-pm", "无权限"),
-            (meeting_id, "other", "pm", "目标项目"),
-            (meeting_id, "missing", "admin", "目标项目"),
+            (meeting_id, "other", "pm", "不能归入项目"),
+            (meeting_id, "719", "admin", "无权限"),
             ("no-id", "719", "pm", "编号无效"),
             (999, "719", "admin", "不存在"),
         )
