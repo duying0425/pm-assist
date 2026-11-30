@@ -13,3 +13,4 @@ data/hub_tokens.sqlite3*
 *.log
 .venv/
 venv/
+evals/results/

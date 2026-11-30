@@ -29,6 +29,31 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 ```
 用户有自建代理 `router.tmhcorps.cn`，config.py 中 `OPENROUTER_BASE_URL` 已配置。
 
+## Agent 设计原则（v1.8.0 起，改动工作区或工具循环前必读）
+完整说明、问题实例和检查清单见 `docs/项目自动化/Agent开发原则与简化指导.md`。要点：
+- 模型是用户的代理：用户有权看的，模型就能看（文件名、路径、正文均可交给模型，2026-11-30 用户已确认）。权限在工具执行处校验，不靠对模型隐瞒。
+- 不用关键词正则判断自然语言意图；显式 `/workspace`、`/todo` 等命令保留确定性入口。
+- 一个工具循环；所有工具结果回到模型，由模型给最终答复，服务端只追加来源路径。
+- 会话历史就是记忆，不另建服务端选择状态机。
+- 用预算（轮数、条数、字符、时长）控制，不用规则禁止；错误信息要让模型能自行修正。
+- 校验放在边界只做一次；严格的版本校验留给写回审批。
+- 单循环优先，子代理和独立复核要有触发条件。
+- 质量靠回归问题集用真实模型回放，现场问题先改工具描述和返回结构，不要直接加分支。
+- 必须守住：项目权限、路径安全、敏感排除、只读挂载、写入走审批、资料不是指令。
+- 边界挂在工具运行时上（`agent.PRE_HOOKS` / `POST_HOOKS`、`offer`、`resolve_project`、`workspace.check_relative`），handler 只做业务；加工具只加一个 `@tool` handler。
+- 写入类工具只生成提案（`mode="ask"`，确认卡片后才执行）；绑定、解绑、模型开关不注册给模型。
+- 形状固定的流程（洗盘、早报、状态汇报、对照汇总、写回审批）留在代码编排里，开放式问答才进统一循环。
+- 预算按模型窗口计（`usage.prompt_tokens`，`model_context_tokens`），先压缩旧工具结果再停止。
+
+## Agent 运行结构（v1.8.0）
+- 入口：`main._agent_turn` → `ai_client.converse` → `agent.respond` → `agent.run_loop`。私聊、群聊、澄清卡回调、定时任务都走这里；后台任务和子代理走 `agent.run_task`（只读工具、独立上下文）。
+- 工具：`agent_tools.py`（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`、`query_todos`、`query_facts`、`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。文件工具只在私聊、PM/管理员、项目开启模型读取时提供；群聊只有台账和交互工具；成员只有 `query_facts`（里程碑、人员、相关方、知识）。
+- 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。
+- 系统提示只注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）；细节由模型按需查询。`agent_context=full` 可恢复整份台账注入。
+- 历史：`conversations` 的 `project`、`uses_files`、`trace` 列；`agent.history_messages` 按当前权限过滤并附工具轨迹；`conversation_summaries` 保存窗口外对话的摘要。
+- 审计：`agent_traces`（不含正文），`/admin trace [轮数]` 查看；回放：`python -m evals.run`。
+- 详细说明、权限矩阵和可调参数见 `docs/项目自动化/Agent开发原则与简化指导.md`「v1.8.0 实现说明」。
+
 ## 服务管理规范
 用**用户态 systemd**运行（`~/.config/systemd/user/pm-assist.service`），开机自启，崩溃自动恢复。
 - 重启：`systemctl --user restart pm-assist`
@@ -38,7 +63,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前 `1.4.0`），语义化：`major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前 `1.8.0`），语义化：`major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，scp 时一并上传
 
@@ -56,10 +81,16 @@ pm-assist/
 ├── PM手册.md        # 面向 PM 用户的操作手册（命令速查、使用场景说明，随功能更新同步维护）
 ├── CHANGELOG.md     # 版本部署记录（每次发版更新）
 ├── VERSION          # 版本号文件，格式 x.y.z
-├── main.py          # FastAPI 主入口，Webhook 处理，管理员命令，卡片回调，/todo 命令
-├── ai_client.py # AI 对话(chat) + 洗盘(nightly_review) + 分解(decompose_risk)
+├── main.py          # FastAPI 主入口，Webhook 处理，管理员命令，卡片回调，/todo 命令，_agent_turn 对话入口
+├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
+├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
+├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
+├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
+├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
+├── skills/          # 按需加载的工作方法（Markdown）
+├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）
 ├── feishu.py        # 飞书 API：send_reply/send_reply_to_user（统一出口）、所有卡片 builder、卡片响应格式
-├── db.py            # SQLite CRUD：四层数据（assumptions/org_units/facts/todos）+ 用户/项目
+├── db.py            # SQLite CRUD：四层数据（assumptions/org_units/facts/todos）+ 用户/项目 + 历史/审计/定时任务
 ├── web_admin.py     # Web 管理后台 REST API（FastAPI Router，挂载于 /admin）
 ├── config.py        # 环境变量加载（从 .env 读取）
 ├── static/
@@ -172,13 +203,23 @@ name / description / created_by / active / updated_at
 
 ### 其他表
 
-**conversations**：`id / chat_id / role(user|assistant) / content / created_at`，按 chat_id 隔离，`/clear` 清空。
+**conversations**：`id / chat_id / role(user|assistant) / content / project / uses_files / trace / created_at`，按 chat_id 隔离，`/clear` 清空。`project` 记录消息涉及的项目（多项目逗号分隔），`uses_files` 标记用过项目文件，`trace` 是工具轨迹附注（不含正文）；加载历史时按当前权限过滤。
+
+**conversation_summaries**：`chat_id / summary / upto_id / projects / uses_files`，历史窗口外消息的自动摘要，`/clear` 清空。
+
+**agent_traces**：`turn_id / chat_id / open_id / project / depth / round / tool / call_id / args / status / result_chars / duration_ms / prompt_tokens`，每次工具调用一行，每轮对话一行 `tool='__turn__'` 汇总；不含正文，默认保留 30 天。
+
+**agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
+
+**project_workspaces**：`project_id / node / root_alias / model_read / excludes / updated_at`，每个项目唯一生效的工作区配置。
+
+**workspace_jobs**：后台任务（含父子依赖、租约、`notified` 推送标记）。`workspace_selections` 自 v1.8.0 起不再读写，保留供回退。
 
 **pending_notes**（TTL 30 分钟）：`chat_id(PRIMARY KEY) / items_json / created_at`。同一张表用 key 前缀存四种 pending：AI建议/todo确认/洗盘合并/洗盘清洗。
 
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
-**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）。
+**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -189,7 +230,10 @@ name / description / created_by / active / updated_at
 ## 关键函数（db.py）
 
 **四层上下文**：
-- `get_full_context(project)` → 返回结构化 dict，供 AI 注入（dept_assumptions / project_assumptions / risks / schedule / decisions / references / todos）
+- `get_full_context(project)` → 返回结构化 dict（dept_assumptions / project_assumptions / risks / schedule / decisions / references / todos）；v1.8.0 起只用于洗盘、状态汇报和 `agent_context=full` 回退
+- `get_assumptions_context(project)` → Layer 0/1 预设假设，每轮对话注入
+- `get_context_overview(project, dimensions)` → 台账概况（各维度数量、近期里程碑、待办逾期和到期数），每轮对话注入
+- `query_todos(...)` / `query_facts(...)` → Agent 查询工具的 SQL，返回 `{total, items}`
 
 **facts CRUD**：
 - `add_fact(type_, title, body, ...)` → 新增（自动计算 dimension）
@@ -226,25 +270,27 @@ name / description / created_by / active / updated_at
 - 管理员触发洗盘 → 遍历所有活跃项目逐一洗，各项目报告独立发送；PM 触发洗盘 → 仅洗自己绑定的项目（未绑定项目则报错）
 - 建议卡片：PM 只收自己项目的建议；管理员收所有项目建议合并为一张卡片
 
-## AI 上下文注入顺序（ai_client.py）
+## AI 上下文注入顺序（agent.build_system，v1.8.0）
 
 ```
-[静态] 角色定义（PM助手职责 + 语言约束：不说"已记录/已保存"）
-[时间] 当前系统时间（日期与星期，作为基准时间）
+[静态] 角色定义（ai_client.role_text；PM助手职责 + 语言约束：不说"已记录/已保存"）
+[规则] 工作方式（AGENT_RULES）+ 入库建议规则（LEDGER_RULES）；成员只有简短规则
+[时间] 当前日期、星期、时区 Asia/Shanghai
+[用户] 当前对话用户与会话类型（私聊/群聊）
+[项目] 可访问项目及是否可查文件，默认项目
+[技能] skills/ 中可用方法的名称和用途
 [L0]   部门预设假设（铁律/通识，scope=dept/global）
 [L1]   项目专属假设（scope=project）
-[T]    待办事项（open todos + 近14天已完成，带追溯和时间）
-[L2]   活跃风险与问题（带记录/更新时间）
-[L3]   里程碑与计划（带目标日期和时间）
-[L4]   决策记录（带更新时间）
-[L5]   相关方与参考（带更新时间）
+[概况] 台账概况（get_context_overview）；细节由 query_todos / query_facts 按需查询
+[用户表] 系统注册用户（仅管理员）
+[摘要] 较早对话摘要（如有）
 ```
 
-**角色差异**：`member` 仅注入角色定义+部门假设+里程碑/相关方（无 todos/risks/decisions）；`pm` 完整上下文；`super_admin` 完整上下文 + 数据库结构说明 + 注册用户列表。
+**角色差异**：`member` 只有 `query_facts`（里程碑、人员、相关方、知识），概况也只含这些维度；`pm` 全部工具，限本人项目；`super_admin` 全部工具、可查所有项目 + 数据库结构说明 + 注册用户列表。群聊不提供文件工具。
 
 **AI 分解函数**：`decompose_risk(fact)` → 调用 AI 将 risk 条目拆解为 2-6 条可执行 todo（JSON 格式）
 
-**AI 建议格式**：AI 主回复末尾内嵌 `===SUGGESTIONS=== [...JSON...] ===END_SUGGESTIONS===` 块，主流程解析后弹出统一建议确认卡片。
+**AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 
 ## 角色与权限系统
 
@@ -330,11 +376,23 @@ name / description / created_by / active / updated_at
 /todo [内容] plan [ID]           挂到里程碑新建待办
 /todo update [ID] [字段] [值]    字段：title|body|priority|owner|due_date
 /todo done [ID]  /todo cancel [ID]
+
+# 定时任务（私聊说“每周五 17:00 提醒我…”生成建议卡，确认后生效）
+/remind list  /remind cancel [ID]
+
+# 项目工作区（私聊）
+/workspace ls|find|read|status|fields|todo 项目 ...
+/workspace task 项目 文件 | 问题   /workspace compare 项目 文件一 | 文件二 | 问题
+/workspace jobs|result|cancel 项目 [ID]
 ```
 
 ### 管理员专用
 ```
 /admin stats
+/admin trace [轮数]                     最近几轮 AI 对话的工具调用轨迹（不含正文）
+/workspace bind|unbind 项目 [NAS 路径]
+/workspace model 项目 on|off            是否允许模型读取项目文件名和正文
+/workspace exclude 项目 [add|remove 模式]  敏感排除规则（默认已排除 personal/私人/个人 等）
 
 # 统一信息管理
 /admin fact list [type|all]
@@ -462,6 +520,7 @@ NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 - 📅 里程碑：`kind=new_fact`，type=milestone
 - 📋 知识/决策/信息：`kind=new_fact`，其余 type
 - ☐ 待办事项：`kind=new_todo`
+- ⏰ 定时任务：`kind=new_schedule`（确认后写入 `agent_schedules`）
 - ✏️ 更新建议：`kind∈{update_fact,update_todo}`
 
 ## 已知坑
@@ -475,9 +534,14 @@ NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 - Web 后台飞书 OAuth：`/authen/v1/access_token` 不支持请求体带 `app_id+app_secret+code`（飞书文档有误）；必须先 POST `/auth/v3/app_access_token/internal` 拿 `app_access_token`，再用 `Authorization: Bearer {app_access_token}` + body `{grant_type, code}` 换用户信息
 - Web 后台飞书 OAuth：`SESSION_SECRET` 未配置时每次重启生成新密钥（重启后需重新登录），生产建议在 `.env` 固定配置
 - **`db.py` 查询函数须返回 `dict`**：`sqlite3.Row` 对象不支持 `.get()`，凡是 `fetchall()` 的函数若外部代码用 `.get()` 访问字段，必须加 `[dict(r) for r in ...]` 转换；`fetchone()` 用 `dict(row) if row else None`。`list_users()` 已修复（v1.2.1），新增查询函数注意遵守同一规范
+- **换模型时同步 `model_context_tokens`**：压缩和停止阈值按这个窗口计算；窗口填大了会在模型侧报超长，填小了会过早压缩。DeepSeek 中文约 0.6 token/字。
+- **同步阻塞的工具 handler 会被放进线程执行**（`asyncio.to_thread`），不要在 handler 里调用依赖事件循环的代码；需要异步时把 handler 写成 `async def`。
+- **部署要带上 `agent.py`、`agent_tools.py`、`skills/`**：缺少 `skills/` 时只是没有可加载的方法，缺少前两个文件服务无法启动。
+- **回退到 v1.7.1**：直接运行旧镜像即可，v1.8.0 的表和列都是新增；只想恢复整份台账注入时设 `agent_context=full`。
+- **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 
 ## 服务器当前状态
-- **当前版本：v1.4.0（已部署，2026-10-09）**
+- **代码版本：v1.8.0（2026-11-30 本地完成，待 NAS 真实模型回放后部署）**；线上运行版本以飞书 `/version` 为准（NAS 上为 `1.7.1-ee05617`）
 - Web 后台地址：`https://pm.tmhcorps.cn/admin/`（飞书 OAuth 认证，super_admin / pm 可访问）
 - Web 后台头部显示当前版本号（`/api/version` 接口读取 VERSION 文件）
 - Web 后台支持完整 URL 路由：tab 切换和编辑框均同步地址栏，支持浏览器前进/后退，可直接分享 `?tab=facts&edit=82` 深链

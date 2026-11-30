@@ -186,6 +186,30 @@ def init_db():
                 parent_id INTEGER REFERENCES workspace_jobs(id), is_group INTEGER NOT NULL DEFAULT 0,
                 plan TEXT NOT NULL DEFAULT '[]'
             );
+            CREATE TABLE IF NOT EXISTS agent_traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL, chat_id TEXT NOT NULL DEFAULT '',
+                open_id TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', depth INTEGER NOT NULL DEFAULT 0,
+                round INTEGER NOT NULL DEFAULT 0, tool TEXT NOT NULL, call_id TEXT NOT NULL DEFAULT '',
+                args TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', result_chars INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_traces_turn ON agent_traces(turn_id);
+            CREATE INDEX IF NOT EXISTS idx_agent_traces_created ON agent_traces(created_at);
+            CREATE TABLE IF NOT EXISTS agent_schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, open_id TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL, rule TEXT NOT NULL,
+                next_run TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                last_run TEXT NOT NULL DEFAULT '', runs INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_schedules_due ON agent_schedules(status, next_run);
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                chat_id TEXT PRIMARY KEY, summary TEXT NOT NULL, upto_id INTEGER NOT NULL,
+                projects TEXT NOT NULL DEFAULT '[]', uses_files INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
             CREATE INDEX IF NOT EXISTS idx_workspace_jobs_queue ON workspace_jobs(status, id);
             CREATE INDEX IF NOT EXISTS idx_workspace_jobs_parent ON workspace_jobs(parent_id);
             CREATE INDEX IF NOT EXISTS idx_todos_status_project     ON todos(status, project);
@@ -195,6 +219,21 @@ def init_db():
         selection_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_selections)")}
         if "context" not in selection_columns:
             conn.execute("ALTER TABLE workspace_selections ADD COLUMN context TEXT NOT NULL DEFAULT '{}'")
+        # v1.8.0: one effective workspace configuration per project (model access + exclusions).
+        workspace_columns = {r["name"] for r in conn.execute("PRAGMA table_info(project_workspaces)")}
+        if "model_read" not in workspace_columns:
+            conn.execute("ALTER TABLE project_workspaces ADD COLUMN model_read INTEGER")
+        if "excludes" not in workspace_columns:
+            conn.execute("ALTER TABLE project_workspaces ADD COLUMN excludes TEXT NOT NULL DEFAULT '[]'")
+        # v1.8.0: conversation history records which project data a reply used, and a short tool trace.
+        conversation_columns = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)")}
+        for column, ddl in (("project", "TEXT NOT NULL DEFAULT ''"), ("uses_files", "INTEGER NOT NULL DEFAULT 0"),
+                            ("trace", "TEXT NOT NULL DEFAULT ''")):
+            if column not in conversation_columns:
+                conn.execute(f"ALTER TABLE conversations ADD COLUMN {column} {ddl}")
+        job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_jobs)")}
+        if "notified" not in job_columns:
+            conn.execute("ALTER TABLE workspace_jobs ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")
         # upgrade: add dimension column if coming from old schema
         try:
             conn.execute("ALTER TABLE facts ADD COLUMN dimension TEXT NOT NULL DEFAULT ''")
@@ -316,19 +355,102 @@ def get_history(chat_id: str, limit: int) -> list[dict]:
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
-def add_message(chat_id: str, role: str, content: str):
+def add_message(chat_id: str, role: str, content: str, *, project: str = "",
+                uses_files: bool = False, trace: str = "", after_id: int | None = None) -> int | None:
+    """Append a message. With `after_id`, write only while that message still exists,
+    so a reply that arrives after /clear does not bring cleared material back."""
     with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO conversations(chat_id, role, content) VALUES(?,?,?)",
-            (chat_id, role, content),
+        if after_id is not None and not conn.execute(
+                "SELECT 1 FROM conversations WHERE id=? AND chat_id=?", (after_id, chat_id)).fetchone():
+            return None
+        cur = conn.execute(
+            "INSERT INTO conversations(chat_id, role, content, project, uses_files, trace) VALUES(?,?,?,?,?,?)",
+            (chat_id, role, content, project or "", int(bool(uses_files)), trace or ""),
         )
+        return cur.lastrowid
+
+
+def get_history_rows(chat_id: str, limit: int) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, role, content, project, uses_files, trace FROM conversations"
+            " WHERE chat_id=? ORDER BY id DESC LIMIT ?", (chat_id, limit),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def get_messages_between(chat_id: str, after_id: int, before_id: int) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, role, content, project, uses_files FROM conversations"
+            " WHERE chat_id=? AND id>? AND id<? ORDER BY id", (chat_id, after_id, before_id),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_conversation_summary(chat_id: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM conversation_summaries WHERE chat_id=?", (chat_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_conversation_summary(chat_id: str, summary: str, upto_id: int, projects: list[str],
+                              uses_files: bool, expected_upto: int | None) -> bool:
+    """Compare-and-swap on the summarized range; /clear in between wins."""
+    with get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM conversations WHERE id=? AND chat_id=?", (upto_id, chat_id)).fetchone():
+            return False
+        current = conn.execute("SELECT upto_id FROM conversation_summaries WHERE chat_id=?", (chat_id,)).fetchone()
+        if (current["upto_id"] if current else None) != expected_upto:
+            return False
+        conn.execute(
+            "INSERT INTO conversation_summaries(chat_id, summary, upto_id, projects, uses_files) VALUES(?,?,?,?,?)"
+            " ON CONFLICT(chat_id) DO UPDATE SET summary=excluded.summary, upto_id=excluded.upto_id,"
+            " projects=excluded.projects, uses_files=excluded.uses_files, updated_at=datetime('now','localtime')",
+            (chat_id, summary, upto_id, _json.dumps(sorted(set(projects)), ensure_ascii=False), int(uses_files)),
+        )
+        return True
 
 
 def clear_history(chat_id: str):
     with get_conn() as conn:
         conn.execute("DELETE FROM conversations WHERE chat_id=?", (chat_id,))
+        conn.execute("DELETE FROM conversation_summaries WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM workspace_selections WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM workspace_jobs WHERE chat_id=?", (chat_id,))
+
+
+# ── Agent 审计轨迹 ─────────────────────────────────────────────
+
+def add_agent_trace(**fields):
+    columns = ("turn_id", "chat_id", "open_id", "project", "depth", "round", "tool", "call_id",
+               "args", "status", "result_chars", "duration_ms", "prompt_tokens", "note")
+    values = [fields.get(c, 0 if c in ("depth", "round", "result_chars", "duration_ms", "prompt_tokens") else "")
+              for c in columns]
+    with get_conn() as conn:
+        conn.execute(f"INSERT INTO agent_traces({','.join(columns)}) VALUES({','.join('?' * len(columns))})", values)
+
+
+def get_agent_traces(turn_id: str) -> list[dict]:
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM agent_traces WHERE turn_id=? ORDER BY id", (turn_id,)).fetchall()]
+
+
+def recent_agent_turns(limit: int = 5, open_id: str | None = None) -> list[dict]:
+    clauses, params = ["tool='__turn__'"], []
+    if open_id:
+        clauses.append("open_id=?")
+        params.append(open_id)
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            f"SELECT * FROM agent_traces WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+            (*params, limit)).fetchall()]
+
+
+def prune_agent_traces(days: int = 30):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM agent_traces WHERE created_at < datetime('now','localtime', ?)", (f"-{days} days",))
 
 
 def record_user_chat(open_id: str, chat_id: str):
@@ -716,6 +838,167 @@ def get_todos_for_context(project: str | None = None,
             lines.append(line)
 
     return "\n".join(lines)
+
+
+# ── Agent 台账查询（按需查，不再整份注入）────────────────────────
+
+_TODO_SORTS = {
+    "priority": "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, "
+                "CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id",
+    "due": "CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id",
+    "updated": "updated_at DESC, id DESC",
+    "created": "created_at DESC, id DESC",
+}
+_FACT_SORTS = {
+    "priority": "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, id",
+    "due": "CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id",
+    "updated": "updated_at DESC, id DESC",
+    "created": "created_at DESC, id DESC",
+}
+
+
+def _day_after(day: str) -> str:
+    from datetime import date as _date, timedelta as _td
+    return (_date.fromisoformat(day) + _td(days=1)).isoformat()
+
+
+def _ledger_filters(project, ids, status, owner, keyword, due_from, due_to, updated_from, updated_to):
+    clauses, params = [], []
+    if project:
+        clauses.append("project=?")
+        params.append(project)
+    if ids:
+        clauses.append(f"id IN ({','.join('?' * len(ids))})")
+        params.extend(ids)
+    if status and status != "all":
+        clauses.append("status=?")
+        params.append(status)
+    if owner:
+        clauses.append("owner LIKE ?")
+        params.append(f"%{owner}%")
+    for term in (keyword or "").split():
+        clauses.append("(title LIKE ? OR body LIKE ?)")
+        params.extend([f"%{term}%", f"%{term}%"])
+    if due_from:
+        clauses.append("due_date<>'' AND due_date>=?")
+        params.append(due_from)
+    if due_to:
+        clauses.append("due_date<>'' AND due_date<=?")
+        params.append(due_to)
+    if updated_from:
+        clauses.append("updated_at>=?")
+        params.append(updated_from)
+    if updated_to:
+        clauses.append("updated_at<?")
+        params.append(_day_after(updated_to))
+    return clauses, params
+
+
+def query_todos(project: str | None = None, *, ids: list[int] | None = None, status: str = "open",
+                owner: str = "", keyword: str = "", due_from: str = "", due_to: str = "",
+                updated_from: str = "", updated_to: str = "", source_fact_id: int | None = None,
+                plan_id: int | None = None, sort: str = "priority", limit: int = 30) -> dict:
+    clauses, params = _ledger_filters(project, ids, status, owner, keyword, due_from, due_to,
+                                      updated_from, updated_to)
+    if source_fact_id is not None:
+        clauses.append("source_fact_id=?")
+        params.append(source_fact_id)
+    if plan_id is not None:
+        clauses.append("plan_id=?")
+        params.append(plan_id)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    with get_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM todos {where}", params).fetchone()[0]
+        rows = [dict(r) for r in conn.execute(
+            f"SELECT * FROM todos {where} ORDER BY {_TODO_SORTS.get(sort, _TODO_SORTS['priority'])} LIMIT ?",
+            (*params, limit)).fetchall()]
+        linked = {r[k] for r in rows for k in ("source_fact_id", "plan_id") if r[k]}
+        titles = {}
+        if linked:
+            titles = {r["id"]: r["title"] for r in conn.execute(
+                f"SELECT id, title FROM facts WHERE id IN ({','.join('?' * len(linked))})", list(linked))}
+    for row in rows:
+        if row["source_fact_id"]:
+            row["source_fact_title"] = titles.get(row["source_fact_id"], "")
+        if row["plan_id"]:
+            row["plan_title"] = titles.get(row["plan_id"], "")
+    return {"total": total, "items": rows}
+
+
+def query_facts(project: str | None = None, *, ids: list[int] | None = None, types: list[str] | None = None,
+                dimensions: list[str] | None = None, status: str = "active", owner: str = "", keyword: str = "",
+                due_from: str = "", due_to: str = "", updated_from: str = "", updated_to: str = "",
+                sort: str = "priority", limit: int = 30) -> dict:
+    clauses, params = _ledger_filters(project, ids, status, owner, keyword, due_from, due_to,
+                                      updated_from, updated_to)
+    clauses.append("type NOT IN ('report', 'morning_status')")
+    if types:
+        clauses.append(f"type IN ({','.join('?' * len(types))})")
+        params.extend(types)
+    if dimensions:
+        clauses.append(f"dimension IN ({','.join('?' * len(dimensions))})")
+        params.extend(dimensions)
+    where = "WHERE " + " AND ".join(clauses)
+    with get_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM facts {where}", params).fetchone()[0]
+        rows = [dict(r) for r in conn.execute(
+            f"SELECT * FROM facts {where} ORDER BY {_FACT_SORTS.get(sort, _FACT_SORTS['priority'])} LIMIT ?",
+            (*params, limit)).fetchall()]
+    return {"total": total, "items": rows}
+
+
+def get_assumptions_context(project: str | None = None) -> dict:
+    """Layer 0/1 background knowledge, still injected every turn."""
+    with get_conn() as conn:
+        dept = conn.execute(
+            "SELECT title, body, confidence FROM assumptions WHERE active=1 AND scope IN ('dept','global')"
+            " ORDER BY CASE confidence WHEN 'universal' THEN 0 WHEN 'common' THEN 1 ELSE 2 END, id").fetchall()
+        proj = conn.execute(
+            "SELECT title, body, confidence FROM assumptions WHERE active=1 AND scope='project' AND scope_ref=?"
+            " ORDER BY id", (project,)).fetchall() if project else []
+
+    def fmt(rows):
+        return "\n".join(f"[{_CONFIDENCE_LABEL.get(r['confidence'], r['confidence'])}] {r['title']}：{r['body']}"
+                         for r in rows)
+    return {"dept_assumptions": fmt(dept), "project_assumptions": fmt(proj)}
+
+
+def get_context_overview(project: str | None = None, dimensions: tuple[str, ...] | None = None) -> str:
+    """A few lines that tell the agent what the ledger holds; details come from query tools."""
+    from datetime import date as _date, timedelta as _td
+    today = _date.today().isoformat()
+    week = (_date.today() + _td(days=7)).isoformat()
+    scope = "project=?" if project else "1=1"
+    base = (project,) if project else ()
+    lines = []
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT dimension, COUNT(*) n, SUM(priority='high') high FROM facts WHERE {scope}"
+            " AND status='active' AND type NOT IN ('report','morning_status') GROUP BY dimension", base).fetchall()
+        labels = {"risk": "风险/问题", "schedule": "里程碑", "decision": "决策/流程", "resource": "人员",
+                  "stakeholder": "相关方", "scope": "知识"}
+        parts = []
+        for r in rows:
+            if dimensions and r["dimension"] not in dimensions:
+                continue
+            label = labels.get(r["dimension"], r["dimension"])
+            parts.append(f"{label} {r['n']}" + (f"（高优先级 {r['high']}）" if r["dimension"] == "risk" and r["high"] else ""))
+        if parts:
+            lines.append("活跃事项：" + "，".join(parts))
+        if not dimensions or "schedule" in dimensions:
+            upcoming = conn.execute(
+                f"SELECT id, title, due_date FROM facts WHERE {scope} AND dimension='schedule' AND status='active'"
+                " AND due_date>=? ORDER BY due_date LIMIT 3", (*base, today)).fetchall()
+            if upcoming:
+                lines.append("近期里程碑：" + "；".join(f"#{r['id']} {r['title'][:30]}（{r['due_date']}）" for r in upcoming))
+        if not dimensions:
+            todo = conn.execute(
+                f"SELECT COUNT(*) n, SUM(due_date<>'' AND due_date<?) overdue,"
+                f" SUM(due_date<>'' AND due_date>=? AND due_date<=?) soon FROM todos WHERE {scope} AND status='open'",
+                (today, today, week, *base)).fetchone()
+            if todo and todo["n"]:
+                lines.append(f"未完成待办 {todo['n']} 条（已逾期 {todo['overdue'] or 0}，7 天内到期 {todo['soon'] or 0}）")
+    return "\n".join(lines) or "台账中暂无活跃事项和未完成待办。"
 
 
 # ── AI 上下文拼装（三层结构）─────────────────────────────────

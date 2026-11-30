@@ -13,6 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+import agent
 import ai_client
 import agent_work
 import db
@@ -547,6 +548,37 @@ async def _backup_db():
         await asyncio.to_thread(_do_db_backup)
     except Exception:
         log.exception("DB backup error")
+    try:
+        await asyncio.to_thread(db.prune_agent_traces, int(db.get_setting("agent_trace_days", "30")))
+    except Exception:
+        log.exception("agent trace pruning error")
+
+
+async def _notify_job_result(chat_id: str, text: str):
+    """Background task results are pushed to the private chat that started them (s11)."""
+    await feishu.send_reply(chat_id, feishu.build_md_card(text, forward=False), FEISHU_APP_ID, FEISHU_APP_SECRET)
+
+
+async def _run_due_schedules():
+    """s12: a confirmed schedule becomes an ordinary agent turn, with the user's permissions at that moment."""
+    try:
+        due = await asyncio.to_thread(agent_work.claim_due_schedules)
+    except Exception:
+        log.exception("schedule claim failed")
+        return
+    for row in due:
+        try:
+            user = db.get_user(row["open_id"]) or {}
+            if user.get("status") != "active" or user.get("role") not in ("pm", "super_admin"):
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE agent_schedules SET status='cancelled' WHERE id=?", (row["id"],))
+                continue
+            project = _resolve_project(row["chat_id"], user, "p2p")
+            text = f"〔定时任务 #{row['id']}〕{row['prompt']}"
+            question_id = db.add_message(row["chat_id"], "user", text, project=project or "")
+            await _agent_turn(row["chat_id"], "p2p", user, project, text, question_id)
+        except Exception:
+            log.exception("schedule %s failed", row["id"])
 
 
 async def _notify_service_status(message: str) -> None:
@@ -588,7 +620,10 @@ async def lifespan(app: FastAPI):
     log.info("Bot open_id fetched: %s", BOT_OPEN_ID)
     _scheduler.add_job(_morning_review_and_report, "cron", hour=9, minute=0, id="morning_report")
     _scheduler.add_job(_backup_db, "cron", hour=3, minute=0, id="db_backup")
+    agent_work.NOTIFY = _notify_job_result
     _scheduler.add_job(agent_work.run_next, "interval", seconds=10, id="workspace_jobs",
+                       max_instances=1, coalesce=True)
+    _scheduler.add_job(_run_due_schedules, "interval", seconds=60, id="agent_schedules",
                        max_instances=1, coalesce=True)
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
@@ -1147,9 +1182,9 @@ def _strip_suggestions(text: str) -> str:
 def _enrich_suggestions(items: list[dict], project: str | None) -> list[dict]:
     """为建议条目补充 DB 查询信息（update 类型补充现有值和实体标题）。"""
     _ALLOWED_UPDATE_FIELDS = {"owner", "priority", "due_date", "status"}
-    _VALID_STATUS = {"resolved", "active", "archived"}
+    _VALID_STATUS = {"update_fact": {"resolved", "active", "archived"}, "update_todo": {"open", "done", "cancelled"}}
     _VALID_PRIO   = {"high", "medium", "low"}
-    _VALID_KINDS  = {"new_fact", "new_todo", "update_fact", "update_todo"}
+    _VALID_KINDS  = {"new_fact", "new_todo", "update_fact", "update_todo", "new_schedule"}
     _VALID_TYPES  = {"risk", "issue", "blocker", "dependency", "milestone",
                      "decision", "knowledge", "team", "client", "process", "org"}
 
@@ -1178,7 +1213,7 @@ def _enrich_suggestions(items: list[dict], project: str | None) -> list[dict]:
             if field not in _ALLOWED_UPDATE_FIELDS:
                 continue
             value = str(item.get("value", ""))
-            if field == "status" and value not in _VALID_STATUS:
+            if field == "status" and value not in _VALID_STATUS[kind]:
                 continue
             if field == "priority" and value not in _VALID_PRIO:
                 continue
@@ -1232,6 +1267,8 @@ def _save_suggestion_item(item: dict) -> bool:
                 plan_id=item.get("plan_id"),
                 source="ai",
             )
+        elif kind == "new_schedule":
+            agent_work.add_schedule(item)
         elif kind == "update_fact":
             fid   = int(item.get("id", 0))
             field = item.get("field", "")
@@ -1474,11 +1511,15 @@ async def _handle_card_trigger(event: dict) -> dict:
             if not option_text or not chat_id:
                 return feishu.card_skipped_response()
             db.clear_pending_clarify(chat_id)
-            db.add_message(chat_id, "user", option_text)
             user = db.get_user(sender_oid) or {}
-            project = _resolve_project(chat_id, user)
+            if user.get("status") != "active":
+                return feishu.card_skipped_response()
+            # Cards sent before v1.8.0 carry no chat type; treat them as group chats (fewer tools).
+            chat_type = value.get("chat_type") or "group"
+            project = _resolve_project(chat_id, user, chat_type)
+            question_id = db.add_message(chat_id, "user", option_text, project=project or "")
             asyncio.create_task(_clarify_and_respond(
-                chat_id, sender_oid, user, project, option_text
+                chat_id, sender_oid, user, project, option_text, chat_type=chat_type, question_id=question_id
             ))
             return {
                 "toast": {"type": "info", "content": f"已选择：{option_text[:20]}"},
@@ -1993,8 +2034,6 @@ async def _build_reference_context(message: dict) -> str:
         return "【被引用消息】\n（无法读取被引用消息内容）"
 
     quoted_text = _extract_message_text(quoted)
-    if any(marker in quoted_text for marker in (workspace.LOCAL_EXCERPT, workspace.LOCAL_NAMES, workspace.DOCUMENT_ANSWER, workspace.FILE_SOURCE)):
-        return "【引用的工作区资料仅限本地查看】"
     if not quoted_text:
         quoted_text = f"（{_message_type(quoted) or 'unknown'} 消息，暂不支持提取正文或正文为空）"
     if len(quoted_text) > 4000:
@@ -2100,6 +2139,14 @@ async def _handle_message(event: dict):
         else:
             msg = "你尚未注册，请发送 /start 开始注册。"
         await feishu.send_reply(chat_id, msg, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return
+
+    if text.split(maxsplit=1)[:1] == ["/remind"]:
+        if user_role not in ("pm", "super_admin"):
+            reply = "此命令仅限项目经理PM和管理员使用。"
+        else:
+            reply = await asyncio.to_thread(agent_work.remind_command, sender_open_id, text)
+        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
     if text.split(maxsplit=1)[:1] == ["/workspace"]:
@@ -2249,14 +2296,35 @@ async def _handle_message(event: dict):
         if clarify_ctx:
             ai_text = f"[补充信息：{ai_text}]（关于之前的问题：{clarify_ctx}）"
 
-    db.add_message(chat_id, "user", ai_text)
-    history = db.get_history(chat_id, int(db.get_setting("max_history", str(MAX_HISTORY))))
-    context = db.get_full_context(project)
-    if user_role == "super_admin":
-        context["users"] = db.get_users_summary()
-    sender_info_str = _sender_info(user)
+    question_id = db.add_message(chat_id, "user", ai_text, project=project or "")
+    await _agent_turn(chat_id, chat_type, user, project, ai_text, question_id)
 
-    # 先发"思考中"卡片占位，拿到 message_id 以便后续原地更新
+
+def _history_limit() -> int:
+    return int(db.get_setting("max_history", str(MAX_HISTORY)))
+
+
+def _thinking_updater(msg_id: str):
+    """Progress card updates for the running agent loop, throttled to one PATCH every 1.5 s."""
+    last = [0.0]
+
+    async def update(text: str):
+        now = asyncio.get_running_loop().time()
+        if not msg_id or now - last[0] < 1.5:
+            return
+        last[0] = now
+        await feishu.update_message_card(msg_id, feishu.build_md_card(text), FEISHU_APP_ID, FEISHU_APP_SECRET)
+    return update
+
+
+async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | None, ai_text: str,
+                      question_id: int | None):
+    """One user message → one agent loop → reply, history, confirmation and clarify cards."""
+    user_role = user.get("role", "member")
+    history, summary = agent.history_messages(chat_id, user, _history_limit())
+    users = db.get_users_summary() if user_role == "super_admin" else ""
+
+    # 先发"思考中"卡片占位，拿到 message_id 以便后续原地更新进度和答复
     msg_id = ""
     try:
         msg_id = await feishu.send_card_return_id(
@@ -2265,73 +2333,62 @@ async def _handle_message(event: dict):
     except Exception:
         log.warning("failed to send thinking indicator for chat_id=%s", chat_id)
 
-    used_workspace = False
+    result = None
     try:
-        timeout = float(db.get_setting("chat_timeout", "90"))
-        if chat_type == "p2p" and user_role in ("pm", "super_admin") and workspace.CATALOG.is_file():
-            reply, used_workspace = await asyncio.wait_for(
-                ai_client.workspace_chat(history, context, sender_info_str, user_role, sender_open_id, text, chat_id), timeout)
-        else:
-            reply = await asyncio.wait_for(
-                ai_client.chat(history, context, sender_info=sender_info_str, role=user_role), timeout)
+        seconds = float(db.get_setting("agent_seconds", "180"))
+        result = await asyncio.wait_for(ai_client.converse(
+            history=history, user=user, role=user_role, chat_id=chat_id, chat_type=chat_type,
+            project=project, sender_info=_sender_info(user), summary=summary, users=users,
+            progress=_thinking_updater(msg_id)), seconds + 30)
+        reply = result.text
     except asyncio.TimeoutError:
-        reply = "AI 响应超时，请稍后重试。"
+        reply = "AI 响应超时，请稍后重试，或把问题拆小一些。"
         log.warning("AI chat timeout chat_id=%s", chat_id)
     except Exception:
         reply = "AI 响应出错，请稍后重试。"
         log.exception("AI chat error chat_id=%s", chat_id)
 
-    if used_workspace:
-        # File excerpts stay out of shared AI history and the suggestion/write pipeline.
-        await _deliver_chat_reply(chat_id, msg_id, reply)
-        return
+    # 兼容：模型仍可能在正文里写旧的 ===CLARIFY=== / ===SUGGESTIONS=== 块
+    clarify_data = (result.clarify if result else None) or _extract_clarify(reply)
+    clean_reply = _strip_clarify(reply)
+    suggestions = list(result.proposals) if result and result.proposals else (_extract_suggestions(clean_reply) or [])
+    clean_reply = _strip_suggestions(clean_reply)
+    suggestion_project = (result.proposal_project if result and result.proposals else None) or project
+    staff = user_role in ("pm", "super_admin")
 
-    # 检查 AI 是否附带了澄清问题和建议
-    clarify_data = _extract_clarify(reply)
-    clean_reply  = _strip_clarify(reply)
-    suggestions  = _extract_suggestions(clean_reply)
-    has_block = "===SUGGESTIONS===" in reply
-    log.info("suggestions_found=%s has_sugg_block=%s n_items=%s role=%s reply_tail=%r",
-             bool(suggestions), has_block,
-             len(suggestions) if suggestions else 0,
-             user_role, reply[-300:])
-    if not has_block:
-        log.info("AI did not include SUGGESTIONS block")
-    elif suggestions is None:
-        log.warning("SUGGESTIONS block found but JSON parse failed: %r",
-                    reply[reply.find("===SUGGESTIONS==="):reply.find("===SUGGESTIONS===")+300])
-    clean_reply  = _strip_suggestions(clean_reply)
-    # 先存原始干净回复到历史（避免 sanitize 文本污染对话上下文）
-    db.add_message(chat_id, "assistant", clean_reply)
-    # 仅在展示给用户时才加"已执行"误导性措辞警告
-    will_send_card = bool(suggestions) and user_role in ("pm", "super_admin")
-    display_reply = _sanitize_ai_execution_claims(clean_reply, will_send_card=will_send_card)
+    # 历史保存用户看到的答复和工具轨迹（不含工具正文）；/clear 之后迟到的答复不写入
+    if result:
+        db.add_message(chat_id, "assistant", clean_reply, project=result.project, uses_files=result.used_files,
+                       trace=result.trace, after_id=question_id)
+        log.info("agent turn=%s chat=%s rounds_trace=%d proposals=%d clarify=%s",
+                 result.turn_id, chat_id, len(result.trace.splitlines()), len(suggestions), bool(clarify_data))
+    display_reply = _sanitize_ai_execution_claims(clean_reply, will_send_card=bool(suggestions) and staff)
+    await _deliver_chat_reply(chat_id, msg_id, display_reply, private=bool(result and result.used_files))
 
-    await _deliver_chat_reply(chat_id, msg_id, display_reply)
-
-    # 发送 AI 建议确认卡片（PM / 管理员）
-    if suggestions and user_role in ("pm", "super_admin"):
-        enriched = _enrich_suggestions(suggestions, project)
+    if suggestions and staff:
+        enriched = _enrich_suggestions(suggestions, suggestion_project)
         log.info("enriched suggestions count=%d raw=%d", len(enriched), len(suggestions))
         if enriched:
             await _send_ai_suggestions_card(chat_id, enriched)
 
-    # 如果 AI 附带了澄清问题，额外发送问题卡片并记录待处理状态
-    if clarify_data and user_role in ("pm", "super_admin"):
+    if clarify_data and staff:
         question = clarify_data.get("q", "")
-        opts     = clarify_data.get("opts", [])
+        opts = clarify_data.get("opts", [])
         if question:
             db.save_pending_clarify(chat_id, question, context=ai_text)
             clarify_card = feishu.build_clarify_card(
-                question, opts, chat_id, sender_open_id=sender_open_id
+                question, opts, chat_id, sender_open_id=user.get("open_id", ""), chat_type=chat_type
             )
             await feishu.send_reply(chat_id, clarify_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
             log.info("clarify card sent chat_id=%s question=%r", chat_id, question[:60])
 
+    if result:
+        asyncio.create_task(ai_client.compact_history(chat_id, _history_limit()))
 
-async def _deliver_chat_reply(chat_id: str, msg_id: str, text: str):
-    private_file = text.startswith((workspace.LOCAL_NAMES, workspace.LOCAL_EXCERPT, workspace.DOCUMENT_ANSWER)) or f"\n\n{workspace.FILE_SOURCE}" in text
-    card = feishu.build_file_list_card(text) if private_file else feishu.build_md_card(text)
+
+async def _deliver_chat_reply(chat_id: str, msg_id: str, text: str, private: bool = False):
+    # Replies built from project files are not forwardable out of the private chat.
+    card = feishu.build_md_card(text, forward=not private)
     if msg_id and await feishu.update_message_card(msg_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET):
         return
     await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
@@ -2464,23 +2521,11 @@ def _handle_leave(sender_open_id: str, user: dict) -> str:
 
 
 async def _clarify_and_respond(chat_id: str, sender_oid: str, user: dict,
-                               project: str, user_text: str):
-    """用户回答了澄清问题后，重新调用 AI 并发送结果。"""
+                               project: str | None, user_text: str, *, chat_type: str = "group",
+                               question_id: int | None = None):
+    """用户回答了澄清问题后，用同一个 Agent 循环继续作答。"""
     try:
-        history = db.get_history(chat_id, int(db.get_setting("max_history", str(MAX_HISTORY))))
-        context = db.get_full_context(project)
-        if user.get("role") == "super_admin":
-            context["users"] = db.get_users_summary()
-        sender_info = _sender_info(user)
-        role = user.get("role", "pm")
-        reply = await asyncio.wait_for(
-            ai_client.chat(history, context, sender_info=sender_info, role=role),
-            timeout=float(db.get_setting("chat_timeout", "90")),
-        )
-        reply = _strip_clarify(reply)
-        reply = _sanitize_ai_execution_claims(reply)
-        db.add_message(chat_id, "assistant", reply)
-        await feishu.send_reply(chat_id, feishu.build_md_card(reply), FEISHU_APP_ID, FEISHU_APP_SECRET)
+        await _agent_turn(chat_id, chat_type, user, project, user_text, question_id)
     except Exception:
         log.exception("_clarify_and_respond error chat_id=%s", chat_id)
 
@@ -3074,7 +3119,38 @@ def _handle_admin(text: str, sender_open_id: str = "",
     if cmd == "stats":
         return _handle_admin_stats()
 
+    if cmd == "trace":
+        return _handle_admin_trace(admin_args)
+
     return _admin_help()
+
+
+def _handle_admin_trace(args: list[str]) -> str:
+    """最近几轮 Agent 对话的工具调用轨迹（只含工具名、参数摘要、字符数和状态，不含正文）。"""
+    try:
+        limit = max(1, min(10, int(args[0]))) if args else 3
+    except ValueError:
+        return "用法：/admin trace [轮数，默认 3，最多 10]"
+    turns = db.recent_agent_turns(limit)
+    if not turns:
+        return "暂无 Agent 轨迹。"
+    blocks = []
+    for turn in turns:
+        meta = json.loads(turn["args"] or "{}")
+        lines = [f"**{turn['created_at']}** · {turn['project'] or '全局'} · {turn['round']} 轮 · "
+                 f"{turn['duration_ms'] / 1000:.1f}s · {turn['prompt_tokens']} tokens · {turn['status']}"]
+        for call in db.get_agent_traces(turn["turn_id"]):
+            if call["tool"] == "__turn__":
+                continue
+            prefix = "  ↳ " if call["depth"] else "- "
+            lines.append(f"{prefix}R{call['round']} {call['tool']} {call['args'][:120]} → "
+                         f"{call['status']} · {call['result_chars']} 字 · {call['duration_ms']}ms")
+        if meta.get("reads"):
+            lines.append("已读：" + "、".join(meta["reads"][:8]))
+        if meta.get("fabricated"):
+            lines.append("⚠️ 答复中出现未由工具返回的引用：" + "、".join(meta["fabricated"]))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _handle_schedule(args: list[str], project: str | None = "默认") -> str | dict:
@@ -3653,6 +3729,8 @@ def _help_text(role: str = "unknown") -> str:
     pm_section = (
         "\nPM / 管理员可用：\n"
         "  /workspace               私聊查询工作区、查找和读取项目文件\n"
+        "  /remind list             查看定时任务（私聊说“每周五提醒我…”即可创建，需卡片确认）\n"
+        "  /remind cancel [ID]      取消定时任务\n"
         "  /note [内容]             快速记录笔记到知识库\n"
         "  /risk list [open|all]    查看风险/问题列表\n"
         "  /risk show [ID]          查看风险详情（含正文和关联待办）\n"
@@ -3695,6 +3773,7 @@ def _admin_help() -> str:
     return (
         "管理员命令：\n"
         "/admin stats\n"
+        "/admin trace [轮数]  查看最近几轮 AI 对话的工具调用轨迹\n"
         "/admin user list/show/role/project/approve/reject/remove\n"
         "/admin project list/add/close/open/bind/unbind/bindings\n"
         "/admin fact list/show/update/archive/delete/add/decompose\n"

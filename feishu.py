@@ -309,10 +309,11 @@ async def update_message_card(message_id: str, card: dict, app_id: str, app_secr
 
 # ── 通用 lark_md / markdown 卡片 ──────────────────────────────
 
-def build_md_card(text: str, title: str | None = None, color: str = "blue") -> dict:
-    """把 markdown 文本包成飞书 interactive 卡片（schema 2.0，完整 Markdown 渲染）。"""
+def build_md_card(text: str, title: str | None = None, color: str = "blue", forward: bool = True) -> dict:
+    """把 markdown 文本包成飞书 interactive 卡片（schema 2.0，完整 Markdown 渲染）。
+    forward=False 用于基于项目文件的答复，禁止转发出私聊。"""
     elements = [_md(text)]
-    return _card(elements, header=_header(title, color) if title else None)
+    return _card(elements, header=_header(title, color) if title else None, forward=forward)
 
 
 def build_thinking_card() -> dict:
@@ -672,6 +673,7 @@ _SUGGESTION_SECTIONS = [
     ("schedule_fact","📅 里程碑"),
     ("other_fact",   "📋 知识 / 决策 / 信息"),
     ("todo",         "☐ 待办事项"),
+    ("schedule",     "⏰ 定时任务"),
     ("update",       "✏️ 更新建议"),
     ("merge",        "🔀 合并建议"),
     ("wash_action",  "⚙️ 清洗建议"),
@@ -688,6 +690,8 @@ def _suggestion_group(item: dict) -> str:
     kind = item.get("kind", "")
     if kind == "new_todo":
         return "todo"
+    if kind == "new_schedule":
+        return "schedule"
     if kind in ("update_fact", "update_todo"):
         return "update"
     if kind == "merge_fact":
@@ -733,6 +737,9 @@ def _suggestion_row_text(item: dict) -> str:
             parts.append(f"截止：{item['due_date']}")
         meta = "  ".join(parts) if parts else "待填写"
         return f"**{item.get('title', '')}**{status_tag}\n{meta}"
+
+    if kind == "new_schedule":
+        return f"**{item.get('when_text', '')}**{status_tag}\n{item.get('title', '')}\n首次：{item.get('first_run', '')}"
 
     if kind == "merge_fact":
         keep_id = item.get("keep_id", "")
@@ -889,6 +896,18 @@ def build_suggestion_detail_card(item: dict, chat_id: str, index: int) -> dict:
         if item.get("body"):
             elements.extend([{"tag": "hr"}, _md(item["body"])])
         header_text = f"新增待办：{item.get('title', '')[:40]}"
+        header_color = "blue"
+
+    elif kind == "new_schedule":
+        meta = (
+            f"**建议操作**  新增定时任务\n"
+            f"**时间**  {item.get('when_text', '')}\n"
+            f"**首次执行**  {item.get('first_run', '')}\n"
+            f"**到点后让助手执行**  {item.get('prompt', '')}\n\n"
+            "确认后到点会在这个私聊里按当时的权限执行一次对话；发送 /remind list 查看，/remind cancel 编号 取消。"
+        )
+        elements = [_md(meta)]
+        header_text = f"定时任务：{item.get('title', '')[:40]}"
         header_color = "blue"
 
     elif kind == "merge_fact":
@@ -1290,7 +1309,7 @@ def build_milestone_show_card(fact: dict, open_todos: list) -> dict:
 # ── AI 澄清问题卡片 ───────────────────────────────────────────
 
 def build_clarify_card(question: str, opts: list[str], chat_id: str,
-                       sender_open_id: str = "") -> dict:
+                       sender_open_id: str = "", chat_type: str = "group") -> dict:
     """AI 需要澄清时发送的问题卡片，含可选选项按钮。"""
     elements: list = [_md(f"**❓ {question}**")]
     if opts:
@@ -1306,6 +1325,7 @@ def build_clarify_card(question: str, opts: list[str], chat_id: str,
                     "text": opt,
                     "chat_id": chat_id,
                     "sender_open_id": sender_open_id,
+                    "chat_type": chat_type,
                 },
             })
         elements.append(_button_row(btn_actions))

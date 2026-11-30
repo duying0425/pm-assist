@@ -236,7 +236,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         <button class="btn btn-sm" onclick="loadWorkspaces()">刷新</button>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>项目</th><th>当前绑定</th><th>NAS 目录路径</th><th>操作</th></tr></thead>
+        <thead><tr><th>项目</th><th>当前绑定</th><th>模型读取 · 敏感排除</th><th>NAS 目录路径</th><th>操作</th></tr></thead>
         <tbody id="workspace-rows"></tbody>
       </table></div>
       <p id="workspace-result" role="status" style="margin:8px 0;color:var(--muted)"></p>
@@ -614,6 +614,11 @@ async function loadWorkspaces(){
     const row = tbody.insertRow();
     row.insertCell().textContent = project.name;
     row.insertCell().textContent = project.path ? project.path+' · '+project.status : project.status;
+    // 修改方式：飞书私聊 /workspace model 项目 on|off、/workspace exclude 项目 add|remove 模式
+    row.insertCell().textContent = project.path
+      ? (project.model_read ? '已开启' : '未开启') + ' · ' +
+        [...(data.default_excludes||[]), ...(project.excludes||[])].join('、')
+      : '—';
     const input = document.createElement('input');
     input.type = 'text';
     input.setAttribute('aria-label',project.name+' 的 NAS 路径');

@@ -1,8 +1,16 @@
-"""Project-scoped NAS reads shared by the Feishu bot and administration UI."""
+"""Project-scoped NAS reads shared by the Feishu commands, the agent tools and the administration UI.
+
+One project has one effective configuration in `project_workspaces`: the bound NAS directory,
+whether the model may receive file names and text (`model_read`) and the sensitive exclusion
+patterns (`excludes`). `roots.json` only lists the NAS roots an administrator may bind.
+Every read goes through `check_relative` (path safety, hidden/system names, exclusions) and
+`_open_checked` (no links, regular file, descriptor still points at the checked path).
+"""
 import codecs
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 import heapq
 import io
 import json
@@ -12,7 +20,6 @@ import re
 import shlex
 import stat
 import time
-from uuid import uuid4
 
 import db
 
@@ -20,19 +27,27 @@ import db
 CATALOG = Path("/etc/pm-assist-workspaces/roots.json")
 NAS_FILESYSTEM = Path("/")
 NODE = "nas"
+SHANGHAI = timezone(timedelta(hours=8), "Asia/Shanghai")
 LOCAL_EXCERPT = "【项目文件本地摘录】"
 LOCAL_NAMES = "【项目目录检索】"
-DOCUMENT_ANSWER = "【项目文件解读】"  # Older replies can still be quoted.
 FILE_SOURCE = "项目文件来源："
 PAGE_CHARS = 3000
 MODEL_CHARS = 48000
+TEXT_BYTES = 20 * 1024 * 1024
 SEARCH_ENTRIES = 50000
 SEARCH_SECONDS = 8
+GREP_SECONDS = 10
+GREP_BYTES = 64 * 1024 * 1024
+GREP_FILE_BYTES = 5 * 1024 * 1024
 DISPLAY_LIMIT = 40
+# Sensitive folders are excluded for users and the model alike, before any file system access.
+DEFAULT_EXCLUDES = ("personal", "私人", "个人", "私人录音", "个人聊天")
 USAGE = (
     "/workspace bind 项目 NAS绝对路径\n/workspace unbind 项目\n/workspace ls 项目 .\n"
     "/workspace find 项目 文件名或目录名关键词\n/workspace read 项目 [--page 页码] 相对路径\n"
     "/workspace status 项目\n/workspace fields 项目\n/workspace todo 项目 ID\n"
+    "/workspace model 项目 on|off（管理员：是否允许模型读取项目文件）\n"
+    "/workspace exclude 项目 [add|remove 模式]（管理员：敏感排除规则）\n"
     "/workspace task 项目 文件相对路径 | 问题\n/workspace jobs 项目\n"
     "/workspace compare 项目 文件一 | 文件二 | 问题\n"
     "/workspace result 项目 任务ID\n/workspace cancel 项目 任务ID"
@@ -43,10 +58,28 @@ FIELD_LABELS = {
     "priority": "优先级", "due_date": "截止日期", "type": "类别", "dimension": "维度",
     "project": "所属项目", "updated_at": "更新时间",
 }
+_KINDS = {
+    ".md": "markdown", ".markdown": "markdown", ".txt": "text", ".log": "text", ".json": "text",
+    ".yaml": "text", ".yml": "text", ".xml": "text", ".html": "text", ".htm": "text", ".srt": "text",
+    ".csv": "table", ".tsv": "table", ".pdf": "pdf", ".doc": "word", ".docx": "word",
+    ".xls": "sheet", ".xlsx": "sheet", ".ppt": "slides", ".pptx": "slides",
+    ".wav": "audio", ".mp3": "audio", ".m4a": "audio", ".aac": "audio", ".amr": "audio",
+    ".mp4": "video", ".mov": "video", ".png": "image", ".jpg": "image", ".jpeg": "image",
+    ".gif": "image", ".zip": "archive", ".7z": "archive", ".rar": "archive",
+}
+TEXT_KINDS = {"markdown", "text", "table"}
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0e-\x1f]")
+_DATE8 = re.compile(r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
+_DATE4 = re.compile(r"(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])")
 
 
 class WorkspaceError(ValueError):
-    pass
+    """A refusal or failure with a readable reason; `hint` tells the caller how to proceed."""
+
+    def __init__(self, message, *, code="workspace", hint=""):
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
 
 
 @dataclass(frozen=True)
@@ -54,26 +87,31 @@ class DocumentPage:
     text: str
     next_offset: int | None
     identity: tuple
+    total: int = 0
+    offset: int = 0
 
 
 @dataclass(frozen=True)
-class FileSelection:
-    project: str
+class Scope:
+    project: dict
     directory: str
-    files: list[str]
-    incomplete: bool
-    context: dict
+    root: Path
+    model_read: bool
+    excludes: tuple
+    updated_at: str
 
 
 def safe_relative(value, *, directory=False):
     if directory and value == ".":
         return value
     if not isinstance(value, str) or not value or len(value) > 768:
-        raise WorkspaceError("请输入有效的项目相对路径。")
+        raise WorkspaceError("请输入有效的项目相对路径。", code="invalid_path")
     if any(ord(ch) < 32 for ch in value) or "\\" in value or ":" in value:
-        raise WorkspaceError("路径超出允许范围。")
+        raise WorkspaceError("路径超出允许范围。", code="outside_project",
+                             hint="使用 find_files 或 list_directory 返回的项目相对路径。")
     if any(part in ("", ".", "..") for part in value.split("/")):
-        raise WorkspaceError("路径超出允许范围。")
+        raise WorkspaceError("路径超出允许范围。", code="outside_project",
+                             hint="使用 find_files 或 list_directory 返回的项目相对路径，不要用 .. 或绝对路径。")
     return value
 
 
@@ -88,19 +126,21 @@ def nas_path(value):
 
 
 def catalog():
+    """The NAS roots an administrator may bind. Older files list Markdown samples per root; those lists are ignored."""
     if not CATALOG.exists():
         return {}
     try:
-        roots = json.loads(CATALOG.read_text(encoding="utf-8"))
+        data = json.loads(CATALOG.read_text(encoding="utf-8"))
+        roots = data.get("roots", data) if isinstance(data, dict) else data
+        if isinstance(roots, list):
+            roots = {root: [] for root in roots}
         if not isinstance(roots, dict):
             raise ValueError
-        for path, files in roots.items():
-            if nas_path(path) != path or not isinstance(files, list):
-                raise ValueError
-            if len(files) > 200 or not all(safe_relative(p).lower().endswith(".md") for p in files):
+        for path in roots:
+            if nas_path(path) != path:
                 raise ValueError
         return roots
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, AttributeError) as exc:
         raise WorkspaceError("工作区目录配置无法读取或格式无效。") from exc
 
 
@@ -148,15 +188,16 @@ def directory_entries(path):
     fd = None
     try:
         if path.resolve(strict=True) != path:
-            raise WorkspaceError("目录位置已变化或含有链接。")
+            raise WorkspaceError("目录位置已变化或含有链接。", code="outside_project")
         if os.scandir in os.supports_fd:
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             if os.readlink(f"/proc/self/fd/{fd}") != str(path):
-                raise WorkspaceError("目录位置已变化，请刷新。")
+                raise WorkspaceError("目录位置已变化，请刷新。", code="outside_project")
         with os.scandir(fd if fd is not None else path) as entries:
             yield entries
     except (OSError, RuntimeError) as exc:
-        raise WorkspaceError("无法列出所选目录。") from exc
+        raise WorkspaceError("无法列出所选目录。", code="not_found",
+                             hint="目录可能不存在。先用 list_directory 查看上级目录。") from exc
     finally:
         if fd is not None:
             os.close(fd)
@@ -173,8 +214,7 @@ def browse(directory=None):
         raise WorkspaceError(f"所选目录当前{state}。")
     with directory_entries(NAS_FILESYSTEM / directory[1:]) as entries:
         children = sorted(directory + "/" + e.name for e in entries
-                          if e.is_dir(follow_symlinks=False) and e.name not in ("@eaDir", "#recycle")
-                          and not e.name.startswith("."))
+                          if e.is_dir(follow_symlinks=False) and visible_name(e.name))
     return {"path": directory, "parent": str(PurePosixPath(directory).parent) if relative else "",
             "directories": children}
 
@@ -182,34 +222,138 @@ def browse(directory=None):
 def actor(open_id):
     user = db.get_user(open_id) or {}
     if user.get("status") != "active" or user.get("role") not in ("pm", "super_admin"):
-        raise WorkspaceError("仅已启用的项目经理和管理员可访问工作区。")
+        raise WorkspaceError("仅已启用的项目经理和管理员可访问工作区。", code="no_permission")
     return user
 
 
 def project_for(user, name):
     name = name or user.get("project", "")
     if not name:
-        raise WorkspaceError("请指定项目名称。")
+        raise WorkspaceError("请指定项目名称。", code="invalid_argument", hint="传入 project 参数。")
     if user["role"] != "super_admin" and name != user.get("project"):
-        raise WorkspaceError("无权访问该项目。")
+        raise WorkspaceError("无权访问该项目。", code="no_permission")
     project = db.get_project_by_name(name)
     if not project or not project["active"]:
-        raise WorkspaceError("项目不存在或已停用。")
+        raise WorkspaceError("项目不存在或已停用。", code="not_found")
     return project
+
+
+# ── 项目配置 ────────────────────────────────────────────────────
+
+def _legacy_model_paths():
+    """v1.7 `name-search.json`: only `selected_summary` allowed the model to read project files."""
+    try:
+        config = json.loads(CATALOG.with_name("name-search.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(config, dict):
+        return {}
+    return {name: entry["path"] for name, entry in config.items()
+            if isinstance(entry, dict) and entry.get("access") == "selected_summary"
+            and isinstance(entry.get("path"), str)}
+
+
+def _legacy_aliases():
+    try:
+        return json.loads(CATALOG.with_name("legacy-paths.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _migrate_model_read(conn, rows):
+    """Idempotent: rows written before v1.8.0 keep the model access they had."""
+    approved = _legacy_model_paths()
+    names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM projects")}
+    aliases = _legacy_aliases()
+    for row in rows:
+        if row["model_read"] is not None:
+            continue
+        path = row["root_alias"] if row["root_alias"].startswith("/") else aliases.get(row["root_alias"])
+        allowed = approved.get(names.get(row["project_id"]))
+        enabled = bool(path and allowed and (path == allowed or path.startswith(allowed.rstrip("/") + "/")))
+        conn.execute("UPDATE project_workspaces SET model_read=? WHERE project_id=? AND node=? AND model_read IS NULL",
+                     (int(enabled), row["project_id"], row["node"]))
 
 
 def bindings():
     with db.get_conn() as conn:
         rows = conn.execute("SELECT * FROM project_workspaces WHERE node=?", (NODE,)).fetchall()
-    legacy = {}
-    if any(not row["root_alias"].startswith("/") for row in rows):
+        if any(row["model_read"] is None for row in rows):
+            _migrate_model_read(conn, rows)
+            rows = conn.execute("SELECT * FROM project_workspaces WHERE node=?", (NODE,)).fetchall()
+    aliases = _legacy_aliases() if any(not row["root_alias"].startswith("/") for row in rows) else {}
+    result = {}
+    for row in rows:
         try:
-            legacy = json.loads(CATALOG.with_name("legacy-paths.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            pass
-    return {row["project_id"]: {"path": row["root_alias"] if row["root_alias"].startswith("/")
-                                else legacy.get(row["root_alias"]), "updated_at": row["updated_at"]}
-            for row in rows}
+            excludes = [p for p in json.loads(row["excludes"] or "[]") if isinstance(p, str)]
+        except ValueError:
+            excludes = []
+        result[row["project_id"]] = {
+            "path": row["root_alias"] if row["root_alias"].startswith("/") else aliases.get(row["root_alias"]),
+            "updated_at": row["updated_at"], "model_read": bool(row["model_read"]), "excludes": excludes}
+    return result
+
+
+def is_excluded(relative, patterns=()):
+    """A pattern without "/" matches any path component; one with "/" matches from the project root."""
+    folded = [part.casefold() for part in relative.split("/") if part and part != "."]
+    path = "/".join(folded)
+    for raw in (*DEFAULT_EXCLUDES, *patterns):
+        rule = raw.strip().strip("/").casefold()
+        if not rule:
+            continue
+        if "/" not in rule:
+            if any(fnmatchcase(part, rule) for part in folded):
+                return True
+        elif fnmatchcase(path, rule) or fnmatchcase(path, rule + "/*") or path.startswith(rule + "/"):
+            return True
+    return False
+
+
+def visible_name(name):
+    return (not name.startswith(".") and name not in ("@eaDir", "@tmp", "#recycle", "#snapshot")
+            and all(ch.isprintable() for ch in name))
+
+
+def check_relative(scope, value, *, directory=False):
+    """The single path boundary: safe syntax, no hidden/system components, not excluded."""
+    if isinstance(value, str):
+        # Accept what list/find return ("dir/") and the common "./x" spelling; absolute paths stay rejected.
+        value = value.strip()
+        while value.startswith("./"):
+            value = value[2:]
+        if value != "/":
+            value = value.rstrip("/") or ("." if directory else value)
+    relative = safe_relative(value, directory=directory)
+    if relative == ".":
+        return relative
+    if not all(visible_name(part) for part in relative.split("/")):
+        raise WorkspaceError("该路径不在项目资料范围内。", code="outside_project",
+                             hint="隐藏目录和 NAS 系统目录不可访问。")
+    if is_excluded(relative, scope.excludes):
+        raise WorkspaceError(f"{relative} 属于项目的敏感排除范围，不能读取。", code="excluded",
+                             hint="这类资料不对机器人开放，请勿重试。")
+    return relative
+
+
+def scope_for(user, project_name, *, for_model=False):
+    project = project_for(user, project_name)
+    binding = bindings().get(project["id"])
+    if not binding:
+        raise WorkspaceError(f"{project['name']} 尚未绑定 NAS 工作区。", code="unbound",
+                             hint="可以改查台账（query_todos、query_facts）；绑定目录需管理员私聊发送 /workspace。")
+    directory = binding["path"]
+    if not directory:
+        raise WorkspaceError("原绑定的 NAS 目录已不可用，请管理员重新选择。", code="unbound")
+    if for_model and not binding["model_read"]:
+        raise WorkspaceError(f"{project['name']} 未开启模型读取项目文件。", code="model_read_off",
+                             hint="管理员可私聊发送 /workspace model 项目 on 开启；用户也可用 /workspace 命令自行查看。")
+    published, _ = locate(directory, catalog())
+    state = directory_state(directory, published)
+    if state != "可读":
+        raise WorkspaceError(f"项目目录当前{state}。", code="unavailable", hint="NAS 挂载异常，稍后再试或联系管理员。")
+    return Scope(project, directory, NAS_FILESYSTEM / directory[1:], binding["model_read"],
+                 tuple(binding["excludes"]), binding["updated_at"])
 
 
 def overview(user):
@@ -229,15 +373,17 @@ def overview(user):
             except WorkspaceError:
                 state = "目录未开放"
         projects.append({"id": project["id"], "name": project["name"], "path": directory, "status": state,
-                         "updated_at": binding.get("updated_at", "")})
-    return {"node": NODE, "projects": projects, "roots": [
+                         "updated_at": binding.get("updated_at", ""),
+                         "model_read": binding.get("model_read", False),
+                         "excludes": binding.get("excludes", [])})
+    return {"node": NODE, "projects": projects, "default_excludes": list(DEFAULT_EXCLUDES), "roots": [
         {"path": path, "status": mount_state(path)} for path in roots if user["role"] == "super_admin"
     ]}
 
 
 def set_binding(user, project_name, directory):
     if user["role"] != "super_admin":
-        raise WorkspaceError("仅管理员可以修改项目工作区绑定。")
+        raise WorkspaceError("仅管理员可以修改项目工作区绑定。", code="no_permission")
     project = project_for(user, project_name)
     if directory is not None:
         directory = nas_path(directory)
@@ -248,19 +394,56 @@ def set_binding(user, project_name, directory):
     with db.get_conn() as conn:
         if directory is None:
             conn.execute("DELETE FROM project_workspaces WHERE project_id=? AND node=?", (project["id"], NODE))
-            conn.execute("DELETE FROM workspace_selections WHERE project_id=?", (project["id"],))
             conn.execute("DELETE FROM workspace_jobs WHERE project_id=?", (project["id"],))
             return f"{project_name} 的 NAS 工作区绑定已解除。"
-        changed = conn.execute("""
-            INSERT INTO project_workspaces(project_id,node,root_alias) VALUES (?,?,?)
+        # New bindings follow the 2026-11-30 decision: authorized project files may go to the model.
+        default = 1 if db.get_setting("workspace_model_read_default", "1") == "1" else 0
+        conn.execute("""
+            INSERT INTO project_workspaces(project_id,node,root_alias,model_read) VALUES (?,?,?,?)
             ON CONFLICT(project_id,node) DO UPDATE SET root_alias=excluded.root_alias,
             updated_at=CURRENT_TIMESTAMP WHERE root_alias<>excluded.root_alias
-        """, (project["id"], NODE, directory))
-        if changed.rowcount:
-            conn.execute("DELETE FROM workspace_selections WHERE project_id=?", (project["id"],))
-            conn.execute("DELETE FROM workspace_jobs WHERE project_id=?", (project["id"],))
+        """, (project["id"], NODE, directory, default))
     return f"已绑定 {project_name} → {directory}（NAS，只读）。"
 
+
+def _binding_row(user, project_name):
+    if user["role"] != "super_admin":
+        raise WorkspaceError("仅管理员可以修改项目工作区配置。", code="no_permission")
+    project = project_for(user, project_name)
+    if project["id"] not in bindings():
+        raise WorkspaceError(f"{project_name} 尚未绑定 NAS 工作区。", code="unbound")
+    return project
+
+
+def set_model_read(user, project_name, enabled):
+    project = _binding_row(user, project_name)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE project_workspaces SET model_read=? WHERE project_id=? AND node=?",
+                     (int(enabled), project["id"], NODE))
+    return f"{project_name}：{'允许' if enabled else '不允许'}模型读取项目文件名和正文。"
+
+
+def set_excludes(user, project_name, op, pattern):
+    project = _binding_row(user, project_name)
+    current = bindings()[project["id"]]["excludes"]
+    if op in ("add", "remove"):
+        pattern = (pattern or "").strip().strip("/")
+        if not pattern or len(pattern) > 200 or any(ord(c) < 32 for c in pattern) or ".." in pattern.split("/"):
+            raise WorkspaceError("请提供有效的排除模式，例如 财务 或 02每日草稿与沟通/私密/*。")
+        if op == "add" and pattern not in current:
+            current = [*current, pattern][:50]
+        if op == "remove":
+            current = [p for p in current if p != pattern]
+        with db.get_conn() as conn:
+            conn.execute("UPDATE project_workspaces SET excludes=? WHERE project_id=? AND node=?",
+                         (json.dumps(current, ensure_ascii=False), project["id"], NODE))
+    lines = [f"{project_name} 敏感排除规则", "默认：" + "、".join(DEFAULT_EXCLUDES)]
+    lines.append("项目：" + ("、".join(current) if current else "（无）"))
+    lines.append("不含 / 的模式匹配任一级目录或文件名，含 / 的模式从项目根目录匹配，可用 *。")
+    return "\n".join(lines)
+
+
+# ── 文件读取 ────────────────────────────────────────────────────
 
 def _text_encoding(sample):
     for bom, encoding in ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
@@ -276,186 +459,450 @@ def _text_encoding(sample):
                 return encoding
             except UnicodeError:
                 continue
-    raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。")
+    raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。", code="unsupported_format",
+                         hint="目前只能读取文本类文件（md、txt、csv 等），PDF、Word 和音频尚不支持。")
 
 
-def file_access(root, relative, *, excerpt=False, page=1, size=PAGE_CHARS, previous=None):
+@contextmanager
+def _open_checked(root, relative):
     """Check the actual open descriptor before reading any bytes on the NAS."""
     path = root / relative
     try:
         if path.resolve(strict=True) != path:
-            raise WorkspaceError("资料路径含链接，超出允许范围。")
+            raise WorkspaceError("资料路径含链接，超出允许范围。", code="outside_project")
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_BINARY", 0))
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or (
-                    os.name == "posix" and os.readlink(f"/proc/self/fd/{fd}") != str(path)):
-                raise WorkspaceError("资料路径已变化或不是普通文件。")
-            if excerpt:
-                identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
-                if previous and identity != previous.identity:
-                    raise WorkspaceError("文件在阅读过程中已更新，请重新打开。")
-                encoding = _text_encoding(os.read(fd, 8192))
-                os.lseek(fd, 0, os.SEEK_SET)
-                with open(fd, encoding=encoding, closefd=False) as stream:
-                    if previous is not None:
-                        stream.seek(previous.next_offset)
-                    for _ in range(page - 1):
-                        if len(stream.read(size)) < size:
-                            raise WorkspaceError("该页超出文件正文范围。")
-                    chunk = stream.read(size)
-                    end = stream.tell()
-                    next_offset = end if stream.read(1) else None
-                if not chunk and page > 1:
-                    raise WorkspaceError("该页超出文件正文范围。")
-                if any(ord(c) < 32 and c not in "\t\r\n\f" for c in chunk):
-                    raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。")
-                return DocumentPage(chunk, next_offset, identity)
-        finally:
-            os.close(fd)
     except FileNotFoundError as exc:
-        raise WorkspaceError("文件未同步或不存在。") from exc
+        raise WorkspaceError("文件未同步或不存在。", code="not_found",
+                             hint="用 find_files 按文件名或目录名查找实际路径。") from exc
     except PermissionError as exc:
-        raise WorkspaceError("服务账号没有读取权限。") from exc
-    except (OSError, UnicodeError, RuntimeError) as exc:
-        raise WorkspaceError("无法读取该文件的文本正文，请检查文件格式和字符编码。") from exc
-
-
-def visible_name(name):
-    return (not name.startswith(".") and name not in ("@eaDir", "@tmp", "#recycle", "#snapshot")
-            and all(ch.isprintable() for ch in name))
-
-
-def directory_access(project, directory):
+        raise WorkspaceError("服务账号没有读取权限，或该路径是目录。", code="no_permission",
+                             hint="如果是目录，请改用 list_directory。") from exc
+    except (OSError, RuntimeError) as exc:
+        raise WorkspaceError("无法打开该文件。", code="unavailable") from exc
     try:
-        config = json.loads(CATALOG.with_name("name-search.json").read_text(encoding="utf-8"))
-        if not isinstance(config, dict):
-            raise ValueError
-        if project not in config:
-            return None
-        entry = config[project]
-        if isinstance(entry, str):
-            approved, access = nas_path(entry), "names"
-        else:
-            if not isinstance(entry, dict) or entry.get("access") not in ("directory_read", "selected_summary"):
-                raise ValueError
-            approved, access = nas_path(entry.get("path")), entry["access"]
-    except FileNotFoundError:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (
+                os.name == "posix" and os.readlink(f"/proc/self/fd/{fd}") != str(path)):
+            raise WorkspaceError("资料路径已变化或不是普通文件。", code="not_a_file",
+                                 hint="如果是目录，请改用 list_directory。")
+        yield fd, info
+    finally:
+        os.close(fd)
+
+
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+
+def _read_all(fd, limit):
+    chunks, total = [], 0
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            raise WorkspaceError("文件超过 20MB，暂不支持读取。", code="too_large")
+        chunks.append(chunk)
+
+
+def _decode(data):
+    encoding = _text_encoding(data[:8192])
+    try:
+        text = data.decode(encoding)
+    except UnicodeError:
+        if encoding != "utf-8":
+            raise WorkspaceError("无法按文本解码该文件。", code="unsupported_format")
+        try:
+            text = data.decode("gb18030")
+        except UnicodeError as exc:
+            raise WorkspaceError("无法按文本解码该文件，请检查字符编码。", code="unsupported_format") from exc
+    if _CONTROL.search(text):
+        raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。", code="unsupported_format",
+                             hint="目前只能读取文本类文件（md、txt、csv 等）。")
+    return text
+
+
+def read_text(scope, relative, offset=0, size=MODEL_CHARS):
+    relative = check_relative(scope, relative)
+    kind = _kind(relative)
+    if kind not in TEXT_KINDS and kind != "other":
+        raise WorkspaceError(f"{relative} 是 {kind} 文件，当前无法提取这种格式的文本正文。", code="unsupported_format",
+                             hint="目前只能读取文本类文件（md、txt、csv 等）；可找同名的 Markdown 纪要或逐字稿。")
+    with _open_checked(scope.root, relative) as (fd, info):
+        try:
+            data = _read_all(fd, TEXT_BYTES)
+        except OSError as exc:
+            raise WorkspaceError("读取文件失败。", code="unavailable") from exc
+    text = _decode(data)
+    if offset < 0 or (offset and offset >= len(text)):
+        raise WorkspaceError(f"offset 超出正文范围（共 {len(text)} 字）。", code="invalid_argument",
+                             hint="offset 使用上次返回的 next_offset。")
+    end = offset + size
+    return DocumentPage(text[offset:end], end if end < len(text) else None, _identity(info), len(text), offset)
+
+
+def file_identity(scope, relative):
+    relative = check_relative(scope, relative)
+    with _open_checked(scope.root, relative) as (_, info):
+        return _identity(info)
+
+
+# ── 目录遍历、查找和内容检索 ─────────────────────────────────────
+
+def _kind(name):
+    return _KINDS.get(PurePosixPath(name).suffix.casefold(), "other")
+
+
+def _today():
+    return datetime.now(SHANGHAI).date()
+
+
+def path_date(relative, today=None):
+    """The most specific date written in the path, e.g. `1126/` or `_20261126_`, distinct from mtime."""
+    today = today or _today()
+    found = None
+    for part in relative.split("/"):
+        match = None
+        for match in _DATE8.finditer(part):
+            pass
+        if match:
+            try:
+                found = date(int(match[1]), int(match[2]), int(match[3]))
+                continue
+            except ValueError:
+                pass
+        if _DATE4.fullmatch(part):
+            for year in (today.year, today.year - 1):
+                try:
+                    candidate = date(year, int(part[:2]), int(part[2:]))
+                except ValueError:
+                    continue
+                if candidate <= today + timedelta(days=31):
+                    found = candidate
+                    break
+    return found
+
+
+def parse_day(value, field):
+    if value in (None, ""):
         return None
-    except (OSError, ValueError) as exc:
-        raise WorkspaceError("工作区名称检索配置无效。") from exc
-    return access if directory == approved or directory.startswith(approved + "/") else None
+    text = str(value).strip().replace("/", "-")
+    for fmt in ("%Y-%m-%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise WorkspaceError(f"{field} 应为 YYYY-MM-DD 格式，收到 {value!r}。", code="invalid_argument",
+                         hint="相对日期（上周、本月）请先按今天的日期换算。")
 
 
-def search_names(root, project, operation, argument):
+class _Scan:
+    def __init__(self, seconds=SEARCH_SECONDS, entries=None):
+        self.deadline = time.monotonic() + seconds
+        self.limit = SEARCH_ENTRIES if entries is None else entries
+        self.visited = 0
+        self.complete = True
+        self.reason = ""
+
+    def stop(self, reason):
+        self.complete = False
+        self.reason = self.reason or reason
+
+
+_STOP_LABELS = {"entries": "检查条目数达到上限", "time": "扫描时间达到上限", "unreadable": "部分子目录无法读取",
+                "matches": "命中数达到上限", "bytes": "读取总量达到上限"}
+
+
+def _walk(scope, start, scan, priority=None):
+    """Breadth-first visible entries below `start`, skipping hidden, system and excluded names."""
+    queue = [(0, 0, start)]
+    while queue:
+        _, depth, parent = heapq.heappop(queue)
+        try:
+            with directory_entries(scope.root / parent if parent else scope.root) as entries:
+                for entry in entries:
+                    scan.visited += 1
+                    if scan.visited > scan.limit:
+                        scan.stop("entries")
+                        return
+                    if time.monotonic() >= scan.deadline:
+                        scan.stop("time")
+                        return
+                    if not visible_name(entry.name):
+                        continue
+                    relative = f"{parent}/{entry.name}" if parent else entry.name
+                    if is_excluded(relative, scope.excludes):
+                        continue
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if not is_dir and not entry.is_file(follow_symlinks=False):
+                        continue
+                    yield relative, entry, is_dir
+                    if is_dir:
+                        heapq.heappush(queue, (priority(relative) if priority else 0, depth + 1, relative))
+        except WorkspaceError:
+            if parent == start:
+                raise
+            scan.stop("unreadable")
+
+
+def _info(relative, entry, is_dir, today):
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        st = None
+    item = {"path": relative + ("/" if is_dir else ""), "type": "dir" if is_dir else "file"}
+    if not is_dir:
+        item["kind"] = _kind(entry.name)
+        item["size"] = st.st_size if st else None
+    item["modified"] = datetime.fromtimestamp(st.st_mtime, SHANGHAI).strftime("%Y-%m-%d %H:%M") if st else ""
+    found = path_date(relative, today)
+    if found:
+        item["path_date"] = found.isoformat()
+    return item
+
+
+def _peek(scope, relative):
+    """Title and meeting header from the first bytes of a text file."""
+    try:
+        with _open_checked(scope.root, relative) as (fd, _):
+            sample = os.read(fd, 4096)
+        text = sample.decode(_text_encoding(sample), errors="ignore").lstrip("﻿")
+    except (WorkspaceError, OSError, LookupError):
+        return {}
+    meta = {}
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:60]:
+            if line.strip() == "---":
+                break
+            key, _, value = line.partition(":")
+            key, value = key.strip(), value.strip().strip("\"'")
+            if key == "schema" and value.startswith("pm-meeting/"):
+                meta["meeting"] = True
+            elif key in ("title", "start", "category", "artifact") and value:
+                meta[key] = value[:120]
+    if "title" not in meta:
+        heading = next((line[2:].strip() for line in lines[:40] if line.startswith("# ")), "")
+        if heading:
+            meta["title"] = heading[:120]
+    return meta
+
+
+def _in_range(day, start, end):
+    return day is not None and (start is None or day >= start) and (end is None or day <= end)
+
+
+def _modified_day(item):
+    return datetime.strptime(item["modified"][:10], "%Y-%m-%d").date() if item.get("modified") else None
+
+
+def list_entries(scope, path=".", limit=200):
+    folder = check_relative(scope, path or ".", directory=True)
+    start = "" if folder == "." else folder
+    today = _today()
+    items = []
+    with directory_entries(scope.root / start if start else scope.root) as entries:
+        for entry in entries:
+            if not visible_name(entry.name):
+                continue
+            relative = f"{start}/{entry.name}" if start else entry.name
+            if is_excluded(relative, scope.excludes):
+                continue
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if is_dir or entry.is_file(follow_symlinks=False):
+                items.append(_info(relative, entry, is_dir, today))
+    items.sort(key=lambda i: (i["type"] != "dir", i["path"]))
+    result = {"project": scope.project["name"], "path": folder, "total": len(items),
+              "items": items[:limit], "truncated": len(items) > limit}
+    if len(items) > limit:
+        result["hint"] = f"共 {len(items)} 项，只返回前 {limit} 项。可用 find_files 按关键词或日期缩小。"
+    return result
+
+
+_SORTS = {
+    "modified": lambda i: i.get("modified", ""),
+    "path_date": lambda i: (i.get("path_date", ""), i.get("modified", "")),
+    "size": lambda i: i.get("size") or 0,
+}
+
+
+def find_entries(scope, query="", *, date_from=None, date_to=None, kind=None, path=".", sort="modified", limit=30):
+    terms = [t.casefold() for t in (query or "").split()]
+    start_day, end_day = parse_day(date_from, "date_from"), parse_day(date_to, "date_to")
+    if not terms and not (start_day or end_day or kind):
+        raise WorkspaceError("请至少提供 query、date_from/date_to 或 kind 之一。", code="invalid_argument")
+    folder = check_relative(scope, path or ".", directory=True)
+    start = "" if folder == "." else folder
+    today = _today()
+    scan = _Scan()
+    matches = []
+
+    def priority(relative):
+        # Folders whose names match (e.g. `1126/`) are scanned first.
+        return 0 if terms and any(t in relative.casefold() for t in terms) else 1
+
+    for relative, entry, is_dir in _walk(scope, start, scan, priority):
+        folded = relative.casefold()
+        if terms and not all(t in folded for t in terms):
+            continue
+        if kind and (kind != "dir" if is_dir else _kind(entry.name) != kind):
+            continue
+        item = _info(relative, entry, is_dir, today)
+        if start_day or end_day:
+            if not (_in_range(_modified_day(item), start_day, end_day) or
+                    _in_range(date.fromisoformat(item["path_date"]) if "path_date" in item else None,
+                              start_day, end_day)):
+                continue
+        matches.append(item)
+        if len(matches) >= 5000:
+            scan.stop("matches")
+            break
+    if sort == "path":
+        matches.sort(key=lambda i: i["path"])
+    else:
+        matches.sort(key=_SORTS.get(sort, _SORTS["modified"]), reverse=True)
+    items = matches[:limit]
+    deadline = time.monotonic() + 2
+    for item in items[:30]:
+        if time.monotonic() > deadline:
+            break
+        if item.get("kind") in TEXT_KINDS:
+            item.update(_peek(scope, item["path"]))
+    result = {"project": scope.project["name"], "query": query, "total": len(matches), "returned": len(items),
+              "complete": scan.complete, "items": items}
+    if not scan.complete:
+        result["stopped"] = _STOP_LABELS.get(scan.reason, scan.reason)
+        result["hint"] = (f"扫描提前停止（{result['stopped']}，已检查 {scan.visited} 个条目），total 只是已发现的数量。"
+                          "可加 path 限定子目录，或用更具体的关键词或日期范围。")
+    elif len(matches) > limit:
+        result["hint"] = f"共 {len(matches)} 项，只返回排序后的前 {limit} 项。可加 kind、日期范围或 path 缩小。"
+    elif not matches:
+        result["hint"] = ("没有匹配项。关键词按空格分词，全部出现在路径中才算命中；"
+                          "可减少关键词、换同义词，或用 list_directory 浏览。日期同时按修改时间和路径中的日期匹配。")
+    return result
+
+
+def grep(scope, pattern, *, path=".", regex=False, date_from=None, date_to=None, kind=None, limit=40):
+    if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 200:
+        raise WorkspaceError("pattern 需为 1 至 200 字。", code="invalid_argument")
+    if regex:
+        try:
+            matcher = re.compile(pattern, re.I)
+        except re.error as exc:
+            raise WorkspaceError(f"正则表达式无效：{exc}", code="invalid_argument",
+                                 hint="改用普通关键词，或把 regex 设为 false。") from exc
+        find = matcher.search
+    else:
+        needle = pattern.casefold()
+
+        def find(line):
+            index = line.casefold().find(needle)
+            return None if index < 0 else index
+    start_day, end_day = parse_day(date_from, "date_from"), parse_day(date_to, "date_to")
+    folder = check_relative(scope, path or ".", directory=True)
+    start = "" if folder == "." else folder
+    today = _today()
+    scan = _Scan(seconds=GREP_SECONDS)
+    hits, files, scanned, read_bytes = [], set(), 0, 0
+    for relative, entry, is_dir in _walk(scope, start, scan):
+        if is_dir:
+            continue
+        file_kind = _kind(entry.name)
+        if kind and file_kind != kind:
+            continue
+        try:
+            size = entry.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue
+        if file_kind not in TEXT_KINDS and not (file_kind == "other" and size <= 1024 * 1024):
+            continue
+        if size > GREP_FILE_BYTES:
+            continue
+        if start_day or end_day:
+            item = _info(relative, entry, False, today)
+            if not (_in_range(_modified_day(item), start_day, end_day) or
+                    _in_range(date.fromisoformat(item["path_date"]) if "path_date" in item else None,
+                              start_day, end_day)):
+                continue
+        read_bytes += size
+        if read_bytes > GREP_BYTES:
+            scan.stop("bytes")
+            break
+        try:
+            with _open_checked(scope.root, relative) as (fd, _):
+                text = _decode(_read_all(fd, GREP_FILE_BYTES))
+        except (WorkspaceError, OSError):
+            continue
+        scanned += 1
+        per_file = 0
+        for number, line in enumerate(text.splitlines(), 1):
+            match = find(line)
+            if match is None:
+                continue
+            index = match if isinstance(match, int) else match.start()
+            left = max(0, index - 80)
+            hits.append({"path": relative, "line": number, "text": line[left:left + 240].strip()})
+            files.add(relative)
+            per_file += 1
+            if per_file >= 20 or len(hits) > limit:
+                break
+        if len(hits) > limit:
+            scan.stop("matches")
+            break
+    result = {"project": scope.project["name"], "pattern": pattern, "hits": hits[:limit],
+              "files_with_hits": len(files), "scanned_files": scanned, "complete": scan.complete}
+    if not scan.complete:
+        result["stopped"] = _STOP_LABELS.get(scan.reason, scan.reason)
+        result["hint"] = "检索提前停止，结果不完整。可加 path、date_from/date_to 或 kind 缩小范围。"
+    elif not hits:
+        result["hint"] = "没有命中。可换同义词或更短的关键词；只检索文本类文件（md、txt、csv 等）。"
+    return result
+
+
+# ── 显式 /workspace 命令 ────────────────────────────────────────
+
+def search_names(scope, operation, argument):
     listing = operation == "ls"
-    folder = safe_relative(argument or ".", directory=True) if listing else "."
-    if folder != "." and not all(visible_name(part) for part in folder.split("/")):
-        raise WorkspaceError("该目录不在名称检索范围内。")
+    folder = check_relative(scope, argument or ".", directory=True) if listing else "."
     key = argument.strip().casefold()
     if not listing and (not key or len(key) > 256):
         raise WorkspaceError("请输入 1 至 256 字的文件名或目录名关键词。")
     start = "" if folder == "." else folder
-    queue = [(0, 0, start)]
+    project = scope.project["name"]
     results = []
-    visited = 0
-    partial = False
-    limited = False
-    deadline = time.monotonic() + SEARCH_SECONDS
-    while queue and not limited:
-        _, depth, parent = heapq.heappop(queue)
-        try:
-            with directory_entries(root / parent) as entries:
-                for entry in entries:
-                    visited += 1
-                    if visited > SEARCH_ENTRIES or time.monotonic() >= deadline:
-                        limited = True
-                        break
-                    if not visible_name(entry.name):
-                        continue
-                    directory = entry.is_dir(follow_symlinks=False)
-                    if not directory and not entry.is_file(follow_symlinks=False):
-                        continue
-                    relative = parent + "/" + entry.name if parent else entry.name
-                    match = key in relative.casefold()
-                    if listing or match:
-                        results.append((entry.name if listing else relative) + ("/" if directory else ""))
-                        if len(results) > DISPLAY_LIMIT:
-                            limited = True
-                            break
-                    if directory and not listing:
-                        # Search matching folders first, then other folders by depth.
-                        heapq.heappush(queue, (0 if match else 1, depth + 1, relative))
-        except WorkspaceError:
-            if parent == start:
-                raise
-            partial = True
-        if queue and time.monotonic() >= deadline:
-            limited = True
+    scan = _Scan()
+    if listing:
+        listed = list_entries(scope, folder, DISPLAY_LIMIT + 1)
+        results = [item["path"][len(start) + 1:] if start else item["path"] for item in listed["items"]]
+        limited = listed["total"] > DISPLAY_LIMIT
+    else:
+        for relative, _, is_dir in _walk(scope, start, scan,
+                                         lambda rel: 0 if key in rel.casefold() else 1):
+            if key in relative.casefold():
+                results.append(relative + ("/" if is_dir else ""))
+                if len(results) > DISPLAY_LIMIT:
+                    scan.stop("matches")
+                    break
+        limited = not scan.complete
     title = f"{project} · 目录 {folder}" if listing else f"{project} · 搜索「{argument.strip()}」"
     lines = [LOCAL_NAMES + title]
     length = 0
-    files = []
     for item in sorted(results)[:DISPLAY_LIMIT]:
         if length + len(item) > 6500:
             limited = True
             break
         lines.append(item)
-        if not item.endswith("/"):
-            files.append(start + "/" + item if listing and start else item)
         length += len(item) + 1
     if not results:
-        lines.append("已检查的范围内没有匹配项。" if limited or partial else "没有找到可见的匹配项。")
-    if limited or partial:
+        lines.append("已检查的范围内没有匹配项。" if limited else "没有找到可见的匹配项。")
+    if limited:
         lines.append("结果不完整。可指定更具体的关键词，或用 /workspace ls 查看具体子目录。")
-    return "\n".join(lines), files, limited or partial
+    return "\n".join(lines)
 
 
-def _start_search(chat, user, project_id, directory):
-    marker = json.dumps({"turn": uuid4().hex})
-    with db.get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT context FROM workspace_selections WHERE chat_id=? AND open_id=?"
-                           " AND project_id=? AND directory=?", (chat, user["open_id"], project_id, directory)).fetchone()
-        conn.execute("INSERT OR REPLACE INTO workspace_selections "
-                     "(chat_id,open_id,project_id,directory,files,incomplete,context) VALUES (?,?,?,?,'[]',0,?)",
-                     (chat, user["open_id"], project_id, directory, marker))
-    return marker, json.loads(row["context"]) if row else {}
-
-
-def _remember(chat_id, user, search, files, incomplete=False):
-    if not search:
-        return
-    marker, prior = search
-    state = prior.copy() if files == [prior.get("path")] else {}
-    state["turn"] = uuid4().hex
-    with db.get_conn() as conn:
-        conn.execute("UPDATE workspace_selections SET files=?,incomplete=?,context=?"
-                     " WHERE chat_id=? AND open_id=? AND context=?",
-                     (json.dumps(files), incomplete, json.dumps(state), chat_id, user["open_id"], marker))
-
-
-def selection(user, chat_id):
-    with db.get_conn() as conn:
-        row = conn.execute("SELECT s.*,p.name FROM workspace_selections s JOIN projects p ON p.id=s.project_id "
-                           "WHERE s.chat_id=? AND s.open_id=?", (chat_id, user["open_id"])).fetchone()
-    if not row:
-        return None
-    project_for(user, row["name"])
-    return FileSelection(row["name"], row["directory"], json.loads(row["files"]),
-                         bool(row["incomplete"]), json.loads(row["context"]))
-
-
-def update_selection(user, chat_id, selected, **state):
-    # A slow response must not restore older state after a new search, /clear or rebind.
-    context = {"turn": uuid4().hex, **state}
-    with db.get_conn() as conn:
-        conn.execute("UPDATE workspace_selections SET context=? WHERE chat_id=? AND open_id=? AND context=?",
-                     (json.dumps(context), chat_id, user["open_id"], json.dumps(selected.context)))
-
-
-def query(user, operation, project_name, argument="", *, chat_id="", expected_directory=None, previous=None):
+def query(user, operation, project_name, argument="", *, chat_id=""):
     project = project_for(user, project_name)
     if operation == "fields":
         with db.get_conn() as conn:
@@ -474,86 +921,42 @@ def query(user, operation, project_name, argument="", *, chat_id="", expected_di
         if not row:
             raise WorkspaceError("当前项目未找到此待办。")
         return f"待办 #{row['id']} · {row['title']}\n状态 {row['status']} · 负责人 {row['owner'] or '未指定'} · 截止 {row['due_date'] or '未指定'}"
-    binding = bindings().get(project["id"])
-    if not binding:
-        raise WorkspaceError(f"{project['name']} 尚未绑定 NAS 工作区。管理员可私聊发送 /workspace 查看候选目录。")
-    directory = binding["path"]
-    if not directory:
-        raise WorkspaceError("原绑定的 NAS 目录已不可用，请管理员重新选择。")
-    if expected_directory is not None and expected_directory != directory:
-        raise WorkspaceError("项目绑定目录已变更，请重新查找文件。")
-    roots = catalog()
-    published, subdir = locate(directory, roots)
-    prefix = subdir + "/" if subdir else ""
-    files = [f[len(prefix):] for f in roots[published] if f.startswith(prefix)]
-    root = NAS_FILESYSTEM / directory[1:]
-    state = directory_state(directory, published)
-    access = directory_access(project["name"], directory)
-    whole_directory = access in ("directory_read", "selected_summary")
-    search = _start_search(chat_id, user, project["id"], directory) if chat_id and operation in ("find", "ls", "read") else None
     if operation == "status":
+        binding = bindings().get(project["id"])
+        if not binding:
+            raise WorkspaceError(f"{project['name']} 尚未绑定 NAS 工作区。管理员可私聊发送 /workspace 查看候选目录。")
+        directory = binding["path"] or "（旧目录不可用）"
+        try:
+            state = directory_state(binding["path"], locate(binding["path"], catalog())[0]) if binding["path"] else "不可用"
+        except WorkspaceError as exc:
+            state = str(exc)
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        scope = "可读取绑定目录内的项目文件" if whole_directory else f"允许读取 {len(files)} 份 Markdown"
-        lines = [f"{project['name']} · NAS · {directory}（{state}）", scope,
-                 f"绑定更新时间 {binding['updated_at']} UTC · 本次检查 {now}"]
-        if access:
-            lines.insert(1, "可按文件名和目录名搜索整个绑定目录")
-        if state == "可读" and not whole_directory:
-            for path in files[:40]:
-                try:
-                    file_access(root, path)
-                    lines.append(f"{path} · 可读")
-                except WorkspaceError as exc:
-                    lines.append(f"{path} · {exc}")
-        return "\n".join(lines)
-    if state != "可读":
-        raise WorkspaceError(f"NAS 目录 {directory} 当前{state}。")
-    if operation in ("read", "model_text"):
+        excludes = "、".join([*DEFAULT_EXCLUDES, *binding["excludes"]])
+        return "\n".join([
+            f"{project['name']} · NAS · {directory}（{state}）",
+            "可按文件名、目录名和日期查找整个绑定目录，读取其中的文本文件",
+            "模型读取：" + ("已开启（可接收文件名和正文）" if binding["model_read"] else "未开启（仅 /workspace 命令可查看）"),
+            "敏感排除：" + excludes,
+            f"绑定更新时间 {binding['updated_at']} UTC · 本次检查 {now}"])
+    scope = scope_for(user, project["name"])
+    if operation == "read":
         page = 1
-        if operation == "read" and (m := re.fullmatch(r"--page ([1-9][0-9]{0,8}) (.+)", argument)):
+        if m := re.fullmatch(r"--page ([1-9][0-9]{0,8}) (.+)", argument):
             page, argument = int(m[1]), m[2]
-        relative = safe_relative(argument)
-        if not whole_directory and relative not in files:
-            raise WorkspaceError("该文件超出允许读取的资料范围。")
-        if operation == "model_text":
-            if access != "selected_summary":
-                raise WorkspaceError("该项目仅启用本地读取。可用 /workspace read 查看正文。")
-            return file_access(root, relative, excerpt=True, size=MODEL_CHARS, previous=previous)
-        part = file_access(root, relative, excerpt=True, page=page)
-        _remember(chat_id, user, search, [relative])
+        relative = check_relative(scope, argument)
+        try:
+            part = read_text(scope, relative, (page - 1) * PAGE_CHARS, PAGE_CHARS)
+        except WorkspaceError as exc:
+            if exc.code == "invalid_argument":
+                raise WorkspaceError("该页超出文件正文范围。") from exc
+            raise
         result = f"{LOCAL_EXCERPT}{relative} · 第 {page} 页\n" + (part.text or "（空文档）")
         if part.next_offset is not None:
             result += f"\n\n下一页：/workspace read {shlex.quote(project['name'])} --page {page+1} {relative}"
         return result
-    if access and operation in ("ls", "find"):
-        message, found, incomplete = search_names(root, project["name"], operation, argument)
-        _remember(chat_id, user, search, found, incomplete)
-        return message
-    if operation == "ls":
-        folder = safe_relative(argument or ".", directory=True)
-        prefix = "" if folder == "." else folder + "/"
-        candidates = [f for f in files if f.startswith(prefix)]
-    elif operation == "find" and argument.strip():
-        prefix = ""
-        candidates = [f for f in files if argument.casefold() in PurePosixPath(f).name.casefold()]
-    else:
-        raise WorkspaceError("请提供文件名关键词。")
-    entries = set()
-    errors = set()
-    for relative in candidates:
-        try:
-            file_access(root, relative)
-        except WorkspaceError as exc:
-            errors.add(str(exc))
-            continue
-        suffix = relative[len(prefix):]
-        entry = suffix.split("/", 1)[0] + "/" if operation == "ls" and "/" in suffix else suffix
-        entries.add(entry)
-    result = sorted(entries)
-    message = "\n".join(result[:40]) or "没有找到可见的匹配项。"
-    if len(result) > 40:
-        message += f"\n显示前 40 项，共 {len(result)} 项。"
-    return "\n".join([message, *sorted(errors)])
+    if operation in ("ls", "find"):
+        return search_names(scope, operation, argument)
+    raise WorkspaceError("请提供文件名关键词。")
 
 
 def command(open_id, text, chat_id=""):
@@ -577,7 +980,8 @@ def command(open_id, text, chat_id=""):
     if len(parts) == 1:
         info = overview(user)
         lines = ["项目工作区 · NAS"]
-        lines.extend(f"{p['name']} → {p['path'] or p['status']}" for p in info["projects"])
+        lines.extend(f"{p['name']} → {p['path'] or p['status']}" + ("（模型可读）" if p["model_read"] else "")
+                     for p in info["projects"])
         for item in info["roots"]:
             lines.append(f"可选范围 {item['path']}（{item['status']}，可选择其子目录）")
         if user["role"] == "super_admin":
@@ -598,6 +1002,13 @@ def command(open_id, text, chat_id=""):
         return set_binding(user, project, argument)
     if op == "unbind" and not argument:
         return set_binding(user, project, None)
+    if op == "model" and argument in ("on", "off"):
+        return set_model_read(user, project, argument == "on")
+    if op == "exclude":
+        sub, _, pattern = argument.partition(" ")
+        if sub and sub not in ("add", "remove"):
+            return USAGE
+        return set_excludes(user, project, sub, pattern)
     if op in ("status", "ls", "find", "read", "fields", "todo"):
         return query(user, op, project, argument, chat_id=chat_id)
     return USAGE

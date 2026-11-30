@@ -71,7 +71,13 @@ pm-assist/
 ├── main.py             # FastAPI 主入口、Webhook 路由、飞书卡片回调处理
 ├── auth_hub.py         # 认证跳板路由：/hub/authorize、/hub/callback 及 token 换发 API
 ├── hub_main.py         # 认证跳板独立入口（同仓库独立进程，默认 8002 端口）
-├── ai_client.py        # AI 对话、智能洗盘(Nightly Review)与风险分解逻辑
+├── agent.py            # Agent harness：统一工具循环、权限钩子、预算与压缩、计划、技能、子代理
+├── agent_tools.py      # Agent 工具：项目文件查找/读取/检索、台账查询、建议卡、定时任务等
+├── agent_work.py       # 后台任务队列与推送、多文件对照复核、定时任务
+├── workspace.py        # NAS 项目工作区配置、路径边界与敏感排除
+├── ai_client.py        # 模型入口、智能洗盘(Nightly Review)、状态汇报与风险分解逻辑
+├── skills/             # Agent 按需加载的工作方法（Markdown）
+├── evals/              # 真实模型回放题集与运行器（python -m evals.run）
 ├── feishu.py           # 飞书 API 封装与所有交互式卡片 Builder (Schema 2.0)
 ├── db.py               # SQLite 数据库 CRUD 封装与四层上下文组装
 ├── web_admin.py        # Web 后台 REST API 路由与权限校验
@@ -179,13 +185,11 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
 ### NAS 项目工作区
 
-业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取开放的 NAS 绝对目录和允许读取的 Markdown 相对路径，格式见[配置样例](deploy/workspace-roots.example.json)。将每个开放目录按 NAS 上的原路径只读挂载到容器中。更新资料清单后，下次查询生效。
+业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取管理员可以绑定的 NAS 根目录（格式见[配置样例](deploy/workspace-roots.example.json)，旧版每个根目录下的 Markdown 清单会被忽略），并把这些目录按 NAS 上的原路径只读挂载到容器中。
 
-管理员在飞书私聊发送 `/workspace` 查看可用范围，用 `/workspace bind <项目名> <NAS绝对路径>` 绑定根目录或其中的子目录。Web 后台「配置 → 项目工作区」可粘贴路径或点击「浏览…」选择文件夹，保存后与飞书共用。项目经理可查询自己项目，管理员可指定项目。私聊支持 `ls`、`find`、`read`、`status`、`fields` 和 `todo`。
+每个项目只有一条生效配置，保存在数据库 `project_workspaces`：绑定目录、是否允许模型读取项目文件名和正文、敏感排除规则。管理员在飞书私聊用 `/workspace bind <项目名> <NAS绝对路径>` 绑定（Web 后台「配置 → 项目工作区」也可浏览选择），用 `/workspace model <项目名> on|off` 开关模型读取，用 `/workspace exclude <项目名> add|remove <模式>` 维护排除规则；`personal`、`私人`、`个人`、`私人录音`、`个人聊天` 目录默认排除。v1.7 的 `name-search.json` 在首次启动时迁移一次（`selected_summary` → 允许模型读取）。
 
-在 719 的飞书私聊里，发送「找一下1126的材料」，再问「找到的这份md说了什么」。即使目录扫描只完成了一部分，也可以读取已经展示的文件。有多份候选时可直接回复序号继续原问题。接着问「那 NFS 性能最后定了吗？」，服务会重新读取所选文件，回答附项目相对路径。文件在绑定目录内按路径读取，无需逐份登记。纯文本可直接使用 `/workspace read 719 相对路径` 查看，长文可按回复翻页。当前文本读取器支持 UTF-8、带 BOM 的 UTF-16/32 和 GB18030。二进制文档和音视频需要对应的内容解析器。
-
-NAS 在 `roots.json` 同目录的 `name-search.json` 按项目配置策略。例如 `{"719":{"path":"/volume2/projects/719","access":"selected_summary"}}` 表示在实际绑定的根或子目录内读取，并在用户提问时把所选文件交给现有模型。长文分段读至末尾再返回综合答复。设为 `directory_read` 时只提供本地正文读取。旧版字符串路径沿用名称检索策略，未配置的项目沿用样本清单。私聊单独记录选中的相对路径，清空会话或更改绑定会清除选择。
+在私聊里直接用自然语言提问即可，例如「找一下1126的材料」「第二份说了什么」「谁在哪份材料里提到样品延期」。助手按需调用查找、读取、正文检索和台账查询工具，答复末尾附实际读过的文件。显式命令 `/workspace ls|find|read|status|fields|todo` 仍可直接使用。文本读取支持 UTF-8、带 BOM 的 UTF-16/32 和 GB18030；PDF、Word 和音视频需要对应的内容解析器。设计说明见[Agent 开发原则与简化指导](docs/项目自动化/Agent开发原则与简化指导.md)。
 
 ---
 

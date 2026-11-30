@@ -1,6 +1,5 @@
 {
-  "/volume2/projects/719": [
-    "README.md",
-    "02每日草稿与沟通/1127/微信飞书与项目库AI自动工作方案.md"
+  "roots": [
+    "/volume2/projects/719"
   ]
 }
