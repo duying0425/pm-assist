@@ -4,7 +4,7 @@ Run on a node with the production `.env` (model gateway key), from the project d
 
     python -m evals.run                      # all v1.8.0 cases, 3 runs each
     python -m evals.run --case find-1126 --repeat 1
-    python -m evals.run --version v1.8.1
+    python -m evals.run --version v1.8.2
 
 Everything runs in a temporary directory: a fresh SQLite database seeded with sample ledger
 records and a copy of `evals/fixtures/workspace` as the bound project directory. Feishu sending

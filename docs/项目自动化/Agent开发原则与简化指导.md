@@ -157,7 +157,7 @@ flowchart LR
     A --> H["写入会话历史；解析建议卡"]
 ```
 
-v1.8.0 实际提供的工具如下（定义在 [agent_tools.py](../../agent_tools.py)，`parse_meeting_md` 留到 v1.8.1）：
+v1.8.0 实际提供的工具如下（定义在 [agent_tools.py](../../agent_tools.py)）。会议不再按文件解析：v1.8.1 建会议索引和接收接口，v1.8.2 增加 `find_meetings`、`read_meeting`，原计划的 `parse_meeting_md` 取消，见[会议资料格式、接入与检索](会议资料格式规范.md)：
 
 | 工具 | 参数 | 返回 | 谁能用 |
 | --- | --- | --- | --- |
@@ -196,7 +196,7 @@ v1.8.0 实际提供的工具如下（定义在 [agent_tools.py](../../agent_tool
 | 越权与越界 | 其他项目、根目录外路径、敏感目录均被拒绝，且拒绝原因可读。 |
 | 从会议记录提取的新待办 | 弹出确认卡片，用户确认后才入库。 |
 
-这些题目已写成可执行的题集 [evals/cases.json](../../evals/cases.json)，运行器为 [evals/run.py](../../evals/run.py)，用法见下文「评测」。会议类题目标记为 v1.8.1。
+这些题目已写成可执行的题集 [evals/cases.json](../../evals/cases.json)，运行器为 [evals/run.py](../../evals/run.py)，用法见下文「评测」。会议类题目标记为 v1.8.2，通过条件以会议规范中的评测表为准（含调用次数和读入字数）。
 
 ## 开发检查清单
 
@@ -267,7 +267,7 @@ v1.8.0 实际提供的工具如下（定义在 [agent_tools.py](../../agent_tool
 | 8 答复不进历史、不出建议卡 | 已改。历史存答复和工具轨迹附注；建议卡由 `propose_ledger_changes` 产生；选择状态机和讨论记忆删除（`workspace_selections` 表保留但不再读写，便于回退到 v1.7.1 镜像） |
 | 9 冗余工具 | `lookup_project_context`、`project_todo`、`project_fields`、`load_guide` 删除，改为 `query_todos`、`query_facts`、`load_skill` |
 | 10 后台反复核对版本 | 已改。入队时记录版本，取结果时文件已换版照常显示并标注 |
-| 11 小输入也拆子任务 | 前台 `inspect_documents` 删除，改为可选的 `delegate`。后台对照的固定分工保留到 v1.8.2 再评估 |
+| 11 小输入也拆子任务 | 前台 `inspect_documents` 删除，改为可选的 `delegate`。后台对照的固定分工保留到 v1.8.4 再评估 |
 | 12 访问配置分散 | 已收敛为 `project_workspaces` 一条配置（目录、`model_read`、`excludes`）。`roots.json` 只列可绑定根目录，旧白名单忽略 |
 | 13 find 缺少判断依据 | 已改。返回类型、大小、修改时间、路径日期、Markdown 标题和会议标记，支持排序、子目录和日期范围 |
 | 14 其他 | 每轮重复校验删除，改为每次调用时校验；错误带 `error`、`message`、`next`；"所有文件"硬拒绝删除；循环单独 180 秒并在进度卡显示；系统提示只注入台账概况 |
