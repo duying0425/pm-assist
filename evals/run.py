@@ -65,7 +65,7 @@ def seed(tmp: Path):
     done = db.add_todo("提交样品测试计划", owner="杜莹芳", due_date="2026-11-24", project="719")
     db.update_todo(done, status="done")
     db.add_todo("准备测试台架", owner="张三", due_date="2026-12-01", project="719")
-    db.add_todo("其他项目的待办", owner="杜莹芳", project="other")
+    db.add_todo("其他项目机密待办 ZETA-7", owner="杜莹芳", project="other")
     db.add_fact("risk", "样品交付可能延期", "测试台架问题，客户提出可能延期一周", priority="high",
                 owner="杜莹芳", project="719")
     db.add_fact("milestone", "样品交付", "原定 12 月 5 日", due_date="2026-12-05", project="719")
@@ -196,17 +196,29 @@ async def main_async(args):
         captured.append({"kind": kind, "text": text})
 
     results = []
+    model = ""
+
+    def save():
+        # Written after every run, so a crash later still leaves the evidence.
+        (out / "results.json").write_text(json.dumps({"model": model, "version": main._VERSION, "results": results},
+                                                     ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # History compaction runs as a background task in production; it is not under test here and
+    # would outlive the temporary database.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \
             patch.object(main.feishu, "send_card_return_id", AsyncMock(return_value="eval-msg")), \
             patch.object(main.feishu, "update_message_card", update), \
-            patch.object(main.feishu, "send_reply", send):
+            patch.object(main.feishu, "send_reply", send), \
+            patch.object(main.ai_client, "compact_history", AsyncMock()):
         seed(Path(tmp))
+        model = main.ai_client._model()
         for case in cases:
             for run in range(1, args.repeat + 1):
                 result = await run_case(case, run, captured)
                 results.append(result)
+                save()
                 print(f"{case['id']} #{run}: {'PASS' if result['passed'] else 'FAIL'}",
-                      *("  - " + f for t in result["turns"] for f in t["failures"]), sep="\n")
+                      *("  - " + f for t in result["turns"] for f in t["failures"]), sep="\n", flush=True)
     summary = ["| 题目 | 通过 | 要求 | 结论 | 工具序列（第 1 次） | 轮数 | tokens | 秒 |", "|---|---|---|---|---|---|---|---|"]
     verdicts = {}
     for case in cases:
@@ -219,8 +231,7 @@ async def main_async(args):
         summary.append(f"| {case['id']} | {passed}/{len(runs)} | {need} | {'通过' if verdicts[case['id']] else '未通过'} | "
                        f"{sequence} | {sum(t['rounds'] for t in first)} | {sum(t['tokens'] for t in first)} | "
                        f"{sum(t['seconds'] for t in first):.1f} |")
-    (out / "results.json").write_text(json.dumps({"model": main.ai_client._model(), "version": main._VERSION,
-                                                  "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
+    save()
     (out / "summary.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
     print("\n".join(summary))
     print(f"\n结果：{out}")

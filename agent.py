@@ -560,7 +560,7 @@ AGENT_RULES = """## 工作方式
 - 结果标记 complete=false、truncated 或带 hint 时，如实说明覆盖范围，必要时按 hint 缩小范围再查。没找到就说没找到。
 - "上周""本月""周会那天"等相对日期，先按今天的日期换算成 date_from/date_to（YYYY-MM-DD）。目录名里的日期（如 1126）会出现在 path_date 字段，它和文件修改时间 modified 是两回事。
 - 涉及分工时区分原文明示的承诺、建议和主体不明的事项；"我"指当前用户。
-- 历史答复末尾的〔系统附注〕由服务端生成，记录当时实际调用的工具和结果顺序，用来理解"第二份""这份""刚才那个待办"等指代；不要在答复里复述附注。
+- 用户说"第二份""上面那个""这份"时，按你上一条答复里向用户展示的顺序和内容理解。历史答复末尾的〔系统附注〕由服务端生成，记录当时实际调用的工具、读过的文件和返回的 ID，只用来确认完整路径和 ID；附注里的顺序不是展示顺序，也不要在答复里复述附注。
 - 服务端会在答复末尾附上实际读取过的文件来源，你不需要另列来源清单。
 - 写入只能通过 propose_ledger_changes 生成确认卡片，用户确认后才入库；不要说"已记录""已保存"。"""
 
@@ -697,7 +697,7 @@ class Reply:
 
 
 def _fabricated(text: str, ctx: Ctx, history: list[dict]) -> list[str]:
-    """Measure, never rewrite: paths and IDs in the answer that no tool returned."""
+    """Measure, never rewrite: paths and IDs in the answer that neither a tool nor the prompt supplied."""
     known = {path for _, path in ctx.hits} | {path for _, path in ctx.reads} | ctx.ids
     context = "\n".join(m.get("content") or "" for m in history)
     unknown = []
@@ -747,7 +747,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
     if ctx.previews:
         text += "\n\n修改预览（待审，原文件未改动）\n" + "\n".join(ctx.previews)
     text += source_footer(ctx)
-    fabricated = _fabricated(outcome.text, ctx, history)
+    fabricated = _fabricated(outcome.text, ctx, [messages[0], *history])  # the overview lists milestone IDs
     if fabricated:
         log.warning("agent answer cites unreturned refs turn=%s refs=%s", ctx.turn_id, fabricated)
     try:

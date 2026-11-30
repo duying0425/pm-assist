@@ -128,9 +128,10 @@ def _trace(ctx: Ctx, line: str):
         ctx.trace.append(line[:400])
 
 
-def _numbered(paths, limit=12):
-    shown = "；".join(f"{i}. {p}" for i, p in enumerate(paths[:limit], 1))
-    return shown + (f"；…共 {len(paths)} 项" if len(paths) > limit else "")
+def _listed(paths, limit=12):
+    # Not numbered: "第二份" refers to the order shown to the user in the reply, not the tool order.
+    shown = "、".join(paths[:limit])
+    return shown + (f"…（共 {len(paths)} 项）" if len(paths) > limit else "")
 
 
 def _day(value, field):
@@ -150,7 +151,7 @@ def list_directory(args, ctx):
     result = workspace.list_entries(scope, args.get("path") or ".")
     ctx.hits.extend((project, i["path"].rstrip("/")) for i in result["items"])
     _trace(ctx, f"list_directory({result['path']}) → {result['total']} 项：" +
-           _numbered([i["path"] for i in result["items"]]))
+           _listed([i["path"] for i in result["items"]]))
     return result
 
 
@@ -176,7 +177,7 @@ def find_files(args, ctx):
     ctx.hits.extend((project, i["path"].rstrip("/")) for i in result["items"])
     label = " ".join(filter(None, [args.get("query", ""), args.get("date_from", ""), args.get("date_to", "")]))
     _trace(ctx, f"find_files({label}) → {result['total']} 项{'' if result['complete'] else '（扫描未完成）'}：" +
-           _numbered([i["path"] for i in result["items"]]))
+           _listed([i["path"] for i in result["items"]]))
     return result
 
 
@@ -218,7 +219,7 @@ def search_text(args, ctx):
     paths = list(dict.fromkeys(h["path"] for h in result["hits"]))
     ctx.hits.extend((project, p) for p in paths)
     _trace(ctx, f"search_text({args['pattern']}) → {len(result['hits'])} 行，{result['files_with_hits']} 份：" +
-           _numbered(paths))
+           _listed(paths))
     return result
 
 
@@ -547,7 +548,7 @@ async def delegate(args, ctx):
     ctx.ids |= sub.ids
     ctx.projects_used |= sub.projects_used
     read = [p for _, p in sub.reads]
-    _trace(ctx, f"delegate({args['task'][:40]}) → 子代理读了 {len(read)} 份：" + _numbered(read, 6))
+    _trace(ctx, f"delegate({args['task'][:40]}) → 子代理读了 {len(read)} 份：" + _listed(read, 6))
     return {"report": (report or "子代理没有给出结论。")[:6000], "read": read, "rounds": sub.round,
             "seconds": round(time.monotonic() - started, 1)}
 

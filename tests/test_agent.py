@@ -52,6 +52,7 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertNotIn(workspace.FILE_SOURCE, found.text)  # only searched, nothing read
         self.assertTrue(found.used_files)
         self.assertIn("find_files(1126)", found.trace)
+        self.assertNotIn("1. ", found.trace)  # tool order must not compete with the order shown to the user
 
         question = db.add_message("chat", "user", "找一下 1126 的材料", project="719")
         db.add_message("chat", "assistant", found.text, project=found.project, uses_files=found.used_files,
@@ -377,6 +378,12 @@ class ConversationFlowTests(unittest.TestCase):
         offered = {t["function"]["name"] for t in self.api.await_args.kwargs["tools"]}
         self.assertNotIn("schedule_task", offered)
         self.assertIn("query_todos", offered)
+
+    def test_execution_claim_hint_only_for_first_person_claims(self):
+        for text in ("11-28 周会已确认调整为 12-12", "文件此后已更新", "已生成确认卡片，请确认"):
+            self.assertEqual(main._sanitize_ai_execution_claims(text), text)
+        for text in ("我已经帮你记录好了", "已为你保存这条待办", "已写入台账", "我会记住"):
+            self.assertIn("提示", main._sanitize_ai_execution_claims(text))
 
     def test_clarify_card_carries_chat_type(self):
         self.turn("帮我安排", [reply(calls=[("ask_user", {"question": "哪周？", "options": ["本周", "下周"]})]),

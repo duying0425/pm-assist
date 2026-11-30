@@ -305,7 +305,10 @@ def _strip_clarify(text: str) -> str:
     return text
 
 
-_EXECUTION_CLAIM_RE = re.compile(r"(已确认|已更新|已保存|已执行|已记录|我会记住|已稳定记录|系统中已|已在系统|已存档|已收录)")
+# Only first-person claims that the assistant itself wrote something; quoted material ("会议已确认") is not a claim.
+_EXECUTION_CLAIM_RE = re.compile(
+    r"((我|已经?)(为你|帮你)?(记录|保存|写入|录入|存档|收录)(好|了|下来)|已(为你|帮你)(记录|保存|更新|写入|添加)"
+    r"|已(写入|录入|存入)(台账|系统|数据库)|我会记住|已稳定记录|系统中已|已在系统)")
 
 
 def _sanitize_ai_execution_claims(text: str, will_send_card: bool = False) -> str:
