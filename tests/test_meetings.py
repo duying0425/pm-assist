@@ -385,6 +385,7 @@ class MeetingsTests(IntakeTestCase):
                 self.assertIn(first["meeting_id"], logs.output[0])
                 self.assertIn(f"'source_id': {first['source_id']}", logs.output[0])
         self.receipt_send.assert_not_called()
+        self.dm_send.assert_not_called()
 
 
     def test_rebuild_keeps_todo_ids_only_for_matching_items(self):

@@ -172,9 +172,11 @@ class IntakeTests(IntakeTestCase):
             )
         self.assertEqual("sorting", response.json()["status"])
         model.assert_awaited_once()
-        self.assertTrue(self.receipt_send.await_args_list)
+        self.receipt_send.assert_not_called()
+        self.receipt_update.assert_not_called()
+        self.assertTrue(self.dm_send.await_args_list)
         self.assertTrue(all(call.args[1]["header"]["title"]["content"] == "会议待分拣"
-                            for call in self.receipt_send.await_args_list))
+                            for call in self.dm_send.await_args_list))
         db.set_setting("intake_receipt", "1")
         self.assertTrue(intake.receipt_enabled())
 
@@ -194,8 +196,12 @@ class IntakeTests(IntakeTestCase):
             },
         })
         download.assert_awaited_once()
-        reply.assert_awaited_once()
-        self.assertEqual("会议登记回执 · M1", reply.await_args.args[1]["header"]["title"]["content"])
+        reply.assert_not_awaited()
+        self.receipt_send.assert_awaited_once()
+        self.assertEqual(("private-chat", "chat_id"), (
+            self.receipt_send.await_args.args[0], self.receipt_send.await_args.kwargs["receive_id_type"],
+        ))
+        self.assertEqual("会议登记回执 · M1", self.receipt_send.await_args.args[1]["header"]["title"]["content"])
         self.assertEqual("manual", db.list_meeting_sources(1)[0]["channel"])
 
 
@@ -260,8 +266,12 @@ class IntakeTests(IntakeTestCase):
             pending = self.send_note("未归类的试验记录")
             self.assertEqual(("sorting", "N2"), (pending["status"], pending["item_id"]))
             model.assert_awaited_once()
-            cards = [call.args[1] for call in self.receipt_send.await_args_list]
-            self.assertIn("试验记录登记回执 · N1", [card["header"]["title"]["content"] for card in cards])
+            receipts = [call.args[1]["header"]["title"]["content"] for call in self.receipt_send.await_args_list]
+            self.assertEqual(["试验记录登记回执 · N1", "试验记录登记回执 · N2"], receipts)
+            updated = self.receipt_update.await_args.args[1]
+            self.assertEqual("试验记录登记回执 · N2", updated["header"]["title"]["content"])
+            self.assertIn("请在「试验记录待分拣」卡片上选择项目", json.dumps(updated, ensure_ascii=False))
+            cards = [call.args[1] for call in self.dm_send.await_args_list]
             card = next(card for card in cards if card["header"]["title"]["content"] == "试验记录待分拣")
             button = next(
                 child["value"]

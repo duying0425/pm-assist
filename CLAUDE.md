@@ -552,7 +552,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 14 | AI 澄清问题 | `build_clarify_card(question, opts, chat_id, sender_open_id)` | 解析到 `===CLARIFY===` 块 |
 | 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today)` | 定时09:00 / `/review run` / `/status run` |
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
-| 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, status)` | 正式登记且非重复时发上传人；`system_settings.intake_receipt=0` 可关闭 |
+| 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型分好附 `move_hint` 改正命令，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
 | 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目、「默认」、私人、忽略；上传人不可用时发全部管理员 |
 | 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
 

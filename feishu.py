@@ -319,18 +319,19 @@ async def send_reply_to_user(open_id: str, content: str | dict, app_id: str, app
         )
 
 
-async def send_card_return_id(chat_id: str, card: dict, app_id: str, app_secret: str) -> str:
-    """发 interactive 卡片并返回 message_id（供后续 PATCH 更新）。"""
+async def send_card_return_id(receive_id: str, card: dict, app_id: str, app_secret: str,
+                              *, receive_id_type: str = "chat_id") -> str:
+    """发 interactive 卡片并返回 message_id（供后续 PATCH 更新）。receive_id_type 为 chat_id 或 open_id。"""
     token = await get_tenant_token(app_id, app_secret)
     async with httpx.AsyncClient() as client:
         resp = await client.post(
             f"{FEISHU_BASE}/im/v1/messages",
             headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": "chat_id"},
-            json={"receive_id": chat_id, "msg_type": "interactive",
+            params={"receive_id_type": receive_id_type},
+            json={"receive_id": receive_id, "msg_type": "interactive",
                   "content": json.dumps(card)},
         )
-        return resp.json().get("data", {}).get("message_id", "")
+        return (resp.json().get("data") or {}).get("message_id", "")
 
 
 async def update_message_card(message_id: str, card: dict, app_id: str, app_secret: str) -> bool:
@@ -395,29 +396,31 @@ def card_operator(payload: dict) -> str:
     return str(payload.get("user_id", ""))
 
 
-def build_intake_receipt_card(item: dict, kind: str, evidence: dict, status: str) -> dict:
+def build_intake_receipt_card(item: dict, kind: str, evidence: dict, next_step: str = "") -> dict:
+    """登记回执。分拣完成后用同一 builder 原地更新：项目和依据取最新卡片数据，next_step 说明后续动作。"""
     label = item.get("label") or kind
     routed_by = evidence.get("routed_by", "")
     missing = item.get("missing") or []
     warnings = item.get("warnings") or []
-    project = "私人" if item["visibility"] == "personal" else (item["project"] or ("待分拣" if status == "sorting" else "未分配"))
     reason_suffix = f"：{evidence['reason']}" if evidence.get("reason") else ""
     lines = [
         f"**{label}编号**  {item.get('item_id') or '（试运行）'}",
         f"**标题**  {item.get('title') or '（未填写）'}",
         f"**日期**  {(item.get('start') or '（未填写）')[:10]}",
-        f"**项目**  {project}",
+        f"**项目**  {routing.project_label(item)}",
         f"**分拣依据**  {routing.method_label(routed_by, label, '待模型分拣')}"
         f"{reason_suffix}",
         f"**缺失项**  {'、'.join(missing) if missing else '无'}",
     ]
     if item.get("count_text"):
         lines.insert(-1, f"**内容计数**  {item['count_text']}")
+    if next_step:
+        lines.append(f"**下一步**  {next_step}")
     if warnings:
         lines.append("**告警**\n" + "\n".join(f"- {item}" for item in warnings[:10]))
         if len(warnings) > 10:
             lines.append(f"另有 {len(warnings) - 10} 条告警{item.get('warning_hint', '')}。")
-    color = "yellow" if status in ("sorting", "unassigned") else "green"
+    color = "yellow" if routing.is_pending(item) else "green"
     return _card(
         [_md("\n\n".join(lines))],
         header=_header(f"{label}登记回执 · {item.get('item_id') or ''}", color),

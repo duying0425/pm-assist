@@ -6,7 +6,8 @@ id_alias for an existing JSON ID field. parse(document) returns a dataclass
 with to_report(); receive(parsed, *, channel, uploader, project, dry_run,
 origin) returns an IntakeReport. card(id) returns the display and routing data
 (id, item_id, label, title, start, summary, participant_orgs, uploader, visibility,
-status, project, routing). routing_input(card) produces a RoutingInput, and
+status, project, routing; optionally move_hint, the command that corrects a model
+routing, shown on the updated receipt). routing_input(card) produces a RoutingInput, and
 apply_route(id, *, decision, actor, only_unassigned) returns the updated card
 or None if its write guard failed. An optional parse_card_id(value) can decode
 a handler's callback IDs. The default callback ID is an integer.
@@ -271,41 +272,95 @@ def needs_sorting(report: IntakeReport) -> bool:
                 and report.card["status"] == "unassigned")
 
 
-async def finish_sorting(kind: str, item_id: int) -> dict:
+SORTING_IN_PROGRESS = "模型分拣中，结果会更新到本卡片"
+
+
+@dataclass
+class Receipt:
+    """Where a receipt went, so the sorting outcome can update it in place."""
+    receive_id: str
+    id_type: str  # "open_id" | "chat_id"
+    message_id: str = ""
+
+
+async def _send_receipt(receipt: Receipt, card: dict) -> str:
     import config
-    import db
+    import feishu
+
+    try:
+        return await feishu.send_card_return_id(
+            receipt.receive_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET,
+            receive_id_type=receipt.id_type,
+        )
+    except Exception:
+        log.exception("intake receipt failed receiver=%s", receipt.receive_id)
+        return ""
+
+
+def _sorted_next_step(item: dict, *, pending: bool, recipients: set[str], delivered: int) -> str:
+    if pending:
+        if not delivered:
+            return "待分拣卡未能发送，请联系管理员"
+        if item.get("uploader") not in recipients:
+            return "上传人已无法分拣，已发待分拣卡给管理员"
+        return f"请在「{item.get('label') or ''}待分拣」卡片上选择项目"
+    if item["routing"].get("routed_by") == "model" and item.get("move_hint"):
+        return f"如需调整请用 {item['move_hint']}"
+    return ""
+
+
+async def finish_sorting(kind: str, item_id: int, *, receipt: Receipt | None = None) -> dict:
+    import config
     import feishu
     import routing
 
     result = await routing.sort_with_model(kind, item_id)
-    if result["status"] != "unassigned":
-        return result
     item = handler_for(kind).card(item_id)
-    if not routing.is_pending(item):
-        return result
-    projects, recipients = routing.sorting_scope(item)
-    card = feishu.build_intake_sorting_card(item, kind, projects, result["routing"]["reason"])
-    for open_id in filter(None, recipients):
-        try:
-            await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
-        except Exception:
-            log.exception("intake sorting card failed recipient=%s kind=%s item=%s", open_id, kind, item_id)
+    pending, recipients, delivered = routing.is_pending(item), set(), 0
+    if pending:
+        projects, recipients = routing.sorting_scope(item)
+        card = feishu.build_intake_sorting_card(item, kind, projects, item["routing"].get("reason", ""))
+        for open_id in filter(None, recipients):
+            try:
+                await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+                delivered += 1
+            except Exception:
+                log.exception("intake sorting card failed recipient=%s kind=%s item=%s", open_id, kind, item_id)
+    if receipt and item:
+        next_step = _sorted_next_step(item, pending=pending, recipients=recipients, delivered=delivered)
+        card = feishu.build_intake_receipt_card(item, kind, item["routing"], next_step)
+        updated = False
+        if receipt.message_id:
+            try:
+                updated = await feishu.update_message_card(
+                    receipt.message_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET,
+                )
+            except Exception:
+                log.exception("intake receipt update failed message=%s", receipt.message_id)
+        if not updated:
+            # The first receipt is missing or cannot be edited; send the outcome as a new receipt.
+            log.warning("intake receipt not updated in place message=%s kind=%s item=%s",
+                        receipt.message_id or "-", kind, item_id)
+            await _send_receipt(receipt, card)
     return result
 
 
 async def after_receive(report: IntakeReport, *, chat_id: str | None = None) -> None:
-    import config
     import feishu
 
     if report.errors or report.status in ("duplicate", "checked") or not report.card:
         return
+    sorting = needs_sorting(report)
+    receipt = None
     if receipt_enabled():
-        send = feishu.send_reply if chat_id is not None else feishu.send_reply_to_user
-        card = feishu.build_intake_receipt_card(report.card, report.kind, report.routing, report.status)
-        await send(chat_id if chat_id is not None else report.uploader, card,
-                   config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
-    if needs_sorting(report):
-        work = finish_sorting(report.kind, report.card["id"])
+        receipt = (Receipt(chat_id, "chat_id") if chat_id is not None
+                   else Receipt(report.uploader, "open_id"))
+        card = feishu.build_intake_receipt_card(
+            report.card, report.kind, report.routing, SORTING_IN_PROGRESS if sorting else "",
+        )
+        receipt.message_id = await _send_receipt(receipt, card)
+    if sorting:
+        work = finish_sorting(report.kind, report.card["id"], receipt=receipt)
         if chat_id is None:
             await work
         else:

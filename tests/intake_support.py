@@ -67,7 +67,14 @@ class IntakeTestCase(unittest.IsolatedAsyncioTestCase):
             {"channel": "feishu_minutes", "uploader_open_id": "pm", "key": "minutes-secret"},
             {"channel": "bad-role", "uploader_open_id": "member", "key": "member-key"},
         ]))
+        # Receipts are sent with their message id and later updated in place; sorting cards are DMs.
         self.receipt_send = self.enterContext(
+            patch.object(main.feishu, "send_card_return_id", AsyncMock(return_value="om_receipt"))
+        )
+        self.receipt_update = self.enterContext(
+            patch.object(main.feishu, "update_message_card", AsyncMock(return_value=True))
+        )
+        self.dm_send = self.enterContext(
             patch.object(main.feishu, "send_reply_to_user", AsyncMock())
         )
         self.client = TestClient(main.app)
