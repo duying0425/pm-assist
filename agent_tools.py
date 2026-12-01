@@ -387,7 +387,9 @@ def query_facts(args, ctx):
       '例如 find_meetings(date_from="2026-11-28", date_to="2026-11-28", project="719") 查当天行动项；'
       'find_meetings(keyword="样品 延期", in_transcript=true) 搜逐字稿并给出带时间戳的命中行。'
       '查某人发言时用关键词查内容，用参与人过滤会议，再以命中行的说话人字段核对。'
-      '“我的行动项”用当前用户姓名作 owner；owner 会过滤卡片行动项，清空负责人则返回所有人。'
+      '“我的行动项”用当前用户姓名作 owner；owner 已包含此人的别名，卡片行动项的 owner_is 给出别名对应的系统姓名，不必再查 query_people。'
+      '按 owner 查时，transcript_only 列出同期只有逐字稿、尚未提取行动项的会议，用 read_meeting(id, speaker=姓名) 只读此人的发言；不要为找这类会议再不带 owner 查一遍。'
+      '卡片的 sources 就是该会议在索引中的全部来源，项目目录里同名的无文件头文件不是索引来源。'
       '卡片有 todo 编号的行动项已入库，避免与 query_todos 重复。'
       '没有文件头的旧会议记录用 find_files、search_text 查，索引没有结果只说明未找到已索引会议。',
       {"date_from": _DATE, "date_to": _DATE, "keyword": {"type": "string", "description": "关键词，空格分词"},

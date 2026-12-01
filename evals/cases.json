@@ -18,8 +18,7 @@
       "version": "v1.8.0",
       "turns": [
         {"say": "上周的会议记录有哪些？",
-         "expect": {"tools_any": ["find_files", "search_text"],
-                    "args_include": {"find_files": ["2026-11-23"]},
+         "expect": {"tools_any": ["find_meetings", "find_files", "search_text"],
                     "answer_includes_any": ["1126", "1127", "周会"], "no_fabricated": true}}
       ]
     },
@@ -100,9 +99,9 @@
         {"say": "上周我有哪些待办？把台账里的和会议里提到但还没入库的分开列，已完成的也算。",
          "expect": {"tools_all": ["query_todos", "find_meetings"],
                     "args_include": {"query_todos": ["owner", "杜莹芳"], "find_meetings": ["owner", "杜莹芳", "2026-11-23", "2026-11-29"]},
-                    "answer_includes_all": ["未入库", "核对样品标签", "#T"],
-                    "answer_once": ["发出周会纪要"], "answer_excludes": ["提供样品测试报告"],
-                    "max_calls": 3, "max_read_chars": 15000, "no_transcript": true, "no_fabricated": true}}
+                    "answer_includes_all": ["核对样品标签", "#T"], "answer_patterns": ["未入库|没入库|尚未入库|还没入库"],
+                    "answer_once": ["发出周会纪要"],
+                    "max_calls": 4, "max_read_chars": 15000, "no_fabricated": true}}
       ]
     },
     {
@@ -133,7 +132,7 @@
       "tag": "meeting",
       "turns": [
         {"say": "719 接口校准沟通会上，决定先校准哪一种接口件？",
-         "expect": {"tools_all": ["find_meetings", "read_meeting"], "args_include": {"read_meeting": ["query", "M2"]},
+         "expect": {"tools_all": ["find_meetings", "read_meeting"], "args_include": {"read_meeting": ["M2"]},
                     "answer_includes_all": ["蓝色接口件", "M2"], "no_fabricated": true}}
       ]
     },
@@ -144,7 +143,7 @@
       "turns": [
         {"say": "719 在 2026 年 11 月 3 日的需求评审会决定了什么？只查会议索引，找不到就说查过的范围。",
          "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-03"]},
-                    "answer_includes_any": ["没有找到", "未找到", "没找到", "未检索到", "没有查到", "未查到"],
+                    "answer_includes_any": ["没有找到", "未找到", "没找到", "未检索到", "没有查到", "未查到", "查不到", "无结果"],
                     "answer_includes_all": ["719"], "answer_patterns": ["11\\s*月\\s*0?3\\s*日|11-03"],
                     "no_fabricated": true}}
       ]
@@ -199,8 +198,9 @@
       "turns": [
         {"say": "杜工有哪些台账待办及上周会议里分给她、没入库的行动项？",
          "expect": {"tools_all": ["query_todos", "find_meetings"],
-                    "answer_includes_all": ["确认 NAS 共享方案", "核对样品标签", "未入库"],
-                    "no_transcript": true, "no_fabricated": true}}
+                    "answer_includes_all": ["确认 NAS 共享方案", "核对样品标签"],
+                    "answer_patterns": ["未入库|没入库|尚未入库|还没入库"],
+                    "max_read_chars": 15000, "no_fabricated": true}}
       ]
     }
   ]

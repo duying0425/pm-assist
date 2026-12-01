@@ -751,6 +751,7 @@ def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "
     terms = keyword.split()
     owners, participants = people.names_for(owner), people.names_for(participant)
     limit = max(1, min(30, limit))
+    known = people.owner_names()
     with db.meeting_transaction() as conn:
         rows = db.search_meetings(conn, user, date_from=date_from, date_to=date_to, project=project.strip(),
                                  category=category.strip(), terms=terms, in_transcript=in_transcript,
@@ -758,6 +759,11 @@ def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "
         result = {"items": [], "total": len(rows), "hint": ""}
         for row in rows[:limit]:
             current = card(row["id"], conn=conn, compact=True, owners=owners)
+            for action in current["actions"]:
+                # Name the person behind an alias so the model need not look it up.
+                who = known.get(action["owner"].strip().casefold())
+                if who and who != action["owner"]:
+                    action["owner_is"] = who
             if in_transcript and terms:
                 hits = db.meeting_transcript_hits(conn, row["id"], row["transcript_source_id"], terms)
                 current["hits"] = [_hit(line, terms[0]) for line in hits]
@@ -778,6 +784,9 @@ def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "
                     result["hint"] = (f"受单次 12,000 字上限限制，返回 {len(result['items'])}/{len(rows)} 场。"
                                       "可按日期、关键词或负责人缩小范围；已定位的编号可用 read_meeting 读全文。")
                 break
+        if owners:
+            result["transcript_only"] = _unextracted(conn, user, rows, date_from=date_from, date_to=date_to,
+                                                     project=project.strip(), category=category.strip())
     if not rows:
         result["hint"] = "会议索引没有匹配项。可放宽筛选；没有文件头的旧记录可用 find_files、search_text 查找。"
     elif not result["hint"] and len(rows) > limit:
@@ -785,7 +794,32 @@ def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "
     elif not result["hint"] and any(item["transcript"]["lines"] and not any(
             item[section] for section in ("summary", "decisions", "actions")) for item in result["items"]):
         result["hint"] = "部分会议只有逐字稿，可用 read_meeting(id, query=...) 定位。"
+    if result.get("transcript_only"):
+        note = ("transcript_only 列出同期只有逐字稿、尚未提取行动项的会议。查此人在会上的承诺时，"
+                "用 read_meeting(id, speaker=姓名) 只读此人的发言，不要读整份逐字稿。")
+        result["hint"] = f"{result['hint']} {note}".strip()
     return result
+
+
+def _unextracted(conn, user: dict, listed: list[dict], **scope) -> list[dict]:
+    """Meetings in the same date range that have a transcript but no summary, decisions or action items.
+
+    An owner search only returns meetings with that person's action items, so without this list the
+    model would search again to discover meetings whose action items were never extracted.
+    """
+    seen = {row["id"] for row in listed}
+    found = []
+    for row in db.search_meetings(conn, user, terms=[], in_transcript=False, owners=set(), participants=set(),
+                                  **scope):
+        if row["id"] in seen or not row["transcript_source_id"]:
+            continue
+        current = card(row["id"], conn=conn, compact=True)
+        if not (current["summary"] or current["decisions"] or current["actions"]):
+            found.append({"id": current["id"], "day": current["day"], "title": current["title"][:120],
+                          "transcript_lines": current["transcript"]["lines"]})
+        if len(found) == 10:
+            break
+    return found
 
 
 def _hit(line: dict, term: str) -> dict:

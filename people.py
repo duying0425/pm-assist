@@ -48,6 +48,27 @@ def names_for(name: str | None) -> set[str]:
     return {name.strip()}
 
 
+def owner_names() -> dict[str, str]:
+    """Map every known name and alias (case-folded) to the person's system name.
+
+    Aliases shared by two people are left out, so nobody is attributed by a guess.
+    """
+    users = {row["open_id"]: row for row in db.list_users()}
+    index: dict[str, str] = {}
+    clashes: set[str] = set()
+    for person in db.list_org_units("person"):
+        user = users.get(person["feishu_id"])
+        canonical = (user or {}).get("name") or person["name"]
+        for value in _person_names(person, user):
+            key = _name_key(value)
+            if index.get(key, canonical) != canonical:
+                clashes.add(key)
+            index[key] = canonical
+    for key in clashes:
+        index.pop(key, None)
+    return index
+
+
 def _hierarchy(row: dict, units: dict) -> list[dict]:
     ancestors, seen = [], {row["id"]}
     while (parent := row["parent_id"]) in units and parent not in seen:

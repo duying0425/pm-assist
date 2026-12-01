@@ -56,6 +56,28 @@ class MeetingToolTests(IntakeTestCase):
         hit = hit_result["items"][0]["hits"][0]
         self.assertEqual(("00:00:05", "张三", "样品可能延期"), (hit["ts"], hit["name"], hit["text"]))
 
+    async def test_owner_search_names_alias_owners_and_lists_transcript_only_meetings(self):
+        db.add_org_unit("person", "杜莹芳", feishu_id="pm", attributes={"aliases": ["杜工"]})
+        self.ingest(meeting_doc(token="alias", title="719 周会", start="2026-11-28T14:00:00+08:00",
+                                actions="- [ ] 杜工 | 2026-12-04 | 核对样品标签\n- [ ] 张三 | | 提交报告",
+                                include_transcript=False))
+        only = self.ingest(meeting_doc(token="raw", title="719 接口校准沟通", start="2026-11-27T14:00:00+08:00",
+                                       artifact="transcript", include_summary=False, include_decisions=False,
+                                       include_actions=False,
+                                       transcript="[00:00:41] 杜莹芳(S2)：我会同步这个安排"))
+        self.ingest(meeting_doc(token="later", title="719 下周会", start="2026-12-02T10:00:00+08:00",
+                                artifact="transcript", include_summary=False, include_decisions=False,
+                                include_actions=False, transcript="[00:00:01] 张三(S1)：开始"))
+        result = await self.call("find_meetings", owner="杜莹芳", date_from="2026-11-23", date_to="2026-11-29")
+        actions = result["items"][0]["actions"]
+        self.assertEqual([("杜工", "杜莹芳")], [(a["owner"], a.get("owner_is")) for a in actions])
+        self.assertEqual([only["meeting_id"]], [m["id"] for m in result["transcript_only"]])
+        self.assertIn("speaker", result["hint"])
+        plain = await self.call("find_meetings", date_from="2026-11-23", date_to="2026-11-29")
+        self.assertNotIn("transcript_only", plain)
+        lines = await self.call("read_meeting", id=only["meeting_id"], speaker="杜工")
+        self.assertIn("我会同步这个安排", lines["text"])
+
     async def test_find_summary_action_decision_limits_and_total_budget(self):
         for i in range(6):
             self.ingest(meeting_doc(token=f"long-{i}", title=f"719 碰头 {i}", summary="摘要" * 400,
