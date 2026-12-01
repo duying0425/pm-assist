@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import inspect
 import json
 import logging
@@ -597,6 +597,17 @@ def today_text():
     return f"{now:%Y-%m-%d}（{_WEEKDAYS[now.weekday()]}），时区 Asia/Shanghai"
 
 
+def calendar_text(today=None) -> str:
+    """Last, this and next week with weekdays, so the model reads weekdays instead of computing them."""
+    today = today or today_date()
+    monday = today - timedelta(days=today.weekday())
+    rows = []
+    for label, offset in (("上周", -7), ("本周", 0), ("下周", 7)):
+        days = [monday + timedelta(days=offset + i) for i in range(7)]
+        rows.append(f"{label}：" + "  ".join(f"{d:%m-%d}周{_WEEKDAYS[d.weekday()][-1]}" for d in days))
+    return "\n".join(rows)
+
+
 AGENT_RULES = """## 工作方式
 - 你代表当前用户办事。用可用工具查询台账、会议、人员和项目文件；权限由服务端在工具执行时校验，被拒绝时如实告诉用户原因。
 - 先判断回答需要什么信息，再调用工具。互不依赖的调用放在同一轮并行发出。简单问题可以直接回答，不必调用工具。
@@ -613,7 +624,7 @@ AGENT_RULES = """## 工作方式
 - 先用一两句话给结论，再给依据。问什么答什么，不复述问题，不写客套话。
 - 并列内容用 1. 2. 3. 编号。# 只用于台账编号（#12 事项、#T12 待办），会议写 M12。列表和表格行不要用 #数字 编号。
 - 用中文说明，不显示内部字段名或内部编号（如 owner_is、transcript_only、meeting_item_id、routed_by）。行动项按内容称呼。
-- 写具体日期，必要时加星期，例如 11-28 周五。不要只写「周一」「昨天」。
+- 写具体日期，例如 11-28。需要星期时按系统提示中的日历写，日历里没有的日期不写星期。不要只写「周一」「昨天」。
 - 少于三条或只有一两个维度时用清单。同一事项只列一次，补充说明放在该条后面。
 - 默认一屏左右。用户要求详细或列全时再展开。
 - 没查到或只查了一部分时，说明查了什么范围、还缺什么。需要用户决定时用 ask_user 给选项，一次只问一件事。
@@ -638,7 +649,8 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
         sections.append("## 答复方式\n先给结论，再给依据。并列内容用普通数字编号，# 仅用于台账，会议用 M 编号。"
                         "用中文说明，写具体日期，短清单不用表格，同一事项只列一次。默认一屏，说明查询范围和缺口。"
                         "需要确认时一次问一件事，尽量给选项；结尾最多给一个下一步建议。")
-    sections.append(f"## 当前时间\n今天是 {today_text()}。所有日期推算、超期判断都以此为准。")
+    sections.append(f"## 当前时间\n今天是 {today_text()}。所有日期推算、超期判断都以此为准。\n"
+                    "日历（星期以此为准，不要自行推算；日期不在表中时只写日期，不写星期）：\n" + calendar_text())
     if sender_info:
         sections.append(f"## 当前对话用户\n{sender_info}\n会话类型：{'私聊' if ctx.chat_type == 'p2p' else '群聊'}")
     if projects:
@@ -760,7 +772,11 @@ _INTERNAL_FIELDS = re.compile(
     r"\b(?:owner_is|transcript_only|meeting_item_id|routed_by|project_id|chat_id|open_id|feishu_id|"
     r"source_id|source_fact_id|plan_id|item_id|date_from|date_to|due_date|due_from|due_to|"
     r"updated_from|updated_to|created_at|updated_at|in_transcript|from_time|to_time|next_offset|"
-    r"total_chars|path_date|root_alias|model_read|files_with_hits|transcript_lines|summary_truncated|content_truncated)\b",
+    r"total_chars|path_date|root_alias|model_read|files_with_hits|transcript_lines|summary_truncated|content_truncated|"
+    # Tool names are internal too; users should read plain Chinese.
+    r"list_directory|find_files|read_document|search_text|workspace_status|preview_edit|query_todos|query_facts|"
+    r"query_people|find_meetings|read_meeting|propose_ledger_changes|schedule_task|ask_user|update_plan|"
+    r"load_skill|delegate|start_background_task)\b",
     re.ASCII,
 )
 _LIST_NUMBER = re.compile(r"(?m)(?:^[ \t]*(?:[-*+] |\d+[.)] )?|\|)[ \t]*\*{0,2}(#\d+)(?![A-Za-z0-9_])")

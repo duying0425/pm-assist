@@ -92,4 +92,32 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(result_path.read_text(encoding="utf-8"))
         self.assertEqual("meeting-actions", data["results"][0]["case"])
         self.assertTrue(data["results"][0]["passed"])
-        self.assertIn("结论直接", result_path.with_name("summary.md").read_text(encoding="utf-8"))
+        turn = data["results"][0]["turns"][0]
+        self.assertEqual({"pass": True, "reason": "结论直接"}, turn["style"])
+        self.assertNotIn("judge", turn)  # this case has no task rubric; style is graded separately
+        self.assertIn("| 1/1 |", result_path.with_name("summary.md").read_text(encoding="utf-8"))
+
+    async def test_style_is_tracked_not_gating_but_internal_names_and_task_rubric_gate(self):
+        out = self.tmp / "results"
+        model = AsyncMock(side_effect=[
+            reply(calls=[("find_meetings", {"date_from": "2026-11-28", "date_to": "2026-11-28"})]),
+            reply("M1 行动项：提供样品测试报告、发出周会纪要、核对样品标签。"),
+            reply('{"pass":false,"reason":"结尾有两个建议"}'),
+        ])
+        with patch.object(ai_client._client.chat.completions, "create", model), \
+             patch.object(run, "_judge_create", model):
+            code = await run.main_async(Namespace(case=["meeting-actions"], version="v1.8.2", repeat=1, out=out))
+        self.assertEqual(0, code, "a style miss is reported, not a release failure")
+        summary = next(out.glob("*/summary.md")).read_text(encoding="utf-8")
+        self.assertIn("| 0/1 |", summary)
+        self.assertIn("结尾有两个建议", summary)
+
+        turn = {"say": "q", "answer": "a", "calls": [], "meta": {"internal_fields": ["query_todos"]},
+                "rounds": 0, "tokens": 0, "seconds": 0, "cards": [], "writes": [0, 0], "pending": []}
+        with patch.object(run, "run_turn", AsyncMock(return_value=turn)), \
+             patch.object(run.db, "clear_history"), patch.object(run.db, "clear_pending_commands"), \
+             patch.object(run, "judge", AsyncMock(return_value={"pass": True, "reason": "ok"})):
+            result = await run.run_case({"id": "x", "version": "v1.8.2", "turns": [{"say": "q", "expect": {}}]},
+                                        1, [])
+        self.assertFalse(result["passed"])
+        self.assertIn("内部名称", result["turns"][0]["failures"][0])
