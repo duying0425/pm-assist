@@ -553,6 +553,10 @@ def _do_db_backup():
 
 async def _backup_db():
     try:
+        await asyncio.to_thread(db.prune_agent_continuations)
+    except Exception:
+        log.exception("agent continuation pruning error")
+    try:
         await asyncio.to_thread(_do_db_backup)
     except Exception:
         log.exception("DB backup error")
@@ -742,7 +746,8 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
     if "action" in body and "open_message_id" in body:
         if body.get("token") != FEISHU_VERIFICATION_TOKEN:
             return JSONResponse(status_code=401, content={"error": "invalid token"})
-        return await _handle_card_callback(body)
+        response = await _dispatch_continuation(body, background_tasks)
+        return response if response is not None else await _handle_card_callback(body)
 
     header = body.get("header", {})
     if header.get("token") != FEISHU_VERIFICATION_TOKEN:
@@ -752,6 +757,11 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
     event_type = header.get("event_type", "")
     event_id = header.get("event_id", "")
     log.info("event_type=%s event_id=%s", event_type, event_id)
+
+    if event_type == "card.action.trigger":
+        response = await _dispatch_continuation(body.get("event", {}), background_tasks)
+        if response is not None:
+            return response  # The conditional claim also handles redeliveries of this event ID.
 
     if event_id:
         if db.is_processed(event_id):
@@ -773,6 +783,19 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
 
 
 # ── 卡片回调 ──────────────────────────────────────────────
+
+async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTasks) -> dict | None:
+    value = payload.get("action", {}).get("value", {})
+    action = value.get("action") if isinstance(value, dict) else None
+    if not isinstance(action, str) or action not in feishu.CONTINUATION_ACTIONS:
+        return None
+    chat_id = payload.get("context", {}).get("open_chat_id") or payload.get("open_chat_id") or ""
+    status, saved = await asyncio.to_thread(agent.decide_continuation, str(value.get("continuation_id", "")),
+                                            feishu.card_operator(payload), chat_id, resume=action == "agent_continue")
+    if saved:
+        background_tasks.add_task(_resume_agent_turn, saved)
+    return feishu.continuation_response(status)
+
 
 def _save_fact_item(item: dict):
     """统一保存逻辑：新增或追加更新到已有条目。"""
@@ -2447,24 +2470,69 @@ def _history_limit() -> int:
     return int(db.get_setting("max_history", str(MAX_HISTORY)))
 
 
-def _thinking_updater(msg_id: str):
-    """Progress card updates for the running agent loop, throttled to one PATCH every 1.5 s."""
-    last = [0.0]
+_THINKING_HEARTBEAT_SECONDS = 20
+
+
+@asynccontextmanager
+async def _thinking_updater(msg_id: str):
+    """Refresh elapsed time during slow model requests and keep the latest round or plan visible."""
+    loop = asyncio.get_running_loop()
+    started, last = loop.time(), 0.0
+    latest = "⏳ 正在分析问题"
+    done = asyncio.Event()
+
+    async def send():
+        nonlocal last
+        now = loop.time()
+        if not msg_id or now - last < 1.5:
+            return
+        last = now
+        card = feishu.build_md_card(f"{latest}\n\n已用 {int(now - started)} 秒", forward=False)
+        try:
+            await asyncio.wait_for(feishu.update_message_card(msg_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET), 3)
+        except Exception:
+            log.warning("thinking card update failed message_id=%s", msg_id)
 
     async def update(text: str):
-        now = asyncio.get_running_loop().time()
-        if not msg_id or now - last[0] < 1.5:
+        nonlocal latest
+        latest = text
+        await send()
+
+    async def heartbeat():
+        while not done.is_set():
+            try:
+                await asyncio.wait_for(done.wait(), _THINKING_HEARTBEAT_SECONDS)
+            except TimeoutError:
+                await send()
+
+    task = asyncio.create_task(heartbeat()) if msg_id else None
+    try:
+        yield update
+    finally:
+        done.set()
+        if task:
+            await task
+
+
+async def _resume_agent_turn(saved: dict):
+    chat_id = saved["chat_id"]
+    try:
+        user = db.get_user(saved["open_id"])
+        if not access.is_active_user(user):
+            await _deliver_chat_reply(chat_id, "", "当前账号已停用，无法继续查询。")
             return
-        last[0] = now
-        await feishu.update_message_card(msg_id, feishu.build_md_card(text), FEISHU_APP_ID, FEISHU_APP_SECRET)
-    return update
+        state = json.loads(saved["context"])
+        await _agent_turn(chat_id, saved["chat_type"], user, saved["project"], state["ai_text"],
+                          state["question_id"], continuation=saved)
+    finally:
+        db.finish_agent_continuation(saved["id"])
 
 
 async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | None, ai_text: str,
-                      question_id: int | None):
+                      question_id: int | None, *, continuation: dict | None = None):
     """One user message → one agent loop → reply, history, confirmation and clarify cards."""
     user_role = user.get("role", "member")
-    history, summary = agent.history_messages(chat_id, user, _history_limit())
+    history, summary = ([], "") if continuation else agent.history_messages(chat_id, user, _history_limit())
 
     # 先发"思考中"卡片占位，拿到 message_id 以便后续原地更新进度和答复
     msg_id = ""
@@ -2477,12 +2545,15 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
 
     result = None
     try:
-        seconds = float(db.get_setting("agent_seconds", "180"))
-        result = await asyncio.wait_for(ai_client.converse(
-            history=history, user=user, role=user_role, chat_id=chat_id, chat_type=chat_type,
-            project=project, sender_info=_sender_info(user), summary=summary,
-            progress=_thinking_updater(msg_id)), seconds + 30)
+        budget = agent.Budget.from_settings()
+        async with _thinking_updater(msg_id) as progress:
+            result = await asyncio.wait_for(ai_client.converse(
+                history=history, user=user, role=user_role, chat_id=chat_id, chat_type=chat_type,
+                project=project, sender_info=_sender_info(user), summary=summary, progress=progress,
+                budget=budget, continuation=continuation, question_id=question_id, ai_text=ai_text), budget.seconds + 30)
         reply = result.text
+    except agent.ContinuationUnavailable as exc:
+        reply = str(exc)
     except asyncio.TimeoutError:
         reply = "AI 响应超时，请稍后重试，或把问题拆小一些。"
         log.warning("AI chat timeout chat_id=%s", chat_id)
@@ -2504,12 +2575,18 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
 
     # 历史保存用户看到的答复和工具轨迹（不含工具正文）；/clear 之后迟到的答复不写入
     if result:
+        if continuation:
+            db.add_message(chat_id, "user", "继续查", project=project or "", after_id=question_id)
         db.add_message(chat_id, "assistant", clean_reply, project=result.project, uses_files=result.used_files,
                        trace=result.trace, after_id=question_id)
         log.info("agent turn=%s chat=%s rounds_trace=%d proposals=%d clarify=%s",
                  result.turn_id, chat_id, len(result.trace.splitlines()), len(suggestions), bool(clarify_data))
     display_reply = _sanitize_ai_execution_claims(clean_reply, will_send_card=bool(suggestions) and staff)
     await _deliver_chat_reply(chat_id, msg_id, display_reply, private=bool(result and result.used_files))
+
+    if result and result.continuation:
+        card = feishu.build_continuation_card(**result.continuation)
+        await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
     if suggestions and staff:
         enriched = _enrich_suggestions(suggestions, suggestion_project)
@@ -3266,6 +3343,10 @@ def _handle_admin_trace(args: list[str]) -> str:
             lines.append("已读：" + "、".join(meta["reads"][:8]))
         if meta.get("fabricated"):
             lines.append("⚠️ 答复中出现未由工具返回的引用：" + "、".join(meta["fabricated"]))
+        if meta.get("internal_fields"):
+            lines.append("⚠️ 答复中出现内部字段名：" + "、".join(meta["internal_fields"]))
+        if meta.get("hash_list_numbers"):
+            lines.append("⚠️ 列表或表格中出现疑似用 # 编号：" + "、".join(meta["hash_list_numbers"]))
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 

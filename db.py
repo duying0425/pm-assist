@@ -12,6 +12,7 @@ import access
 
 DB_PATH = "pm_assist.db"
 SHANGHAI = timezone(timedelta(hours=8))  # routing history and other audit times
+_CONTINUATION_TTL = "-30 minutes"
 
 # sub_type → dimension mapping (universal PM taxonomy)
 TYPE_TO_DIMENSION = {
@@ -263,6 +264,13 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_agent_traces_turn ON agent_traces(turn_id);
             CREATE INDEX IF NOT EXISTS idx_agent_traces_created ON agent_traces(created_at);
+            CREATE TABLE IF NOT EXISTS agent_continuations (
+                id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_type TEXT NOT NULL,
+                open_id TEXT NOT NULL, project TEXT, messages TEXT NOT NULL, context TEXT NOT NULL,
+                attempt INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_continuations_created ON agent_continuations(created_at);
             CREATE TABLE IF NOT EXISTS agent_schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, open_id TEXT NOT NULL,
                 project TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL, rule TEXT NOT NULL,
@@ -498,6 +506,64 @@ def clear_history(chat_id: str):
         conn.execute("DELETE FROM conversation_summaries WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM workspace_selections WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM workspace_jobs WHERE chat_id=?", (chat_id,))
+        conn.execute("UPDATE agent_continuations SET status='expired', messages='[]', context='{}'"
+                     " WHERE chat_id=? AND status IN ('pending','running')", (chat_id,))
+
+
+def save_agent_continuation(*, id: str, chat_id: str, chat_type: str, open_id: str, project: str | None,
+                            messages: list, context: dict, attempt: int, after_id: int | None) -> bool:
+    with closing(get_conn()) as conn, conn:
+        result = conn.execute(
+            "INSERT INTO agent_continuations(id,chat_id,chat_type,open_id,project,messages,context,attempt)"
+            " SELECT ?,?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS"
+            " (SELECT 1 FROM conversations WHERE id=? AND chat_id=?)",
+            (id, chat_id, chat_type, open_id, project, _json.dumps(messages, ensure_ascii=False),
+             _json.dumps(context, ensure_ascii=False), attempt, after_id, after_id, chat_id),
+        )
+        return bool(result.rowcount)
+
+
+def decide_agent_continuation(id: str, open_id: str, chat_id: str, *, status: str) -> tuple[str, dict | None]:
+    """Claim a pending card once. Load the saved JSON only for the winning resume."""
+    with closing(get_conn()) as conn, conn:
+        changed = conn.execute(
+            "UPDATE agent_continuations SET status=?,"
+            " messages=CASE WHEN ?='running' THEN messages ELSE '[]' END,"
+            " context=CASE WHEN ?='running' THEN context ELSE '{}' END"
+            " WHERE id=? AND open_id=? AND (?='' OR chat_id=?) AND status='pending'"
+            " AND created_at > datetime('now', ?)",
+            (status, status, status, id, open_id, chat_id, chat_id, _CONTINUATION_TTL),
+        )
+        if changed.rowcount:
+            row = conn.execute("SELECT * FROM agent_continuations WHERE id=?", (id,)).fetchone() if status == "running" else None
+            return status, dict(row) if row else None
+        row = conn.execute(
+            "SELECT open_id, chat_id, status, created_at <= datetime('now', ?) AS too_old"
+            " FROM agent_continuations WHERE id=?", (_CONTINUATION_TTL, id),
+        ).fetchone()
+        if row and (row["open_id"] != open_id or (chat_id and row["chat_id"] != chat_id)):
+            return "forbidden", None
+        if not row or row["status"] == "expired" or (row["status"] == "pending" and row["too_old"]):
+            conn.execute("UPDATE agent_continuations SET status='expired', messages='[]', context='{}'"
+                         " WHERE id=? AND status='pending'", (id,))
+            return "expired", None
+        return "handled", None
+
+
+def finish_agent_continuation(id: str):
+    with closing(get_conn()) as conn, conn:
+        conn.execute("UPDATE agent_continuations SET status='done', messages='[]', context='{}'"
+                     " WHERE id=? AND status='running'", (id,))
+
+
+def agent_continuation_running(id: str) -> bool:
+    with closing(get_conn()) as conn:
+        return conn.execute("SELECT 1 FROM agent_continuations WHERE id=? AND status='running'", (id,)).fetchone() is not None
+
+
+def prune_agent_continuations():
+    with closing(get_conn()) as conn, conn:
+        conn.execute("DELETE FROM agent_continuations WHERE created_at <= datetime('now', ?)", (_CONTINUATION_TTL,))
 
 
 # ── Agent 审计轨迹 ─────────────────────────────────────────────
@@ -517,11 +583,14 @@ def get_agent_traces(turn_id: str) -> list[dict]:
             "SELECT * FROM agent_traces WHERE turn_id=? ORDER BY id", (turn_id,)).fetchall()]
 
 
-def recent_agent_turns(limit: int = 5, open_id: str | None = None) -> list[dict]:
+def recent_agent_turns(limit: int = 5, open_id: str | None = None, *, chat_id: str | None = None) -> list[dict]:
     clauses, params = ["tool='__turn__'"], []
     if open_id:
         clauses.append("open_id=?")
         params.append(open_id)
+    if chat_id is not None:
+        clauses.append("chat_id=?")
+        params.append(chat_id)
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
             f"SELECT * FROM agent_traces WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
@@ -531,6 +600,11 @@ def recent_agent_turns(limit: int = 5, open_id: str | None = None) -> list[dict]
 def prune_agent_traces(days: int = 30):
     with get_conn() as conn:
         conn.execute("DELETE FROM agent_traces WHERE created_at < datetime('now','localtime', ?)", (f"-{days} days",))
+
+
+def ledger_counts() -> dict:
+    with closing(get_conn()) as conn:
+        return dict(conn.execute("SELECT (SELECT COUNT(*) FROM todos) AS todos, (SELECT COUNT(*) FROM facts) AS facts").fetchone())
 
 
 def record_user_chat(open_id: str, chat_id: str):

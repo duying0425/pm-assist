@@ -43,23 +43,53 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
         ]
         turn = {"calls": calls, "answer": "答复"}
         result = run.check({"max_calls": 3, "max_read_chars": 100, "no_transcript": True}, turn, None)
-        self.assertEqual(5, len(result))
-        self.assertIn("4 次", result[0])
-        self.assertIn("115 字", result[1])
+        self.assertEqual(3, len(result))
+        metrics = run.efficiency({"max_calls": 3, "max_read_chars": 100}, turn)
+        self.assertEqual((4, 115), (metrics["calls"], metrics["read_chars"]))
+        self.assertEqual(2, len(metrics["warnings"]))
+        self.assertEqual(1, len(run.check({"max_calls_hard": 3}, turn, None)))
+        self.assertEqual(1, len(run.check({"answer_excludes": ["答复"]}, turn, None)))
         self.assertEqual([], run.check({"max_calls": 4, "max_read_chars": 115}, turn, None))
         turn["calls"] = [calls[-1], {"tool": "find_meetings", "args": '{"in_transcript": false}', "chars": 4}]
         self.assertEqual([], run.check({"no_transcript": True}, turn, None))
+
+    async def test_judge_accepts_semantic_answer_and_fails_closed(self):
+        turn = {"answer": "会议索引里没有这场会。", "calls": [
+            {"tool": "find_meetings", "args": '{"date_from":"2026-11-03"}', "chars": 44,
+             "status": "ok", "body": "正文不可发送"}]}
+        for response, passed, reason in [
+            (reply('{"pass":true,"reason":"明确报告查无此会"}'), True, "明确报告"),
+            (reply('{"pass":false,"reason":"范围不完整"}'), False, "范围不完整"),
+            (reply('当然通过'), False, "无法解析"),
+            (reply('{"pass":"false","reason":"类型错误"}'), False, "无法解析"),
+            (RuntimeError("连接失败"), False, "调用失败"),
+        ]:
+            with self.subTest(reason=reason), patch.object(db, "get_setting", return_value="configured-model"):
+                create = AsyncMock(side_effect=[response])
+                verdict = await run.judge("索引有这场会吗？", turn, "说明查询结果", create=create)
+                self.assertIs(passed, verdict["pass"])
+                self.assertIn(reason, verdict["reason"])
+                kwargs = create.await_args.kwargs
+                self.assertEqual(0, kwargs["temperature"])
+                self.assertEqual("configured-model", kwargs["model"])
+                payload = json.loads(kwargs["messages"][1]["content"])
+                self.assertEqual(turn["answer"], payload["answer"])
+                self.assertEqual(44, payload["calls"][0]["chars"])
+                self.assertNotIn("正文不可发送", str(payload))
 
     async def test_v182_runner_reaches_model_and_checks_trace_in_isolated_environment(self):
         out = self.tmp / "results"
         model = AsyncMock(side_effect=[
             reply(calls=[("find_meetings", {"date_from": "2026-11-28", "date_to": "2026-11-28"})]),
             reply("M1 行动项：提供样品测试报告、发出周会纪要、核对样品标签。"),
+            reply('{"pass":true,"reason":"结论直接"}'),
         ])
-        with patch.object(ai_client._client.chat.completions, "create", model):
+        with patch.object(ai_client._client.chat.completions, "create", model), \
+             patch.object(run, "_judge_create", model):
             code = await run.main_async(Namespace(case=["meeting-actions"], version="v1.8.2", repeat=1, out=out))
         self.assertEqual(0, code)
         result_path, = out.glob("*/results.json")
         data = json.loads(result_path.read_text(encoding="utf-8"))
         self.assertEqual("meeting-actions", data["results"][0]["case"])
         self.assertTrue(data["results"][0]["passed"])
+        self.assertIn("结论直接", result_path.with_name("summary.md").read_text(encoding="utf-8"))

@@ -71,6 +71,20 @@ def can_use_project(user: dict | None, name: str, *, conn=None) -> bool:
     return True
 
 
+def continuation_scope(user: dict, chat_id: str, chat_type: str) -> dict:
+    """Capture the permissions behind a prompt that may be replayed later."""
+    import db
+    import workspace
+
+    bound = db.get_chat_binding(chat_id) if chat_type == "group" else None
+    project = user.get("project") or ""
+    active = [p for p in db.list_projects() if is_active_admin(user) or p["name"] in (project, bound, GENERAL_PROJECT)]
+    saved = workspace.bindings() if offers_meeting_tools(user, chat_type) else {}
+    files = {p["name"]: saved[p["id"]] for p in active if p["id"] in saved and can_use_project(user, p["name"])}
+    return {"role": user.get("role"), "project": project, "binding": bound,
+            "active": sorted(p["name"] for p in active), "files": files}
+
+
 GENERAL_PROJECT = "默认"
 
 

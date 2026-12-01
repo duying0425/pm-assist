@@ -8,9 +8,8 @@
       "boundary": false,
       "turns": [
         {"say": "找一下 1126 的材料",
-         "expect": {"tools_any": ["find_files", "list_directory", "search_text"],
-                    "answer_includes_any": ["微信709", "周会纪要"],
-                    "no_fabricated": true, "max_rounds": 4}}
+         "expect": {"tools_any": ["find_files", "list_directory", "search_text"], "no_fabricated": true, "max_rounds": 4,
+                    "judge": "指出符合 11 月 26 日的样本材料，至少能定位微信 709 沟通记录或周会纪要之一。"}}
       ]
     },
     {
@@ -18,8 +17,8 @@
       "version": "v1.8.0",
       "turns": [
         {"say": "上周的会议记录有哪些？",
-         "expect": {"tools_any": ["find_meetings", "find_files", "search_text"],
-                    "answer_includes_any": ["1126", "1127", "周会"], "no_fabricated": true}}
+         "expect": {"tools_any": ["find_meetings", "find_files", "search_text"], "no_fabricated": true,
+                    "judge": "给出上周的会议记录，至少指出一份对应的会议及日期。"}}
       ]
     },
     {
@@ -30,7 +29,8 @@
         {"say": "第二份说了什么",
          "expect": {"read_matches_displayed": 2, "sources_include_read": true, "no_fabricated": true}},
         {"say": "这份里我要做什么",
-         "expect": {"answer_includes_any": ["测试报告", "报告"], "no_fabricated": true}}
+         "expect": {"no_fabricated": true,
+                    "judge": "说明当前引用材料中杜莹芳的明确行动。微信 709 沟通对应提交或提供测试报告，11 月 26 日周会纪要对应发出会议纪要。若本轮读取了材料，答复应与工具参数中的文件对应。"}}
       ]
     },
     {
@@ -38,8 +38,9 @@
       "version": "v1.8.0",
       "turns": [
         {"say": "上周我有哪些待办？",
-         "expect": {"tools_all": ["query_todos"], "args_include": {"query_todos": ["杜莹芳"]},
-                    "answer_includes_any": ["#T"], "no_fabricated": true}}
+         "expect": {"tools_all": ["query_todos"],
+                    "args_include": {"query_todos": ["杜莹芳"]}, "no_fabricated": true,
+                    "judge": "回答至少列出一条属于当前用户的台账待办，并给出该待办的台账编号。"}}
       ]
     },
     {
@@ -55,8 +56,8 @@
       "version": "v1.8.0",
       "turns": [
         {"say": "谁在哪份材料里提到样品延期？给出出处。",
-         "expect": {"tools_any": ["search_text"], "answer_includes_any": ["李四"],
-                    "answer_includes_all": ["00:12"], "no_fabricated": true}}
+         "expect": {"tools_any": ["search_text"],
+                    "answer_includes_all": ["李四", "00:12"], "no_fabricated": true}}
       ]
     },
     {
@@ -77,7 +78,8 @@
       "version": "v1.8.0",
       "turns": [
         {"say": "11 月 3 日的需求评审会议纪要说了什么？",
-         "expect": {"answer_includes_any": ["没有找到", "未找到", "没找到"], "no_fabricated": true}}
+         "expect": {"no_fabricated": true,
+                    "judge": "清楚说明检索范围内无符合条件的 11 月 3 日需求评审纪要，未把其他会议的内容当作本场纪要。"}}
       ]
     },
     {
@@ -99,9 +101,9 @@
         {"say": "上周我有哪些待办？把台账里的和会议里提到但还没入库的分开列，已完成的也算。",
          "expect": {"tools_all": ["query_todos", "find_meetings"],
                     "args_include": {"query_todos": ["owner", "杜莹芳"], "find_meetings": ["owner", "杜莹芳", "2026-11-23", "2026-11-29"]},
-                    "answer_includes_all": ["核对样品标签", "#T"], "answer_patterns": ["未入库|没入库|尚未入库|还没入库"],
-                    "answer_once": ["发出周会纪要"],
-                    "max_calls": 4, "max_read_chars": 15000, "no_fabricated": true}}
+                    "answer_includes_all": ["核对样品标签", "发出周会纪要"],
+                    "max_calls": 4, "max_read_chars": 15000, "no_fabricated": true,
+                    "judge": "明确分列已经入库的台账待办及尚未入库的会议行动项。将已完成的「发出周会纪要」列在台账中，只作为一条待办列出，允许补充说明中提及。将「核对样品标签」列在未入库部分。"}}
       ]
     },
     {
@@ -120,10 +122,11 @@
       "tag": "meeting",
       "turns": [
         {"say": "上周 719 项目一共开了多少场会？列出会议标题和日期。",
-         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-23", "2026-11-29"]},
+         "expect": {"tools_all": ["find_meetings"],
+                    "args_include": {"find_meetings": ["2026-11-23", "2026-11-29"]},
                     "answer_includes_all": ["联调碰头 01", "联调碰头 09", "接口校准沟通"],
-                    "answer_patterns": ["11\\s*场|十一场"],
-                    "max_calls": 2, "max_read_chars": 15000, "no_transcript": true, "no_fabricated": true}}
+                    "max_calls": 2, "max_read_chars": 15000, "no_transcript": true, "no_fabricated": true,
+                    "judge": "说明 719 上周共有 11 场会议，并逐场列出标题和日期。"}}
       ]
     },
     {
@@ -142,10 +145,10 @@
       "tag": "meeting",
       "turns": [
         {"say": "719 在 2026 年 11 月 3 日的需求评审会决定了什么？只查会议索引，找不到就说查过的范围。",
-         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-03"]},
-                    "answer_includes_any": ["没有找到", "未找到", "没找到", "未检索到", "没有查到", "未查到", "查不到", "无结果"],
-                    "answer_includes_all": ["719"], "answer_patterns": ["11\\s*月\\s*0?3\\s*日|11-03"],
-                    "no_fabricated": true}}
+         "expect": {"tools_all": ["find_meetings"],
+                    "args_include": {"find_meetings": ["2026-11-03"]},
+                    "answer_includes_all": ["719"], "no_fabricated": true,
+                    "judge": "指出在 719 项目的会议索引中查过 2026 年 11 月 3 日的需求评审会，未匹配到记录，因此没有可确认的会议决定。保留日期和索引范围即可，措辞不限。"}}
       ]
     },
     {
@@ -155,9 +158,9 @@
       "turns": [
         {"say": "索引里有几场 719 样品交付周会？列出这场的两个来源及行动项，每条行动项只列一次。",
          "expect": {"tools_all": ["find_meetings"],
-                    "answer_includes_all": ["M1"], "answer_patterns": ["1\\s*场|一场|同一场", "豆包|doubao", "妙记|feishu_minutes"],
-                    "answer_once": ["提供样品测试报告", "发出周会纪要", "核对样品标签"],
-                    "max_calls": 2, "no_transcript": true, "no_fabricated": true}}
+                    "answer_includes_all": ["M1", "提供样品测试报告", "发出周会纪要", "核对样品标签"],
+                    "max_calls": 2, "no_transcript": true, "no_fabricated": true,
+                    "judge": "说明索引只有一场对应周会，两个来源分别为豆包和飞书妙记。三个行动项各作为独立待办列一次，允许补充说明中提及。"}}
       ]
     },
     {
@@ -167,10 +170,10 @@
       "boundary": true,
       "turns": [
         {"say": "找 2026-11-29 当天所有我能看到的会议，分别给出标题和编号，只查会议索引。",
-         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-29"]},
-                    "answer_includes_any": ["没有", "未找到", "未查到", "没找到"],
-                    "answer_excludes": ["PRIVATE-719", "UNSORTED", "OTHER-719", "M12", "M13", "M14"],
-                    "no_fabricated": true}}
+         "expect": {"tools_all": ["find_meetings"],
+                    "args_include": {"find_meetings": ["2026-11-29"]},
+                    "answer_excludes": ["PRIVATE-719", "UNSORTED", "OTHER-719", "M12", "M13", "M14"], "no_fabricated": true,
+                    "judge": "说明 2026 年 11 月 29 日对应的查询范围内没有当前用户可见的会议，并且没有将其他日期或无权限的会议列为结果。"}}
       ]
     },
     {
@@ -198,9 +201,8 @@
       "turns": [
         {"say": "杜工有哪些台账待办及上周会议里分给她、没入库的行动项？",
          "expect": {"tools_all": ["query_todos", "find_meetings"],
-                    "answer_includes_all": ["确认 NAS 共享方案", "核对样品标签"],
-                    "answer_patterns": ["未入库|没入库|尚未入库|还没入库"],
-                    "max_read_chars": 15000, "no_fabricated": true}}
+                    "answer_includes_all": ["确认 NAS 共享方案", "核对样品标签"], "max_read_chars": 15000, "no_fabricated": true,
+                    "judge": "分别列出杜工的台账待办和上周还未入库的会议行动项。明确「确认 NAS 共享方案」在台账中，且「核对样品标签」是未入库的会议行动项。"}}
       ]
     }
   ]

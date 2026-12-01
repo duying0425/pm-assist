@@ -56,6 +56,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 系统提示注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）。PM 和管理员私聊还会注入本人可见的近期会议概况（`meetings.overview`）。人员详情由 `query_people` 按需查。`agent_context=full` 可恢复整份台账注入。
 - 历史：`conversations` 的 `project`、`uses_files`、`trace` 列；`agent.history_messages` 按当前权限过滤并附工具轨迹；`conversation_summaries` 保存窗口外对话的摘要。
 - 审计：`agent_traces`（不含正文），`/admin trace [轮数]` 查看；回放：`python -m evals.run`。
+- 前台预算默认 30 轮、540 秒、450,000 工具结果字符，单轮 8 次调用。思考卡在工具轮更新进度，等待模型期间定期显示已用时间。轮数、时长或结果字符用尽时先交付部分答案，经提问人同意才带原消息及来源继续；上下文接近窗口时提示缩小范围。
 - 详细说明、权限矩阵和可调参数见 `docs/项目自动化/Agent开发原则与简化指导.md`「v1.8.0 实现说明」。
 
 ## 服务管理规范
@@ -235,6 +236,8 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **agent_traces**：`turn_id / chat_id / open_id / project / depth / round / tool / call_id / args / status / result_chars / duration_ms / prompt_tokens`，每次工具调用一行，每轮对话一行 `tool='__turn__'` 汇总；不含正文，默认保留 30 天。
 
+**agent_continuations**：`id / chat_id / chat_type / open_id / project / messages(JSON) / context(JSON) / attempt / status(pending|running|done|expired|declined) / created_at(UTC)`。暂存供模型续跑的消息和工具结果及来源、计划、权限范围。提问人可在 30 分钟内认领，条件更新保证只认领一次。处理、主动结束和失效时清空快照，每天备份前删除超过 30 分钟的记录。`/clear` 同时使该会话的待处理快照失效。
+
 **agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
 
 **project_workspaces**：`project_id / node / root_alias / model_read / excludes / updated_at`，每个项目唯一生效的工作区配置。
@@ -246,6 +249,8 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
 **system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。
+
+v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8`、`agent_seconds=540`、`agent_result_chars=450000`。`model_context_tokens` 仍按模型窗口配置，缺省 128000。显式设置优先。飞书入口的外层超时取实际 `agent_seconds + 30`，每次同意继续时重新读取预算。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -519,7 +524,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 
 ## 飞书卡片模板清单
 
-所有 builder 在 `feishu.py`，callback 分发在 `main.py` 的 `_handle_card_trigger` / `_handle_card_callback`（两类路由处理相同 action，飞书新旧协议均兼容）。
+所有 builder 在 `feishu.py`，callback 由 `main.py` 分发。续跑由 `_dispatch_continuation` 处理，其余卡片走 `_handle_card_trigger` / `_handle_card_callback`。
 
 **通用规范**：
 - 卡片发送：`send_reply(chat_id, card_dict)` / `send_reply_to_user(open_id, card_dict)` 统一出口
@@ -548,6 +553,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
 | 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, status)` | 正式登记且非重复时发上传人；`system_settings.intake_receipt=0` 可关闭 |
 | 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目、「默认」、私人、忽略；上传人不可用时发全部管理员 |
+| 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
 
 **卡片交互 action 汇总**：
 
@@ -566,6 +572,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_todo_detail` | 原地更新为卡片11 |
 | `view_fact_detail` | 原地更新为卡片7 |
 | `clarify_option` | 原地占位 + 异步 `_clarify_and_respond` |
+| `agent_continue` / `agent_decline` | `value` 带 `continuation_id`。提问人同意后卡片回执，后台续跑并在原会话发送新消息。拒绝后原卡更新为已结束。越权、过期、重复点击只回 toast |
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目、「默认」、私人或忽略；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2分组**（kind/type 决定所在分组，无内容的组不显示）：

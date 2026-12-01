@@ -409,6 +409,7 @@ def find_meetings(args, ctx):
         ctx.ids.update(action["todo"] for action in item["actions"] if action["todo"])
         if item["project"]:
             ctx.projects_used.add(item["project"])
+    ctx.ids.update(item["id"] for item in result.get("transcript_only", []))
     _trace(ctx, f"find_meetings → {result['total']} 场：" + " ".join(item["id"] for item in result["items"]))
     return result
 
