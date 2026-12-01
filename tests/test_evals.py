@@ -121,3 +121,9 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
                                         1, [])
         self.assertFalse(result["passed"])
         self.assertIn("内部名称", result["turns"][0]["failures"][0])
+
+    def test_display_order_ignores_the_server_source_list(self):
+        weekly, call = "02每日草稿与沟通/1126/周会纪要.md", "02每日草稿与沟通/1126/微信709 王五_20261126_082814.md"
+        answer = (f"两份材料：\n1. 周会纪要.md\n2. 微信709 王五_20261126_082814.md\n\n"
+                  f"{run.workspace.FILE_SOURCE}\n{call}\n{weekly}")
+        self.assertEqual([weekly, call], run.displayed_paths(answer))

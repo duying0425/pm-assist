@@ -157,13 +157,13 @@ def fixture_paths() -> list[str]:
 
 
 def displayed_paths(text: str) -> list[str]:
+    """Files in the order the answer showed them, ignoring the source list the server appends."""
+    body = text.split(workspace.FILE_SOURCE)[0]
     positions = []
     for path in fixture_paths():
-        for candidate in (path, path.rsplit("/", 1)[-1]):
-            index = text.find(candidate)
-            if index >= 0:
-                positions.append((index, path))
-                break
+        found = [index for candidate in (path, path.rsplit("/", 1)[-1]) if (index := body.find(candidate)) >= 0]
+        if found:
+            positions.append((min(found), path))
     return [p for _, p in sorted(positions)]
 
 
