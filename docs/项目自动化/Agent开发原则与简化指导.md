@@ -157,7 +157,7 @@ flowchart LR
     A --> H["写入会话历史；解析建议卡"]
 ```
 
-v1.8.0 实际提供的工具如下（定义在 [agent_tools.py](../../agent_tools.py)）。会议不再按文件解析：v1.8.1 建会议索引和接收接口，v1.8.2 增加 `find_meetings`、`read_meeting`，原计划的 `parse_meeting_md` 取消，见[会议资料格式、接入与检索](会议资料格式规范.md)：
+下表列出截至 v1.8.2 的工具。v1.8.1 建会议索引和接收接口，v1.8.2 加入会议和人员查询。带文件头的会议从索引检索，旧会议记录沿用文件工具。[工具定义](../../agent_tools.py)、[会议资料格式、接入与检索](会议资料格式规范.md)
 
 | 工具 | 参数 | 返回 | 谁能用 |
 | --- | --- | --- | --- |
@@ -167,9 +167,12 @@ v1.8.0 实际提供的工具如下（定义在 [agent_tools.py](../../agent_tool
 | `search_text` | `pattern`，可选 `path`、日期、`kind`、`regex` | 命中行 `[{path, line, text}]`、`files_with_hits`、`complete` | 同上 |
 | `query_todos` | 可选 `id`、`owner`、`status`、`keyword`、`due_from/to`、`updated_from/to`、`source_fact_id`、`plan_id`、`sort` | 待办列表（含 `#T` 引用和来源标题）、`total` | PM/管理员，私聊和群聊 |
 | `query_facts` | 可选 `id`、`type`、`dimension`、`status`、`owner`、`keyword`、日期、`sort` | 事项列表（含 `#` 引用）、`total` | 全部角色；成员只能查里程碑、人员、相关方和知识 |
+| `find_meetings` | 可选日期、关键词、`in_transcript`、`participant`、`owner`、`category`、`project`、`limit` | 会议卡片（摘要、决议、行动项及已关联的待办）、`total`、`hint` | 私聊，PM/管理员 |
+| `read_meeting` | `id`，可选章节、关键词、说话人、时间段、`source_id`、`offset` | 正文、原件路径和 `next_offset` | 私聊，PM/管理员 |
+| `query_people` | 可选 `name`、`team`、`project`、`limit` | 人员和别名、团队、客户与组织、`total`、`hint` | 启用的 PM、管理员和成员，群聊须绑定项目 |
 | `workspace_status` | `project` | 绑定状态、模型读取开关、排除规则；管理员另见目录 | 私聊，PM/管理员 |
 | `preview_edit` | `path`、`before`、`after` | 修改差异（附在答复末尾，原文件不改） | 私聊，文件可读 |
-| `propose_ledger_changes` | `items` | 接受和退回的条目及原因；答复后发确认卡 | PM/管理员，主循环 |
+| `propose_ledger_changes` | `items`，会议行动项建议可带 `meeting_item_id` | 接受和退回的条目及原因；答复后发确认卡 | PM/管理员，主循环；会议行动项在私聊生成 |
 | `schedule_task` | `prompt`、`when` | 首次执行时间；答复后发确认卡 | 私聊，PM/管理员 |
 | `ask_user` | `question`、`options` | 答复后发澄清卡，本轮不再调用工具 | PM/管理员，主循环 |
 | `update_plan` | `steps` | 计划，显示在进度卡片上 | PM/管理员 |
@@ -286,12 +289,14 @@ v1.8.0 实际提供的工具如下（定义在 [agent_tools.py](../../agent_tool
 
 ### 权限与可见范围
 
-| 会话与角色 | 文件工具 | 台账工具 | 交互工具 |
-| --- | --- | --- | --- |
-| 私聊 · 管理员 | 所有已开启模型读取的项目，`project` 参数指定 | 所有项目；未绑定项目时可跨项目查询 | 全部 |
-| 私聊 · PM | 本人项目（需开启模型读取） | 本人项目 | 全部 |
-| 群聊 · PM/管理员 | 不提供 | 群绑定的项目，传其他项目被拒绝 | 建议卡、澄清卡、计划、技能；无定时任务 |
-| 成员 | 不提供 | 仅 `query_facts` 的里程碑、人员、相关方、知识 | 无 |
+| 会话与角色 | 文件工具 | 台账工具 | 会议工具 | 人员工具 | 交互工具 |
+| --- | --- | --- | --- | --- | --- |
+| 私聊 · 管理员 | 所有已开启模型读取的项目 | 所有项目；未绑定项目时可跨项目查询 | 全部项目与本人私人会议 | 全部项目和公司组织结构 | 全部 |
+| 私聊 · PM | 本人项目（需开启模型读取） | 本人项目 | 本人项目与本人私人会议 | 本人项目和公司组织结构 | 全部 |
+| 群聊 · PM/管理员 | 无 | 群绑定的项目 | 无 | 群绑定项目内有权查看的用户和台账，以及公司组织结构 | 建议卡、澄清卡、计划、技能 |
+| 成员 | 无 | `query_facts` 的里程碑、人员、相关方、知识 | 无 | 本人项目和公司组织结构；群聊还需绑定本人项目 | 无 |
+
+会议工具与目录绑定无关。待分拣和忽略的会议不出现在模型检索中。人员查询不返回飞书 open_id，成员能查的相关方台账条目还受 `MEMBER_DIMENSIONS` 限制。
 
 敏感排除在访问文件系统之前按路径规则判断，结果与文件是否存在无关；默认规则为 `personal`、`私人`、`个人`、`私人录音`、`个人聊天` 目录，项目规则用 `/workspace exclude` 维护。用户的显式命令与模型共用同一套排除规则。基于项目文件的答复卡片禁止转发。
 

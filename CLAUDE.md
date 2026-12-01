@@ -49,11 +49,11 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 形状固定的流程（洗盘、早报、状态汇报、对照汇总、写回审批）留在代码编排里，开放式问答才进统一循环。
 - 预算按模型窗口计（`usage.prompt_tokens`，`model_context_tokens`），先压缩旧工具结果再停止。
 
-## Agent 运行结构（v1.8.0）
+## Agent 运行结构
 - 入口：`main._agent_turn` → `ai_client.converse` → `agent.respond` → `agent.run_loop`。私聊、群聊、澄清卡回调、定时任务都走这里；后台任务和子代理走 `agent.run_task`（只读工具、独立上下文）。
-- 工具：`agent_tools.py`（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`、`query_todos`、`query_facts`、`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。文件工具只在私聊、PM/管理员、项目开启模型读取时提供；群聊只有台账和交互工具；成员只有 `query_facts`（里程碑、人员、相关方、知识）。
+- `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`）、台账工具（`query_todos`、`query_facts`）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
 - 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。
-- 系统提示只注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）；细节由模型按需查询。`agent_context=full` 可恢复整份台账注入。
+- 系统提示注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）。PM 和管理员私聊还会注入本人可见的近期会议概况（`meetings.overview`）。人员详情由 `query_people` 按需查。`agent_context=full` 可恢复整份台账注入。
 - 历史：`conversations` 的 `project`、`uses_files`、`trace` 列；`agent.history_messages` 按当前权限过滤并附工具轨迹；`conversation_summaries` 保存窗口外对话的摘要。
 - 审计：`agent_traces`（不含正文），`/admin trace [轮数]` 查看；回放：`python -m evals.run`。
 - 详细说明、权限矩阵和可调参数见 `docs/项目自动化/Agent开发原则与简化指导.md`「v1.8.0 实现说明」。
@@ -72,7 +72,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前 `1.8.1`），语义化：`major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.8.2`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -95,7 +95,8 @@ pm-assist/
 ├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
 ├── routing.py        # 规则与模型分拣、卡片归属动作
-├── meetings.py       # pm-meeting/1 解析、合并重建、会议展示和命令
+├── meetings.py       # pm-meeting/1 解析、索引重建、会议卡片和读取、行动项关联
+├── people.py         # 人员与组织查询、别名解析和组织管理命令
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
@@ -259,7 +260,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 - `intake.receive(...)` → 读取 YAML 的 `schema`，交给注册的处理器。会议处理器调用规则分拣，托管原件后登记来源、去重合并并重算索引。`project` 按上传人权限校验，已完成分拣的关联会议保留原归属，私人会议按上传人隔离。并入时若已有有效原件无法读取或校验失败，本次入库回滚并清理新原件。
 - `routing.classify_with_model(input, projects)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。处理器写回时校验资料仍待分拣。
 - `meetings.reindex()` → 依据原件重建卡片、条目和逐字稿行，保留分拣历史和匹配条目的 `todo_id`。有效原件无法读取或校验失败时，保留该会议的现有索引并报告会议编号、来源编号和原因。
-- `meetings.card(id)` → 会议详情、回执和待分拣卡共用的序列化数据。通用报告返回 `item_id`，会议同时返回相同的 `meeting_id`。
+- `meetings.card(id)` → 会议详情、回执和待分拣卡共用的序列化数据。`find` 用精简卡片，`read` 按章节读取并支持分页。通用报告返回 `item_id`，会议同时返回相同的 `meeting_id`。
 - `access.check_project / access.visible_items_sql` → 统一显式项目权限和资料查询范围。
 - `db.get_meeting* / list_meeting* / set_meeting_route` → 会议查询、写入与重建使用，可在同一事务中传入连接。归属更新集中写入分拣历史。
 
@@ -283,7 +284,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **assumptions CRUD**：`add_assumption / update_assumption / list_assumptions`
 
-**org_units CRUD**：`add_org_unit / list_org_units / upsert_person(open_id, name)`（@mention 自动缓存）
+**org_units CRUD** 使用 `add_org_unit / list_org_units / upsert_person(open_id, name) / set_person_aliases`。`people.lookup` 合并组织结构、注册用户和人员相关台账，`people.names_for` 统一解析系统姓名和别名。
 
 **用户会话统计**：
 - `get_user_conv_stats()` → `{open_id: {chat_count, msg_count}}`，Web 管理后台 `/api/users` 用此为每个用户附加会话统计
@@ -304,7 +305,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 - 管理员触发洗盘 → 遍历所有活跃项目逐一洗，各项目报告独立发送；PM 触发洗盘 → 仅洗自己绑定的项目（未绑定项目则报错）
 - 建议卡片：PM 只收自己项目的建议；管理员收所有项目建议合并为一张卡片
 
-## AI 上下文注入顺序（agent.build_system，v1.8.0）
+## AI 上下文注入顺序（agent.build_system）
 
 ```
 [静态] 角色定义（ai_client.role_text；PM助手职责 + 语言约束：不说"已记录/已保存"）
@@ -316,11 +317,11 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 [L0]   部门预设假设（铁律/通识，scope=dept/global）
 [L1]   项目专属假设（scope=project）
 [概况] 台账概况（get_context_overview）；细节由 query_todos / query_facts 按需查询
-[用户表] 系统注册用户（仅管理员）
+[会议] 近 14 天可见会议概况（仅 PM 和管理员私聊）
 [摘要] 较早对话摘要（如有）
 ```
 
-**角色差异**：`member` 只有 `query_facts`（里程碑、人员、相关方、知识），概况也只含这些维度；`pm` 全部工具，限本人项目；`super_admin` 全部工具、可查所有项目 + 数据库结构说明 + 注册用户列表。群聊不提供文件工具。
+成员用 `query_facts` 查里程碑、人员、相关方和知识，并可用 `query_people` 查公司组织结构和本人项目相关人员。PM 私聊可查本人项目会议和本人私人会议，管理员私聊可查所有项目会议和本人私人会议。群聊的人员工具限定在有权查看的绑定项目及公司组织结构。
 
 **AI 分解函数**：`decompose_risk(fact)` → 调用 AI 将 risk 条目拆解为 2-6 条可执行 todo（JSON 格式）
 
@@ -472,7 +473,8 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 # 组织结构管理
 /admin org list [type?]
 /admin org add [type] [名称] [父节点ID?]
-  type: company|dept|team|role|client_org
+  type: company|dept|team|role|client_org|person
+/admin org alias 姓名 [别名1,别名2]  # 省略别名即清空
 ```
 
 **命令解析约定**：`fact add`、`fact update`、`assumption add`、`risk add` 等长文本参数由各子命令 handler 自行拼接，不受顶层 `split(None, 4)` 截断影响；带 `|` 时左侧为标题/名称，右侧为正文/描述。

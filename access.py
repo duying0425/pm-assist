@@ -20,6 +20,33 @@ def is_active_admin(user: dict | None) -> bool:
     return is_active_staff(user) and user["role"] == "super_admin"
 
 
+MEMBER_DIMENSIONS = ("schedule", "stakeholder", "resource", "scope")
+
+
+def is_active_user(user: dict | None) -> bool:
+    return is_active_staff(user) or bool(user and user.get("status") == "active" and user.get("role") == "member")
+
+
+def fact_dimensions(user: dict) -> tuple[str, ...] | None:
+    return MEMBER_DIMENSIONS if user.get("role") == "member" else None
+
+
+def people_project(user: dict, project: str | None) -> str | None:
+    """Scope of registered users and ledger entries. None means all projects."""
+    if not is_active_user(user):
+        raise ProjectAccessError("no_permission")
+    if is_active_admin(user):
+        return project or None
+    own = user.get("project") or ""
+    if project and project != own:
+        raise ProjectAccessError("no_permission")
+    return own
+
+
+def offers_meeting_tools(user: dict, chat_type: str) -> bool:
+    return chat_type == "p2p" and is_active_staff(user)
+
+
 def check_project(user: dict | None, name: str, *, conn=None, scope_first: bool = False) -> dict:
     import db
 

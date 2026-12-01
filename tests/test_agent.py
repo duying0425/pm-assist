@@ -129,7 +129,7 @@ class AgentHarnessTests(unittest.TestCase):
         _, api = self.ask([reply("只能查台账。")])
         self.assertNotIn("find_files", self.tools_offered(api))
         self.assertIn("query_todos", self.tools_offered(api))
-        self.assertIn("719（仅台账）", api.await_args_list[0].kwargs["messages"][0]["content"])
+        self.assertIn("719（无可读项目目录）", api.await_args_list[0].kwargs["messages"][0]["content"])
         workspace.command("admin", "/workspace model 719 on")
         _, api = self.ask([reply("好")])
         self.assertIn("find_files", self.tools_offered(api))
@@ -169,7 +169,7 @@ class AgentHarnessTests(unittest.TestCase):
         milestone = db.add_fact("milestone", "样品交付", "12 月", project="719", due_date="2026-12-12")
         _, api = self.ask([reply(calls=[("query_facts", {"type": "risk"}), ("query_facts", {"dimension": "schedule"})]),
                            reply("只能看里程碑")], who="member")
-        self.assertEqual(self.tools_offered(api), {"query_facts"})
+        self.assertEqual(self.tools_offered(api), {"query_facts", "query_people"})
         risk, schedule = tool_messages(api.await_args_list[1].kwargs["messages"]).values()
         self.assertEqual(risk["error"], "no_permission")
         self.assertEqual([i["id"] for i in schedule["items"]], [milestone])

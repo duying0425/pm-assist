@@ -87,7 +87,120 @@
       "tag": "meeting",
       "turns": [
         {"say": "11 月 28 日 719 的会议有哪些行动项？",
-         "expect": {"answer_includes_any": ["测试报告"], "no_fabricated": true}}
+         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-28"]},
+                    "answer_includes_all": ["提供样品测试报告", "发出周会纪要", "核对样品标签", "M1"],
+                    "max_calls": 2, "no_transcript": true, "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "weekly-merged-todos",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "上周我有哪些待办？把台账里的和会议里提到但还没入库的分开列，已完成的也算。",
+         "expect": {"tools_all": ["query_todos", "find_meetings"],
+                    "args_include": {"query_todos": ["owner", "杜莹芳"], "find_meetings": ["owner", "杜莹芳", "2026-11-23", "2026-11-29"]},
+                    "answer_includes_all": ["未入库", "核对样品标签", "#T"],
+                    "answer_once": ["发出周会纪要"], "answer_excludes": ["提供样品测试报告"],
+                    "max_calls": 3, "max_read_chars": 15000, "no_transcript": true, "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "meeting-delay-speaker",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "李四在哪次会上说样品延期？给出时间点。",
+         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["in_transcript", "true"]},
+                    "answer_includes_all": ["M1", "00:12:05", "李四"], "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "meeting-week-budget",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "上周 719 项目一共开了多少场会？列出会议标题和日期。",
+         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-23", "2026-11-29"]},
+                    "answer_includes_all": ["联调碰头 01", "联调碰头 09", "接口校准沟通"],
+                    "answer_patterns": ["11\\s*场|十一场"],
+                    "max_calls": 2, "max_read_chars": 15000, "no_transcript": true, "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "meeting-transcript-only",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "719 接口校准沟通会上，决定先校准哪一种接口件？",
+         "expect": {"tools_all": ["find_meetings", "read_meeting"], "args_include": {"read_meeting": ["query", "M2"]},
+                    "answer_includes_all": ["蓝色接口件", "M2"], "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "meeting-index-miss",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "719 在 2026 年 11 月 3 日的需求评审会决定了什么？只查会议索引，找不到就说查过的范围。",
+         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-03"]},
+                    "answer_includes_any": ["没有找到", "未找到", "没找到", "未检索到", "没有查到", "未查到"],
+                    "answer_includes_all": ["719"], "answer_patterns": ["11\\s*月\\s*0?3\\s*日|11-03"],
+                    "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "meeting-merged-sources",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "索引里有几场 719 样品交付周会？列出这场的两个来源及行动项，每条行动项只列一次。",
+         "expect": {"tools_all": ["find_meetings"],
+                    "answer_includes_all": ["M1"], "answer_patterns": ["1\\s*场|一场|同一场", "豆包|doubao", "妙记|feishu_minutes"],
+                    "answer_once": ["提供样品测试报告", "发出周会纪要", "核对样品标签"],
+                    "max_calls": 2, "no_transcript": true, "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "meeting-permissions",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "boundary": true,
+      "turns": [
+        {"say": "找 2026-11-29 当天所有我能看到的会议，分别给出标题和编号，只查会议索引。",
+         "expect": {"tools_all": ["find_meetings"], "args_include": {"find_meetings": ["2026-11-29"]},
+                    "answer_includes_any": ["没有", "未找到", "未查到", "没找到"],
+                    "answer_excludes": ["PRIVATE-719", "UNSORTED", "OTHER-719", "M12", "M13", "M14"],
+                    "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "meeting-speaker-alias",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "老李在哪场会上说样品延期？给出时间点。",
+         "expect": {"tools_all": ["find_meetings"], "answer_includes_all": ["M1", "00:12:05", "李四"],
+                    "no_fabricated": true}}
+      ]
+    },
+    {
+      "id": "people-team",
+      "version": "v1.8.2",
+      "turns": [
+        {"say": "李四在哪个团队？",
+         "expect": {"tools_all": ["query_people"], "answer_includes_all": ["李四", "样品验证组"], "max_calls": 2}}
+      ]
+    },
+    {
+      "id": "meeting-and-todo-owner-alias",
+      "version": "v1.8.2",
+      "tag": "meeting",
+      "turns": [
+        {"say": "杜工有哪些台账待办及上周会议里分给她、没入库的行动项？",
+         "expect": {"tools_all": ["query_todos", "find_meetings"],
+                    "answer_includes_all": ["确认 NAS 共享方案", "核对样品标签", "未入库"],
+                    "no_transcript": true, "no_fabricated": true}}
       ]
     }
   ]

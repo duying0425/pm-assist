@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import sys
 from collections import defaultdict, deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
@@ -15,6 +17,7 @@ from urllib.parse import urlparse
 import access
 import db
 import intake
+import people
 import routing
 from intake import validation_error as _error
 
@@ -653,8 +656,24 @@ def parse_card_id(value) -> int:
     return int(str(value).removeprefix("M"))
 
 
-def card(meeting_id: int, *, visible_to: dict | None = None, conn=None) -> dict | None:
-    detail = db.get_meeting_details(meeting_id, visible_to=visible_to, conn=conn)
+FIND_CHARS = 12_000
+READ_CHARS = 20_000
+ARTIFACT_LABELS = {"summary": "纪要", "transcript": "逐字稿", "full": "纪要和逐字稿"}
+
+
+def _action(item: dict) -> dict:
+    return {"meeting_item_id": item["id"], "owner": item["owner"], "due": item["due"],
+            "done": bool(item["done"]), "text": item["text"],
+            "todo": f"#T{item['todo_id']}" if item["todo_id"] else None}
+
+
+def _active_sources(meeting: dict) -> list[dict]:
+    return [source for source in meeting["sources"] if not source["superseded_by"]]
+
+
+def card(meeting_id: int, *, visible_to: dict | None = None, conn=None, indexed: bool = False,
+         compact: bool = False, owners: set[str] | None = None) -> dict | None:
+    detail = db.get_meeting_details(meeting_id, visible_to=visible_to, indexed=indexed, conn=conn)
     if not detail:
         return None
     counts = detail["counts"]
@@ -665,7 +684,260 @@ def card(meeting_id: int, *, visible_to: dict | None = None, conn=None) -> dict 
         count_text=f"决议 {counts['decisions']} / 行动项 {counts['actions']} / 逐字稿 {counts['transcript_lines']} 行",
         warning_hint="，请用 /meeting show 查看",
     )
-    return detail
+    if not compact:
+        return detail
+    decisions = [item["text"] for item in detail["items"] if item["kind"] == "decision"]
+    owner_keys = {name.casefold() for name in owners or ()}
+    actions = [_action(item) for item in detail["items"] if item["kind"] == "action"
+               and (not owner_keys or item["owner"].casefold() in owner_keys)]
+    participants = []
+    for person in detail["participants"]:
+        qualifiers = [person.get("side"), "对应关系为推断" if person.get("mapping") == "inferred" else ""]
+        qualifiers = "，".join(filter(None, qualifiers))
+        name = person.get("name") or person.get("speaker") or "未明"
+        participants.append(f"{name}（{qualifiers}）" if qualifiers else name)
+    result = {key: detail[key] for key in ("title", "start", "day", "project", "category", "missing", "inferred")}
+    summary = detail["summary"]
+    result.update(id=detail["item_id"], participants=participants, summary=summary[:300],
+                  sources=[f"{source['channel']} {ARTIFACT_LABELS.get(source['artifact'], '记录')}"
+                           for source in _active_sources(detail)],
+                  decisions=decisions[:5], actions=actions[:10], generated=[],
+                  transcript={"lines": counts["transcript_lines"], "chars": detail["transcript_chars"]})
+    if len(summary) > 300:
+        result["summary_truncated"] = True
+    if len(decisions) > 5:
+        result["decisions_total"] = len(decisions)
+    if len(actions) > 10:
+        result["actions_total"] = len(actions)
+    return result
+
+
+def _result_size(result: dict) -> int:
+    return len(json.dumps({"ok": True, **result}, ensure_ascii=False))
+
+
+def _date_filter(value: str, field: str) -> str:
+    if not value:
+        return ""
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        raise ValueError(f"{field} 请使用 YYYY-MM-DD 日期。") from None
+
+
+def _timestamp(seconds: int | None) -> str | None:
+    if seconds is None:
+        return None
+    return f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+
+
+def _seconds(value: str, field: str) -> int | None:
+    value = value.strip()
+    if not value:
+        return None
+    if not re.fullmatch(r"\d{2}:[0-5]\d:[0-5]\d", value):
+        raise ValueError(f"{field} 请使用 HH:MM:SS 格式，表示逐字稿内的时间。")
+    hours, minutes, seconds = map(int, value.split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "",
+         in_transcript: bool = False, participant: str = "", owner: str = "", category: str = "",
+         project: str = "", limit: int = 10) -> dict:
+    date_from = _date_filter(date_from, "date_from")
+    date_to = _date_filter(date_to, "date_to")
+    if date_from and date_to and date_from > date_to:
+        raise ValueError("date_from 应早于或等于 date_to。")
+    terms = keyword.split()
+    owners, participants = people.names_for(owner), people.names_for(participant)
+    limit = max(1, min(30, limit))
+    with db.meeting_transaction() as conn:
+        rows = db.search_meetings(conn, user, date_from=date_from, date_to=date_to, project=project.strip(),
+                                 category=category.strip(), terms=terms, in_transcript=in_transcript,
+                                 owners=owners, participants=participants)
+        result = {"items": [], "total": len(rows), "hint": ""}
+        for row in rows[:limit]:
+            current = card(row["id"], conn=conn, compact=True, owners=owners)
+            if in_transcript and terms:
+                hits = db.meeting_transcript_hits(conn, row["id"], row["transcript_source_id"], terms)
+                current["hits"] = [_hit(line, terms[0]) for line in hits]
+            result["items"].append(current)
+            if _result_size(result) > FIND_CHARS - 300:
+                result["items"].pop()
+                if not result["items"]:
+                    locator = {key: current[key] for key in ("id", "day", "start", "summary", "transcript")}
+                    locator.update(title=current["title"][:300], project=current["project"][:300],
+                                   decisions=[], actions=[], content_truncated=True)
+                    if current.get("summary_truncated"):
+                        locator["summary_truncated"] = True
+                    for kind in ("decisions", "actions"):
+                        locator[f"{kind}_total"] = current.get(f"{kind}_total", len(current[kind]))
+                    result["items"].append(locator)
+                    result["hint"] = "首场卡片超过 12,000 字，已返回会议编号，可用 read_meeting 读取所需章节。"
+                else:
+                    result["hint"] = (f"受单次 12,000 字上限限制，返回 {len(result['items'])}/{len(rows)} 场。"
+                                      "可按日期、关键词或负责人缩小范围；已定位的编号可用 read_meeting 读全文。")
+                break
+    if not rows:
+        result["hint"] = "会议索引没有匹配项。可放宽筛选；没有文件头的旧记录可用 find_files、search_text 查找。"
+    elif not result["hint"] and len(rows) > limit:
+        result["hint"] = f"仅显示最近 {limit}/{len(rows)} 场，可缩小日期范围或增大 limit（最多 30）。"
+    elif not result["hint"] and any(item["transcript"]["lines"] and not any(
+            item[section] for section in ("summary", "decisions", "actions")) for item in result["items"]):
+        result["hint"] = "部分会议只有逐字稿，可用 read_meeting(id, query=...) 定位。"
+    return result
+
+
+def _hit(line: dict, term: str) -> dict:
+    text = line["text"]
+    start = max(0, text.lower().find(term.lower()) - 100)
+    end = start + 500
+    return {**line, "ts": _timestamp(line["ts"]),
+            "text": ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")}
+
+
+def _line_text(line: dict) -> str:
+    if line["ts"] is None:
+        return line["text"]
+    name = line["name"] or line["speaker"]
+    if line["name"] and line["speaker"]:
+        name = f"{name}({line['speaker']})"
+    return f"[{_timestamp(line['ts'])}] {name}：{line['text']}"
+
+
+def _action_text(item: dict) -> str:
+    action = _action(item)
+    done = "x" if action["done"] else " "
+    todo = action["todo"] or "待办未关联"
+    return f"- [{done}] {action['owner'] or '负责人未明'} | {action['due'] or '期限未明'} | {action['text']}（行动项 {action['meeting_item_id']}，{todo}）"
+
+
+def _indexed_sections(meeting: dict) -> dict[str, str]:
+    return {
+        "摘要": meeting["summary"],
+        "决议": "\n".join(f"- {item['text']}" for item in meeting["items"] if item["kind"] == "decision"),
+        "行动项": "\n".join(_action_text(item) for item in meeting["items"] if item["kind"] == "action"),
+    }
+
+
+def _read_page(result: dict, text: str, offset: int) -> dict:
+    if offset > len(text):
+        raise ValueError("offset 超出正文范围，请使用同一组筛选条件上次返回的 next_offset。")
+    result.update(text=text[offset:offset + READ_CHARS], next_offset=None)
+    if offset + len(result["text"]) == len(text) and _result_size(result) <= READ_CHARS - 200:
+        return result
+    result["hint"] = "还有正文，保持其他参数不变，用 next_offset 作为 offset 继续读取。"
+    low, high = 0, len(result["text"])
+    while low < high:
+        length = (low + high + 1) // 2
+        result.update(text=text[offset:offset + length], next_offset=offset + length)
+        if _result_size(result) <= READ_CHARS - 200:
+            low = length
+        else:
+            high = length - 1
+    if not low:
+        raise ValueError("来源信息超出单次返回上限，请指定单个 source_id 或缩小读取范围。")
+    result.update(text=text[offset:offset + low], next_offset=offset + low)
+    return result
+
+
+def read(user: dict, meeting_id, *, section: str = "", query: str = "", speaker: str = "",
+         from_time: str = "", to_time: str = "", source_id: int | None = None, offset: int = 0) -> dict:
+    value = str(meeting_id).strip()
+    if not re.fullmatch(r"[Mm]?\d{1,18}", value):
+        raise ValueError("id 请使用 find_meetings 返回的会议编号，例如 M12。")
+    number = int(value.lstrip("Mm"))
+    section = section.strip()
+    if offset < 0:
+        raise ValueError("offset 不能为负数，请使用上次返回的 next_offset。")
+    begin, end = _seconds(from_time, "from_time"), _seconds(to_time, "to_time")
+    if begin is not None and end is not None and begin > end:
+        raise ValueError("from_time 应早于或等于 to_time。")
+    transcript = section == "逐字稿" or bool(query.strip() or speaker.strip() or from_time or to_time)
+    with db.meeting_transaction() as conn:
+        meeting = card(number, visible_to=user, indexed=True, conn=conn)
+        if not meeting:
+            raise LookupError(f"找不到可访问的会议 M{number}，请先用 find_meetings 查看可见会议。")
+        sources = _active_sources(meeting)
+        if source_id is not None:
+            sources = [source for source in sources if source["id"] == source_id]
+            if not sources:
+                raise LookupError(f"M{number} 没有此有效来源，请换 source_id 或省略它。")
+        result = {key: meeting[key] for key in ("title", "day", "project", "missing")}
+        result.update(id=meeting["item_id"], hint="")
+        if transcript:
+            selected = source_id if source_id is not None else meeting["transcript_source_id"]
+            sources = [source for source in sources if source["id"] == selected]
+            rows = db.read_meeting_lines(conn, selected, terms=query.split(), speakers=people.names_for(speaker),
+                                         from_time=begin, to_time=end) if sources else []
+            text = "\n".join(_line_text(line) for line in rows)
+            result["section"] = "逐字稿"
+            if not text:
+                result["hint"] = ("逐字稿没有符合条件的行，可放宽关键词、说话人或时间范围。" if sources
+                                  else "没有选中的逐字稿来源，可省略 source_id 使用会议的优先逐字稿。")
+        else:
+            if source_id is not None or (section and section not in SECTIONS):
+                originals = {}
+                for source in sorted(sources, key=lambda row: (_source_rank(row["channel"]), row["id"])):
+                    try:
+                        parsed = _read_source(source)
+                    except (OSError, UnicodeError):
+                        raise LookupError(f"M{number} 的原件不可读取，请管理员检查来源 #{source['id']}。") from None
+                    originals = {name: data["raw"] for name, data in parsed.sections.items()}
+                    if source_id is not None or originals.get(section):
+                        sources = [source]
+                        break
+                sections = originals
+            else:
+                sections = _indexed_sections(meeting)
+                sources = [source for source in sources if source["artifact"] != "transcript"]
+            result["section"] = section or "摘要、决议、行动项"
+            text = sections.get(section, "") if section else "\n\n".join(
+                f"## {name}\n{sections[name]}" for name in SECTIONS[:3] if sections.get(name))
+            if not text:
+                result["hint"] = ("所选章节无内容，可用 read_meeting(id, query=...) 定位逐字稿。"
+                                  if meeting["transcript_source_id"] else "所选章节无内容，可换章节或来源。")
+        result["sources"] = [{key: source[key] for key in ("id", "channel", "path", "location")} for source in sources]
+        result["path"] = sources[0]["path"] if len(sources) == 1 else None
+        return _read_page(result, text, offset)
+
+
+def overview(user: dict, *, today: date | None = None) -> str:
+    today = today or datetime.now(TZ_SHANGHAI).date()
+    with db.meeting_transaction() as conn:
+        rows = db.search_meetings(conn, user, date_from=(today - timedelta(days=13)).isoformat(),
+                                 date_to=today.isoformat(), terms=[], in_transcript=False,
+                                 owners=set(), participants=set())
+        pending = db.count_my_pending_meetings(conn, user)
+    text = f"会议：近 14 天 {len(rows)} 场"
+    if rows:
+        row = rows[0]
+        title = " ".join(row["title"].split())[:120] or "未命名会议"
+        text += f"，最近一场为 {row['day'][5:]} {title}（M{row['id']}）"
+    if pending:
+        text += f"；本人待分拣 {pending} 场"
+    return text
+
+
+def action_for_todo(user: dict, item_id: int, project: str, *, conn=None) -> dict:
+    with db.meeting_transaction() if conn is None else nullcontext(conn) as conn:
+        item = db.get_visible_meeting_action(conn, user, item_id)
+        if not item or (item["project"] and item["project"] != project):
+            raise ValueError("找不到本项目可引用的会议行动项，请用 find_meetings 查找当前的 meeting_item_id。")
+        return item
+
+
+def save_action_todo(open_id: str, item_id: int, *, project: str, **fields) -> int:
+    with db.meeting_transaction(write=True) as conn:
+        user = db.get_user(open_id, conn=conn) or {}
+        if not access.can_use_project(user, project, conn=conn):
+            raise ValueError("当前用户无权保存到该项目，请重新查询会议并生成建议。")
+        item = action_for_todo(user, item_id, project, conn=conn)
+        if item["todo_id"]:
+            return item["todo_id"]
+        todo_id = db.add_todo(project=project, conn=conn, **fields)
+        db.set_meeting_action_todo(conn, item_id, todo_id)
+        return todo_id
 
 
 def _save_route(meeting_id: int, decision: routing.Route, actor: str, *, conn,

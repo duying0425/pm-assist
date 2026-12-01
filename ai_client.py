@@ -77,14 +77,14 @@ def role_text(role: str) -> str:
 
 
 async def converse(*, history: list[dict], user: dict, role: str, chat_id: str, chat_type: str,
-                   project: str | None, sender_info: str, summary: str = "", users: str = "",
+                   project: str | None, sender_info: str, summary: str = "",
                    progress=None) -> agent.Reply:
     """Every conversational entry (Feishu messages, clarify callbacks) runs the same agent loop."""
     return await agent.respond(history=history, user=user, role=role, chat_id=chat_id, chat_type=chat_type,
                                project=project, sender_info=sender_info, role_text=role_text(role),
                                create=_client.chat.completions.create, model=_model(),
                                max_tokens=_chat_max_tokens(), timeout=_chat_timeout(), summary=summary,
-                               users=users, progress=progress)
+                               progress=progress)
 
 
 async def compact_history(chat_id: str, limit: int):

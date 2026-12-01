@@ -9,17 +9,19 @@ from __future__ import annotations
 
 import time
 
+import access
 import agent
 from agent import Ctx, ToolError, tool
 import db
+import meetings
+import people
 import workspace
 
-MEMBER_DIMENSIONS = ("schedule", "stakeholder", "resource", "scope")
 FACT_TYPES = ["risk", "issue", "blocker", "dependency", "milestone", "decision", "process",
               "team", "client", "org", "knowledge"]
 DIMENSIONS = ["risk", "schedule", "decision", "resource", "stakeholder", "scope"]
 READ_ONLY_TOOLS = ("list_directory", "find_files", "read_document", "search_text", "query_todos",
-                   "query_facts", "update_plan")
+                   "query_facts", "find_meetings", "read_meeting", "query_people", "update_plan")
 _PROJECT = {"type": "string", "description": "项目名。留空表示当前会话的默认项目。"}
 _DATE = {"type": "string", "description": "YYYY-MM-DD"}
 
@@ -70,14 +72,27 @@ def visible_projects(ctx: Ctx) -> list[str]:
         names = [p["name"] for p in db.list_projects()]
     else:
         names = [ctx.user.get("project") or ctx.project or ""]
-    return [f"{n}（{'已绑定目录，可查文件和台账' if n in files else '仅台账'}）" for n in names if n]
+    return [f"{n}（{'目录可读' if n in files else '无可读项目目录'}）" for n in names if n]
 
 
 def _current_user(ctx: Ctx) -> dict:
     user = db.get_user(ctx.user.get("open_id", "")) or {}
-    if user.get("status") != "active" or user.get("role") not in ("member", "pm", "super_admin"):
+    if not access.is_active_user(user):
         raise ToolError("no_permission", "当前用户已停用或未注册，不能查询项目数据。")
     return user
+
+
+def _meeting_offer(ctx: Ctx) -> bool:
+    return access.offers_meeting_tools(ctx.user, ctx.chat_type)
+
+
+def _bound_people_project(ctx: Ctx) -> str | None:
+    return db.get_chat_binding(ctx.chat_id) if ctx.chat_type == "group" and ctx.chat_id else None
+
+
+def _people_offer(ctx: Ctx) -> bool:
+    return access.is_active_user(ctx.user) and (
+        ctx.chat_type == "p2p" or bool(ctx.project and _bound_people_project(ctx) == ctx.project))
 
 
 def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False) -> str | None:
@@ -274,9 +289,10 @@ def _brief(row, keys, body_chars):
 @tool("query_todos",
       "查询项目待办（todos 表），可按 ID、负责人、状态、截止日期、更新时间、关键词、来源事项或里程碑过滤。"
       "返回 items（含 id、title、status、priority、owner、due_date、来源）和 total。"
-      "“我的待办”用当前用户姓名作为 owner；“上周完成的”用 status=done 加 updated_from/updated_to。",
+      "“我的待办”用当前用户姓名作为 owner；“上周完成的”用 status=done 加 updated_from/updated_to。"
+      "查某周的会议行动项时，用同一 owner 加调用 find_meetings；行动项 todo 字段已有 #T 编号时与台账去重。",
       {"id": {"type": "integer"}, "status": {"type": "string", "enum": ["open", "done", "cancelled", "all"]},
-       "owner": {"type": "string", "description": "负责人姓名，模糊匹配"},
+       "owner": {"type": "string", "description": "负责人姓名或别名，模糊匹配"},
        "keyword": {"type": "string", "description": "标题或正文关键词，空格分隔为同时满足"},
        "due_from": _DATE, "due_to": _DATE, "updated_from": _DATE, "updated_to": _DATE,
        "source_fact_id": {"type": "integer"}, "plan_id": {"type": "integer"},
@@ -288,7 +304,7 @@ def query_todos(args, ctx):
     single = "id" in args
     result = db.query_todos(project, ids=[args["id"]] if single else None,
                             status="all" if single else args.get("status", "open"),
-                            owner=args.get("owner", ""), keyword=args.get("keyword", ""),
+                            owner=people.names_for(args.get("owner")), keyword=args.get("keyword", ""),
                             due_from=_day(args.get("due_from"), "due_from"), due_to=_day(args.get("due_to"), "due_to"),
                             updated_from=_day(args.get("updated_from"), "updated_from"),
                             updated_to=_day(args.get("updated_to"), "updated_to"),
@@ -331,15 +347,16 @@ def query_facts(args, ctx):
     project = resolve_project(ctx, args.get("project"))
     dimensions = [args["dimension"]] if args.get("dimension") else None
     types = [args["type"]] if args.get("type") else None
-    if user["role"] == "member":
+    allowed = access.fact_dimensions(user)
+    if allowed:
         asked = set(dimensions or []) | {db.TYPE_TO_DIMENSION.get(t, "scope") for t in types or []}
-        if asked - set(MEMBER_DIMENSIONS):
+        if asked - set(allowed):
             raise ToolError("no_permission", "项目成员只能查询里程碑、人员、相关方和知识类信息。",
                             "风险、决策和待办请联系项目经理。")
-        dimensions = dimensions or list(MEMBER_DIMENSIONS)
+        dimensions = dimensions or list(allowed)
     single = "id" in args
     result = db.query_facts(project, ids=[args["id"]] if single else None, types=types, dimensions=dimensions,
-                            status="all" if single else args.get("status", "active"), owner=args.get("owner", ""),
+                            status="all" if single else args.get("status", "active"), owner=people.names_for(args.get("owner")),
                             keyword=args.get("keyword", ""), due_from=_day(args.get("due_from"), "due_from"),
                             due_to=_day(args.get("due_to"), "due_to"),
                             updated_from=_day(args.get("updated_from"), "updated_from"),
@@ -365,12 +382,100 @@ def query_facts(args, ctx):
     return out
 
 
+@tool("find_meetings",
+      '先查会议卡片，摘要、决议或行动项够用就停；查原话再用 read_meeting。'
+      '例如 find_meetings(date_from="2026-11-28", date_to="2026-11-28", project="719") 查当天行动项；'
+      'find_meetings(keyword="样品 延期", in_transcript=true) 搜逐字稿并给出带时间戳的命中行。'
+      '查某人发言时用关键词查内容，用参与人过滤会议，再以命中行的说话人字段核对。'
+      '“我的行动项”用当前用户姓名作 owner；owner 会过滤卡片行动项，清空负责人则返回所有人。'
+      '卡片有 todo 编号的行动项已入库，避免与 query_todos 重复。'
+      '没有文件头的旧会议记录用 find_files、search_text 查，索引没有结果只说明未找到已索引会议。',
+      {"date_from": _DATE, "date_to": _DATE, "keyword": {"type": "string", "description": "关键词，空格分词"},
+       "in_transcript": {"type": "boolean", "description": "也查逐字稿，每场最多 5 条命中行"},
+       "participant": {"type": "string", "description": "参与人姓名或别名"},
+       "owner": {"type": "string", "description": "行动项负责人姓名或别名"}, "category": {"type": "string"},
+       "project": {"type": "string", "description": "项目名，留空查全部可见会议"},
+       "limit": {"type": "integer", "description": "默认 10，最多 30"}},
+      offer=_meeting_offer, limit=meetings.FIND_CHARS)
+def find_meetings(args, ctx):
+    try:
+        result = meetings.find(_current_user(ctx), **args)
+    except ValueError as exc:
+        raise ToolError("invalid_argument", str(exc)) from None
+    for item in result["items"]:
+        ctx.ids.add(item["id"])
+        ctx.ids.update(action["todo"] for action in item["actions"] if action["todo"])
+        if item["project"]:
+            ctx.projects_used.add(item["project"])
+    _trace(ctx, f"find_meetings → {result['total']} 场：" + " ".join(item["id"] for item in result["items"]))
+    return result
+
+
+@tool("read_meeting",
+      '先用 find_meetings 查卡片，卡片够用就停。需要正文时按会议编号读取，默认只读摘要、决议和行动项。'
+      '例如 read_meeting(id="M12", section="决议")；read_meeting(id="M12", query="延期") 读逐字稿命中行及前后各 2 行。'
+      '也可按说话人或逐字稿内的时间段读取，用 next_offset 续读。没有文件头的旧会议记录用 find_files、search_text 查。',
+      {"id": {"type": "string", "description": "会议编号，例如 M12"},
+       "section": {"type": "string", "description": "摘要、决议、行动项、逐字稿或其他原件章节名"},
+       "query": {"type": "string", "description": "逐字稿关键词，空格分词"},
+       "speaker": {"type": "string", "description": "说话人姓名、别名或标签"},
+       "from_time": {"type": "string", "description": "HH:MM:SS"},
+       "to_time": {"type": "string", "description": "HH:MM:SS"},
+       "source_id": {"type": "integer", "description": "可选的来源编号"},
+       "offset": {"type": "integer", "description": "续读的 next_offset，默认 0"}},
+      required=("id",), offer=_meeting_offer, limit=meetings.READ_CHARS)
+def read_meeting(args, ctx):
+    options = dict(args)
+    meeting_id = options.pop("id")
+    try:
+        result = meetings.read(_current_user(ctx), meeting_id, **options)
+    except ValueError as exc:
+        raise ToolError("invalid_argument", str(exc)) from None
+    except LookupError as exc:
+        raise ToolError("not_found", str(exc)) from None
+    ctx.ids.add(result["id"])
+    ctx.ids.update(source["path"] for source in result["sources"])
+    ctx.meetings_read[result["id"]] = (result["day"], result["title"])
+    if result["project"]:
+        ctx.projects_used.add(result["project"])
+    _trace(ctx, f"read_meeting({result['id']}, {result['section']})")
+    return result
+
+
+@tool("query_people",
+      "查询系统注册用户、人员别名和所属团队，以及公司组织、团队、客户和项目相关方。"
+      "可用姓名、别名或团队查询。私聊管理员省略 project 时查全部项目，群聊只查本群绑定项目；公司组织结构通用。",
+      {"name": {"type": "string", "description": "姓名或别名"}, "team": {"type": "string"},
+       "project": {"type": "string", "description": "项目名"},
+       "limit": {"type": "integer", "description": "人员、团队和组织合计，默认 30，最多 100"}},
+      offer=_people_offer)
+def query_people(args, ctx):
+    user = _current_user(ctx)
+    project = (args.get("project") or "").strip()
+    if ctx.chat_type == "group" or project:
+        if ctx.chat_type == "group" and (not ctx.project or _bound_people_project(ctx) != ctx.project):
+            raise ToolError("no_permission", "群聊只能查询本群绑定项目的人员与相关方。")
+        project = resolve_project(ctx, project)
+    try:
+        result = people.lookup(user, name=args.get("name"), team=args.get("team"), project=project,
+                               limit=args.get("limit", 30))
+    except access.ProjectAccessError:
+        raise ToolError("no_permission", "只能查询本人项目的人员与相关方。") from None
+    for row in result["people"] + result["teams"] + result["organizations"]:
+        if row.get("project"):
+            ctx.projects_used.add(row["project"])
+        if row.get("ref"):
+            ctx.ids.add(row["ref"])
+    _trace(ctx, f"query_people → {result['total']} 项")
+    return result
+
+
 # ── 交互工具 ────────────────────────────────────────────────────
 
 _PROPOSAL_FIELDS = {"owner", "priority", "due_date", "status"}
 
 
-def _check_proposal(item, project, ctx):
+def _check_proposal(item, project):
     if not isinstance(item, dict):
         raise ValueError("应为对象")
     kind = item.get("kind")
@@ -424,6 +529,7 @@ def _check_proposal(item, project, ctx):
       "生成台账入库或更新建议。不会直接写入：服务端在你的答复之后发送确认卡片，用户逐条确认后才入库。"
       "items 每项含 kind（new_fact | new_todo | update_fact | update_todo）。new_fact 需 type、title，可带 body、"
       "priority、owner、due_date；new_todo 需 title，可带 body、priority、owner、due_date、source_fact_id、plan_id；"
+      "会议行动项转待办时带 find_meetings 返回的 meeting_item_id，确认后关联待办；已有 todo 编号的行动项不用再次提议。"
       "update_fact/update_todo 需 id、field（owner|priority|due_date|status）、value。一次最多 10 项。",
       {"items": {"type": "array", "maxItems": 10, "items": {"type": "object"}}, "project": _PROJECT},
       required=("items",), mode="ask", offer=_main_staff, parallel=False, limit=6000)
@@ -434,19 +540,40 @@ def propose_ledger_changes(args, ctx):
     if ctx.proposal_project and ctx.proposal_project != project:
         raise ToolError("invalid_argument", f"本轮的入库建议只能属于一个项目（已有 {ctx.proposal_project}）。")
     accepted, rejected = [], []
+    action_ids = {item["meeting_item_id"] for item in ctx.proposals if "meeting_item_id" in item}
     for index, item in enumerate(args["items"]):
         try:
-            accepted.append(_check_proposal(item, project, ctx))
+            clean = _check_proposal(item, project)
+            if clean["kind"] == "new_todo" and item.get("meeting_item_id") is not None:
+                if not _meeting_offer(ctx):
+                    raise ValueError("会议行动项请在私聊中查询并生成待办建议。")
+                value = str(item["meeting_item_id"])
+                if not value.isdecimal() or len(value) > 18:
+                    raise ValueError("meeting_item_id 请填写 find_meetings 返回的行动项数字编号。")
+                action_id = int(value)
+                action = meetings.action_for_todo(_current_user(ctx), action_id, project)
+                if action["todo_id"]:
+                    todo = f"#T{action['todo_id']}"
+                    rejected.append({"index": index, "todo": todo, "reason": f"该行动项已入库（{todo}）。"})
+                    ctx.ids.add(todo)
+                    continue
+                if action_id in action_ids:
+                    raise ValueError("该行动项已有待确认建议，请在卡片上确认。")
+                clean["meeting_item_id"] = action_id
+                action_ids.add(action_id)
+            accepted.append(clean)
         except (ValueError, workspace.WorkspaceError) as exc:
             rejected.append({"index": index, "reason": str(exc)})
     room = 10 - len(ctx.proposals)
     ctx.proposals.extend(accepted[:room])
-    ctx.proposal_project = project
+    if ctx.proposals:
+        ctx.proposal_project = project
     _trace(ctx, f"propose_ledger_changes → 待确认 {len(accepted[:room])} 项，退回 {len(rejected)} 项")
-    result = {"accepted": len(accepted[:room]), "rejected": rejected,
-              "note": "确认卡片会在你的答复之后发送，用户确认前不会写入。请在答复中提示用户在卡片上确认。"}
-    if rejected:
-        result["next"] = "按 reason 修正被退回的条目后，可再次调用。"
+    result = {"accepted": len(accepted[:room]), "rejected": rejected}
+    if accepted[:room]:
+        result["note"] = "确认卡片会在你的答复之后发送，用户确认前不会写入。请在答复中提示用户在卡片上确认。"
+    if any("todo" not in item for item in rejected):
+        result["next"] = "按 reason 修正需要修改的条目后，可再次调用。"
     return result
 
 
@@ -544,6 +671,7 @@ async def delegate(args, ctx):
                                        chat_id=ctx.chat_id, turn_id=ctx.turn_id)
     for key, value in sub.reads.items():
         ctx.reads.setdefault(key, value)
+    ctx.meetings_read.update(sub.meetings_read)
     ctx.hits.extend(sub.hits)
     ctx.ids |= sub.ids
     ctx.projects_used |= sub.projects_used

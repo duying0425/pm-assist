@@ -1,0 +1,65 @@
+from argparse import Namespace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from support import ai_client, db, reply, workspace
+from evals import run
+import meetings
+import people
+
+
+class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+
+    def test_seed_indexes_all_fixtures_without_a_model(self):
+        with patch.object(db, "DB_PATH"), patch.multiple(
+            workspace, NAS_FILESYSTEM=workspace.NAS_FILESYSTEM, CATALOG=workspace.CATALOG,
+            mount_state=workspace.mount_state,
+        ):
+            indexed = run.seed(self.tmp)
+            self.assertEqual(15, len(indexed))
+            self.assertEqual(indexed["01-delivery-summary"], indexed["02-delivery-transcript"])
+            actor = db.get_user(run.ACTOR["open_id"])
+            self.assertEqual(11, meetings.find(actor)["total"])
+            self.assertEqual(0, meetings.find(actor, date_from="2026-11-29")["total"])
+            for name, state in [("13-private", "active"), ("14-unassigned", "unassigned"), ("15-other-project", "active")]:
+                item = db.get_meeting(meetings.parse_card_id(indexed[name]))
+                self.assertEqual(state, item["status"])
+            actions = meetings.find(actor, owner="杜工")["items"][0]["actions"]
+            self.assertEqual({"发出周会纪要", "核对样品标签"}, {action["text"] for action in actions})
+            self.assertEqual(1, sum(action["todo"] is not None for action in actions))
+            self.assertEqual({"李四", "老李"}, people.names_for("老李"))
+
+    def test_check_counts_results_and_detects_transcript_requests(self):
+        calls = [
+            {"tool": "find_meetings", "args": '{"in_transcript": true}', "chars": 70, "status": "ok"},
+            {"tool": "read_meeting", "args": '{"section": "逐字稿"}', "chars": 30, "status": "ok"},
+            {"tool": "read_meeting", "args": '{"query": "延期"}', "chars": 10, "status": "ok"},
+            {"tool": "read_meeting", "args": '{"section": "决议"}', "chars": 5, "status": "ok"},
+        ]
+        turn = {"calls": calls, "answer": "答复"}
+        result = run.check({"max_calls": 3, "max_read_chars": 100, "no_transcript": True}, turn, None)
+        self.assertEqual(5, len(result))
+        self.assertIn("4 次", result[0])
+        self.assertIn("115 字", result[1])
+        self.assertEqual([], run.check({"max_calls": 4, "max_read_chars": 115}, turn, None))
+        turn["calls"] = [calls[-1], {"tool": "find_meetings", "args": '{"in_transcript": false}', "chars": 4}]
+        self.assertEqual([], run.check({"no_transcript": True}, turn, None))
+
+    async def test_v182_runner_reaches_model_and_checks_trace_in_isolated_environment(self):
+        out = self.tmp / "results"
+        model = AsyncMock(side_effect=[
+            reply(calls=[("find_meetings", {"date_from": "2026-11-28", "date_to": "2026-11-28"})]),
+            reply("M1 行动项：提供样品测试报告、发出周会纪要、核对样品标签。"),
+        ])
+        with patch.object(ai_client._client.chat.completions, "create", model):
+            code = await run.main_async(Namespace(case=["meeting-actions"], version="v1.8.2", repeat=1, out=out))
+        self.assertEqual(0, code)
+        result_path, = out.glob("*/results.json")
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertEqual("meeting-actions", data["results"][0]["case"])
+        self.assertTrue(data["results"][0]["passed"])

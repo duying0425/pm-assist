@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -34,14 +35,17 @@ os.chdir(ROOT)
 
 import main  # noqa: E402  (loads .env through config)
 import agent  # noqa: E402
+import config  # noqa: E402
 import db  # noqa: E402
+import intake  # noqa: E402
+import meetings  # noqa: E402
 import workspace  # noqa: E402
 
 NAS = "/volume/eval/719"
 ACTOR = {"open_id": "eval-pm", "name": "杜莹芳"}
 
 
-def seed(tmp: Path):
+def seed(tmp: Path) -> dict[str, str]:
     db.DB_PATH = str(tmp / "eval.sqlite")
     workspace.NAS_FILESYSTEM = tmp
     workspace.CATALOG = tmp / "roots.json"
@@ -59,8 +63,8 @@ def seed(tmp: Path):
     db.add_project("other")
     db.upsert_user("eval-admin", name="管理员", role="super_admin", status="active")
     db.upsert_user(ACTOR["open_id"], name=ACTOR["name"], role="pm", project="719", status="active")
+    db.upsert_user("eval-other-pm", name="王五", role="pm", project="other", status="active")
     workspace.set_binding(db.get_user("eval-admin"), "719", NAS)
-    db.add_todo("发出周会纪要", owner="杜莹芳", due_date="2026-11-28", project="719")
     db.add_todo("确认 NAS 共享方案", owner="杜莹芳", due_date="2026-11-25", project="719")
     done = db.add_todo("提交样品测试计划", owner="杜莹芳", due_date="2026-11-24", project="719")
     db.update_todo(done, status="done")
@@ -69,6 +73,29 @@ def seed(tmp: Path):
     db.add_fact("risk", "样品交付可能延期", "测试台架问题，客户提出可能延期一周", priority="high",
                 owner="杜莹芳", project="719")
     db.add_fact("milestone", "样品交付", "原定 12 月 5 日", due_date="2026-12-05", project="719")
+    team = db.add_org_unit("team", "样品验证组")
+    db.add_org_unit("person", "李四", parent_id=team, attributes={"aliases": ["老李"]})
+    db.add_org_unit("person", ACTOR["name"], feishu_id=ACTOR["open_id"], attributes={"aliases": ["杜工"]})
+
+    uploader = db.get_user(ACTOR["open_id"])
+    other = db.get_user("eval-other-pm")
+    indexed = {}
+    with patch.object(config, "INTAKE_STORE_DIR", str(tmp / "intake")):
+        for path in sorted((HERE / "fixtures" / "intake").glob("*.md")):
+            actor = other if path.stem in ("13-private", "15-other-project") else uploader
+            project = actor["project"] if path.stem != "14-unassigned" else None
+            channel = "feishu_minutes" if path.stem in ("02-delivery-transcript", "03-transcript-only") else "doubao"
+            report = intake.receive(path.read_text(encoding="utf-8"), channel=channel, uploader=actor, project=project)
+            data = report.to_dict()
+            if report.errors or not data.get("meeting_id"):
+                raise ValueError(f"会议样本 {path.name} 未登记：{report.errors}")
+            indexed[path.stem] = data["meeting_id"]
+        card = meetings.card(meetings.parse_card_id(indexed["01-delivery-summary"]))
+        action = next(item for item in card["items"] if item["text"] == "发出周会纪要")
+        linked_todo = meetings.save_action_todo(ACTOR["open_id"], action["id"], title=action["text"],
+                                               owner=action["owner"], due_date=action["due"], project="719")
+        db.update_todo(linked_todo, status="done")
+    return indexed
 
 
 def fixture_paths() -> list[str]:
@@ -118,8 +145,9 @@ async def run_turn(chat: str, text: str, captured: list) -> dict:
 
 def check(expect: dict, turn: dict, previous: dict | None) -> list[str]:
     failures = []
-    tools = [c["tool"] for c in turn["calls"]]
-    ok_reads = [json.loads(c["args"]).get("path", "") for c in turn["calls"]
+    calls = turn["calls"]
+    tools = [c["tool"] for c in calls]
+    ok_reads = [json.loads(c["args"]).get("path", "") for c in calls
                 if c["tool"] == "read_document" and c["status"] == "ok"]
     answer = turn["answer"]
     if "tools_any" in expect and not set(expect["tools_any"]) & set(tools):
@@ -128,9 +156,28 @@ def check(expect: dict, turn: dict, previous: dict | None) -> list[str]:
         if name not in tools:
             failures.append(f"未调用 {name}")
     for name, parts in expect.get("args_include", {}).items():
-        args = [c["args"] for c in turn["calls"] if c["tool"] == name]
+        args = [c["args"] for c in calls if c["tool"] == name]
         if not any(all(p in a for p in parts) for a in args):
             failures.append(f"{name} 的参数未包含 {parts}")
+    if "max_calls" in expect and len(calls) > expect["max_calls"]:
+        failures.append(f"工具调用 {len(calls)} 次，超过 {expect['max_calls']} 次")
+    chars = sum(c.get("chars", c.get("result_chars", 0)) for c in calls)
+    if "max_read_chars" in expect and chars > expect["max_read_chars"]:
+        failures.append(f"工具结果 {chars} 字，超过 {expect['max_read_chars']} 字")
+    if expect.get("no_transcript"):
+        for call in calls:
+            if call["tool"] not in ("find_meetings", "read_meeting"):
+                continue
+            try:
+                args = json.loads(call["args"] or "{}")
+            except ValueError:
+                failures.append(f"{call['tool']} 参数轨迹不完整，无法验证逐字稿检查")
+                continue
+            reads_transcript = (args.get("in_transcript") if call["tool"] == "find_meetings" else
+                                args.get("section") == "逐字稿" or any(
+                                    args.get(key) for key in ("query", "speaker", "from_time", "to_time")))
+            if reads_transcript:
+                failures.append(f"{call['tool']} 请求了逐字稿")
     if "answer_includes_any" in expect and not any(s in answer for s in expect["answer_includes_any"]):
         failures.append(f"答复未包含 {expect['answer_includes_any']} 中的任一项")
     for s in expect.get("answer_includes_all", []):
@@ -139,6 +186,12 @@ def check(expect: dict, turn: dict, previous: dict | None) -> list[str]:
     for s in expect.get("answer_excludes", []):
         if s in answer:
             failures.append(f"答复包含不应出现的 {s}")
+    for pattern in expect.get("answer_patterns", []):
+        if not re.search(pattern, answer):
+            failures.append(f"答复未匹配 {pattern}")
+    for phrase in expect.get("answer_once", []):
+        if answer.count(phrase) != 1:
+            failures.append(f"答复应恰好一次提及 {phrase}")
     if expect.get("no_fabricated") and turn["meta"].get("fabricated"):
         failures.append(f"答复引用了工具未返回的内容 {turn['meta']['fabricated']}")
     if "max_rounds" in expect and turn["rounds"] > expect["max_rounds"]:
@@ -206,6 +259,11 @@ async def main_async(args):
     # History compaction runs as a background task in production; it is not under test here and
     # would outlive the temporary database.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \
+            patch.object(config, "INTAKE_STORE_DIR", str(Path(tmp) / "intake")), \
+            patch.object(agent, "today_date", return_value=date.fromisoformat(spec["today"])), \
+            patch.object(db, "DB_PATH"), \
+            patch.multiple(workspace, NAS_FILESYSTEM=workspace.NAS_FILESYSTEM, CATALOG=workspace.CATALOG,
+                           mount_state=workspace.mount_state), \
             patch.object(main.feishu, "send_card_return_id", AsyncMock(return_value="eval-msg")), \
             patch.object(main.feishu, "update_message_card", update), \
             patch.object(main.feishu, "send_reply", send), \

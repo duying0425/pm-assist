@@ -386,9 +386,10 @@ def _migrate_dimension(conn):
 
 
 def _migrate_project_names(conn):
-    """将 facts/todos 中英文 project='yadi' 统一改为中文名 '雅迪'，幂等。"""
+    """统一台账和项目预设的雅迪项目名，幂等。"""
     conn.execute("UPDATE facts SET project='雅迪' WHERE project='yadi'")
     conn.execute("UPDATE todos SET project='雅迪' WHERE project='yadi'")
+    conn.execute("UPDATE assumptions SET scope_ref='雅迪' WHERE scope='project' AND scope_ref='yadi'")
 
 
 def _seed_initial_project(conn):
@@ -725,8 +726,29 @@ def list_org_units(type_: str | None = None, active_only: bool = True) -> list:
         clauses.append("type=?")
         params.append(type_)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    with get_conn() as conn:
-        return conn.execute(f"SELECT * FROM org_units {where} ORDER BY parent_id, id", params).fetchall()
+    with closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(f"SELECT * FROM org_units {where} ORDER BY parent_id, id", params)]
+
+
+def set_person_aliases(name: str, aliases: list[str]) -> int:
+    with closing(get_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("SELECT id, attributes FROM org_units WHERE type='person' AND active=1 AND name=?",
+                            (name,)).fetchall()
+        for row in rows:
+            attrs = org_attributes(row)
+            attrs["aliases"] = aliases
+            conn.execute("UPDATE org_units SET attributes=? WHERE id=?",
+                         (_json.dumps(attrs, ensure_ascii=False), row["id"]))
+        return len(rows)
+
+
+def org_attributes(row) -> dict:
+    try:
+        attrs = _json.loads(row["attributes"] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return attrs if isinstance(attrs, dict) else {}
 
 
 def upsert_person(open_id: str, name: str):
@@ -751,14 +773,20 @@ def upsert_person(open_id: str, name: str):
 def add_todo(title: str, body: str = "", priority: str = "medium", owner: str = "",
              due_date: str = "", project: str = "默认",
              source_fact_id: int | None = None, plan_id: int | None = None,
-             source: str = "manual") -> int:
-    with get_conn() as conn:
+             source: str = "manual", *, conn=None) -> int:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         cur = conn.execute(
             "INSERT INTO todos(title,body,priority,owner,due_date,project,source_fact_id,plan_id,source)"
             " VALUES(?,?,?,?,?,?,?,?,?)",
             (title, body, priority, owner, due_date, project, source_fact_id, plan_id, source),
         )
         return cur.lastrowid
+
+
+@contextmanager
+def _write_connection():
+    with closing(get_conn()) as conn, conn:
+        yield conn
 
 
 def get_todo(todo_id: int) -> dict | None:
@@ -953,8 +981,9 @@ def _ledger_filters(project, ids, status, owner, keyword, due_from, due_to, upda
         clauses.append("status=?")
         params.append(status)
     if owner:
-        clauses.append("owner LIKE ?")
-        params.append(f"%{owner}%")
+        names = [owner] if isinstance(owner, str) else sorted(owner)
+        clauses.append("(" + " OR ".join("owner LIKE ?" for _ in names) + ")")
+        params.extend(f"%{name}%" for name in names)
     for term in (keyword or "").split():
         clauses.append("(title LIKE ? OR body LIKE ?)")
         params.extend([f"%{term}%", f"%{term}%"])
@@ -974,7 +1003,7 @@ def _ledger_filters(project, ids, status, owner, keyword, due_from, due_to, upda
 
 
 def query_todos(project: str | None = None, *, ids: list[int] | None = None, status: str = "open",
-                owner: str = "", keyword: str = "", due_from: str = "", due_to: str = "",
+                owner: str | set[str] = "", keyword: str = "", due_from: str = "", due_to: str = "",
                 updated_from: str = "", updated_to: str = "", source_fact_id: int | None = None,
                 plan_id: int | None = None, sort: str = "priority", limit: int = 30) -> dict:
     clauses, params = _ledger_filters(project, ids, status, owner, keyword, due_from, due_to,
@@ -1005,7 +1034,7 @@ def query_todos(project: str | None = None, *, ids: list[int] | None = None, sta
 
 
 def query_facts(project: str | None = None, *, ids: list[int] | None = None, types: list[str] | None = None,
-                dimensions: list[str] | None = None, status: str = "active", owner: str = "", keyword: str = "",
+                dimensions: list[str] | None = None, status: str = "active", owner: str | set[str] = "", keyword: str = "",
                 due_from: str = "", due_to: str = "", updated_from: str = "", updated_to: str = "",
                 sort: str = "priority", limit: int = 30) -> dict:
     clauses, params = _ledger_filters(project, ids, status, owner, keyword, due_from, due_to,
@@ -1018,7 +1047,7 @@ def query_facts(project: str | None = None, *, ids: list[int] | None = None, typ
         clauses.append(f"dimension IN ({','.join('?' * len(dimensions))})")
         params.extend(dimensions)
     where = "WHERE " + " AND ".join(clauses)
-    with get_conn() as conn:
+    with closing(get_conn()) as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM facts {where}", params).fetchone()[0]
         rows = [dict(r) for r in conn.execute(
             f"SELECT * FROM facts {where} ORDER BY {_FACT_SORTS.get(sort, _FACT_SORTS['priority'])} LIMIT ?",
@@ -1594,8 +1623,8 @@ def list_chat_bindings() -> list:
 
 # ── 用户管理 CRUD ─────────────────────────────────────────
 
-def get_user(open_id: str) -> dict | None:
-    with get_conn() as conn:
+def get_user(open_id: str, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM users WHERE open_id=?", (open_id,)).fetchone()
     return dict(row) if row else None
 
@@ -1633,7 +1662,7 @@ def update_user(open_id: str, **kwargs):
         )
 
 
-def list_users(role: str | None = None, status: str | None = None) -> list:
+def list_users(role: str | None = None, status: str | None = None, *, project: str | None = None) -> list:
     clauses, params = [], []
     if role:
         clauses.append("role=?")
@@ -1641,8 +1670,11 @@ def list_users(role: str | None = None, status: str | None = None) -> list:
     if status:
         clauses.append("status=?")
         params.append(status)
+    if project is not None:
+        clauses.append("project=?")
+        params.append(project)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    with get_conn() as conn:
+    with closing(get_conn()) as conn:
         return [dict(r) for r in conn.execute(
             f"SELECT * FROM users {where} ORDER BY role, name", params
         ).fetchall()]
@@ -1660,24 +1692,6 @@ def get_user_conv_stats() -> dict[str, dict]:
             " GROUP BY uci.open_id"
         ).fetchall()
     return {r["open_id"]: {"chat_count": r["chat_count"], "msg_count": r["msg_count"]} for r in rows}
-
-
-def get_users_summary() -> str:
-    """返回用户列表摘要，供管理员 AI 上下文使用，以便 AI 回答"谁在哪个项目"。"""
-    _ROLE_ZH = {"super_admin": "管理员", "pm": "项目经理", "member": "成员"}
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT name, role, project, status FROM users WHERE status='active'"
-            " ORDER BY role, project, name"
-        ).fetchall()
-    if not rows:
-        return ""
-    lines = []
-    for r in rows:
-        role_zh = _ROLE_ZH.get(r["role"], r["role"])
-        proj = f"，项目：{r['project']}" if r["project"] else "，未绑定项目"
-        lines.append(f"- {r['name']}（{role_zh}{proj}）")
-    return "\n".join(lines)
 
 
 def delete_user(open_id: str):
@@ -1795,14 +1809,7 @@ def list_meeting_items(meeting_id: int, *, conn=None) -> list[dict]:
 
 def list_meetings_for_user(user: dict, date_from: str = "", date_to: str = "",
                            limit: int = 50) -> list[dict]:
-    predicate, params = access.visible_items_sql(user, "m")
-    clauses = [predicate, "m.status!='archived'"]
-    if date_from:
-        clauses.append("m.day>=?")
-        params.append(date_from)
-    if date_to:
-        clauses.append("m.day<=?")
-        params.append(date_to)
+    clauses, params = _meeting_lookup_filters(user, date_from, date_to, indexed=False)
     params.append(max(1, min(100, int(limit))))
     with closing(get_conn()) as conn:
         rows = conn.execute(
@@ -1822,8 +1829,10 @@ def can_view_meeting(user: dict, meeting_id: int) -> bool:
         return _select_meeting(conn, meeting_id, user or {}) is not None
 
 
-def _select_meeting(conn, meeting_id: int, visible_to: dict | None):
+def _select_meeting(conn, meeting_id: int, visible_to: dict | None, *, indexed: bool = False):
     predicate, params = access.visible_items_sql(visible_to, "m") if visible_to is not None else ("1", [])
+    if indexed:
+        predicate = f"({predicate}) AND m.status='active'"
     return conn.execute(
         f"SELECT m.* FROM meetings m WHERE m.id=? AND ({predicate})", [meeting_id, *params]
     ).fetchone()
@@ -1836,25 +1845,149 @@ def meeting_transaction(*, write: bool = False):
         yield conn
 
 
-def get_meeting_details(meeting_id: int, *, visible_to: dict | None = None, conn=None) -> dict | None:
+def get_meeting_details(meeting_id: int, *, visible_to: dict | None = None,
+                        indexed: bool = False, conn=None) -> dict | None:
     with nullcontext(conn) if conn is not None else meeting_transaction() as conn:
-        meeting = _meeting_row(_select_meeting(conn, meeting_id, visible_to))
+        meeting = _meeting_row(_select_meeting(conn, meeting_id, visible_to, indexed=indexed))
         if not meeting:
             return None
         sources = _meeting_sources(conn, meeting_id)
         items = _meeting_items(conn, meeting_id)
         row = conn.execute(
-            "SELECT COUNT(*) FROM meeting_lines WHERE source_id=?",
+            "SELECT COUNT(*), coalesce(SUM(length(text)), 0) FROM meeting_lines WHERE source_id=?",
             (meeting.get("transcript_source_id"),),
         ).fetchone()
     meeting["sources"] = sources
     meeting["items"] = items
+    meeting["transcript_chars"] = row[1]
     meeting["counts"] = {
         "decisions": sum(i["kind"] == "decision" for i in items),
         "actions": sum(i["kind"] == "action" for i in items),
         "transcript_lines": row[0],
     }
     return meeting
+
+
+def _matches_names(column: str, names: set[str], params: list) -> str:
+    params.extend(sorted(names))
+    return f"{column} COLLATE NOCASE IN ({','.join('?' for _ in names)})"
+
+
+def _meeting_lookup_filters(user, date_from, date_to, project="", *, indexed=True):
+    predicate, params = access.visible_items_sql(user, "m")
+    clauses = [predicate, "m.status='active'" if indexed else "m.status!='archived'"]
+    for column, op, value in (("day", ">=", date_from), ("day", "<=", date_to), ("project", "=", project)):
+        if value:
+            clauses.append(f"m.{column}{op}?")
+            params.append(value)
+    return clauses, params
+
+
+def _like_term(term: str) -> str:
+    return "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+
+def _line_terms(terms, params, alias="l"):
+    params.extend(_like_term(term) for term in terms)
+    return [f"{alias}.text LIKE ? ESCAPE '!'" for _ in terms]
+
+
+def search_meetings(conn, user: dict, *, date_from: str = "", date_to: str = "", project: str = "",
+                    category: str = "", terms: list[str], in_transcript: bool,
+                    owners: set[str], participants: set[str]) -> list[dict]:
+    clauses, params = _meeting_lookup_filters(user, date_from, date_to, project)
+    if category:
+        clauses.append("m.category=?")
+        params.append(category)
+    if owners:
+        owner = _matches_names("i.owner", owners, params)
+        clauses.append(f"EXISTS (SELECT 1 FROM meeting_items i WHERE i.meeting_id=m.id AND i.kind='action' AND {owner})")
+    if participants:
+        participant = _matches_names("json_extract(p.value, '$.name')", participants, params)
+        clauses.append(f"EXISTS (SELECT 1 FROM json_each(m.participants) p WHERE {participant})")
+    if terms:
+        metadata = []
+        for term in terms:
+            params.extend([_like_term(term)] * 3)
+            metadata.append("(m.title LIKE ? ESCAPE '!' OR m.summary LIKE ? ESCAPE '!' OR EXISTS "
+                            "(SELECT 1 FROM meeting_items i WHERE i.meeting_id=m.id AND i.text LIKE ? ESCAPE '!'))")
+        keyword = "(" + " AND ".join(metadata) + ")"
+        if in_transcript:
+            match = " AND ".join(_line_terms(terms, params))
+            keyword += (" OR EXISTS (SELECT 1 FROM meeting_sources s JOIN meeting_lines l ON l.source_id=s.id"
+                        f" WHERE s.meeting_id=m.id AND s.superseded_by IS NULL AND {match})")
+        clauses.append(f"({keyword})")
+    return [dict(row) for row in conn.execute(
+        f"SELECT m.id, m.title, m.day, m.transcript_source_id FROM meetings m"
+        f" WHERE {' AND '.join(clauses)} ORDER BY m.start DESC, m.id DESC",
+        params,
+    )]
+
+
+def meeting_transcript_hits(conn, meeting_id: int, preferred_source: int | None, terms: list[str]) -> list[dict]:
+    params = [meeting_id]
+    match = " AND ".join(_line_terms(terms, params))
+    rows = conn.execute(
+        "SELECT l.ts, l.name, l.speaker, l.text, l.source_id FROM meeting_lines l"
+        " JOIN meeting_sources s ON s.id=l.source_id"
+        f" WHERE s.meeting_id=? AND s.superseded_by IS NULL AND {match}"
+        " ORDER BY (s.id=?) DESC, s.id, l.seq",
+        [*params, preferred_source],
+    )
+    hits, seen = [], set()
+    for row in rows:
+        key = (row["ts"], row["name"] or row["speaker"], row["text"])
+        if key not in seen:
+            seen.add(key)
+            hits.append(dict(row))
+            if len(hits) == 5:
+                break
+    return hits
+
+
+def read_meeting_lines(conn, source_id: int, *, terms: list[str], speakers: set[str],
+                       from_time: int | None, to_time: int | None) -> list[dict]:
+    params = []
+    clauses = _line_terms(terms, params)
+    if speakers:
+        name = _matches_names("l.name", speakers, params)
+        speaker = _matches_names("l.speaker", speakers, params)
+        clauses.append(f"({name} OR {speaker})")
+    for op, value in ((">=", from_time), ("<=", to_time)):
+        if value is not None:
+            clauses.append(f"l.ts{op}?")
+            params.append(value)
+    match = " AND ".join(clauses) or "1"
+    if terms:
+        sql = ("WITH hits AS (SELECT seq FROM meeting_lines l WHERE l.source_id=?"
+               f" AND {match}) SELECT l.* FROM meeting_lines l WHERE l.source_id=?"
+               " AND EXISTS (SELECT 1 FROM hits h WHERE l.seq BETWEEN h.seq-2 AND h.seq+2) ORDER BY l.seq")
+        params = [source_id, *params, source_id]
+    else:
+        sql = f"SELECT l.* FROM meeting_lines l WHERE l.source_id=? AND {match} ORDER BY l.seq"
+        params = [source_id, *params]
+    return [dict(row) for row in conn.execute(sql, params)]
+
+
+def count_my_pending_meetings(conn, user: dict) -> int:
+    predicate, params = access.visible_items_sql(user, "m")
+    return conn.execute(
+        f"SELECT COUNT(*) FROM meetings m WHERE ({predicate}) AND m.status='unassigned' AND m.uploader=?",
+        [*params, user["open_id"]],
+    ).fetchone()[0]
+
+
+def get_visible_meeting_action(conn, user: dict, item_id: int) -> dict | None:
+    predicate, params = access.visible_items_sql(user, "m")
+    row = conn.execute(
+        "SELECT i.*, m.project, m.visibility FROM meeting_items i JOIN meetings m ON m.id=i.meeting_id"
+        f" WHERE i.id=? AND i.kind='action' AND m.status='active' AND ({predicate})", [item_id, *params],
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def set_meeting_action_todo(conn, item_id: int, todo_id: int) -> None:
+    conn.execute("UPDATE meeting_items SET todo_id=? WHERE id=?", (todo_id, item_id))
 
 
 def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "project",

@@ -20,6 +20,7 @@ import agent_work
 import db
 import feishu
 import intake
+import people
 import routing
 import workspace
 from intake_handlers import meetings
@@ -823,9 +824,10 @@ async def _handle_card_callback(body: dict) -> dict:
     chat_id = value.get("chat_id", "")
     log.info("card callback action=%s chat_id=%s", action, chat_id)
 
+    actor = feishu.card_operator(body)
     if action == "intake_assign":
-        return routing.handle_assign(value, feishu.card_operator(body))
-    refusal = _card_refusal(action, chat_id, feishu.card_operator(body))
+        return routing.handle_assign(value, actor)
+    refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
 
@@ -849,11 +851,11 @@ async def _handle_card_callback(body: dict) -> dict:
 
     # ── AI 建议确认卡片 ──
     if action == "suggestion_save_one":
-        return _card_suggestion_save_one(value, chat_id)
+        return _card_suggestion_save_one(value, chat_id, actor)
     if action == "suggestion_skip_one":
         return _card_suggestion_skip_one(value, chat_id)
     if action == "suggestion_save_all":
-        return _card_suggestion_save_all(value, chat_id)
+        return _card_suggestion_save_all(value, chat_id, actor)
     if action == "suggestion_skip_all":
         return _card_suggestion_skip_all(value, chat_id)
     if action == "suggestion_view_detail":
@@ -1349,7 +1351,7 @@ def _enrich_suggestions(items: list[dict], project: str | None) -> list[dict]:
     return enriched[:10]
 
 
-def _save_suggestion_item(item: dict) -> bool:
+def _save_suggestion_item(item: dict, actor: str = "") -> bool:
     """将一条 AI 建议写入数据库，返回是否成功。"""
     kind    = item.get("kind", "")
     project = item.get("project") or ""
@@ -1366,17 +1368,20 @@ def _save_suggestion_item(item: dict) -> bool:
                 project=project,
             )
         elif kind == "new_todo":
-            db.add_todo(
-                item.get("title", ""),
+            fields = dict(
+                title=item.get("title", ""),
                 body=item.get("body", ""),
                 priority=item.get("priority", "medium"),
                 owner=item.get("owner", ""),
                 due_date=item.get("due_date", ""),
-                project=project,
                 source_fact_id=item.get("source_fact_id"),
                 plan_id=item.get("plan_id"),
                 source="ai",
             )
+            if meeting_item_id := item.get("meeting_item_id"):
+                meetings.save_action_todo(actor, meeting_item_id, project=project, **fields)
+            else:
+                db.add_todo(project=project, **fields)
         elif kind == "new_schedule":
             agent_work.add_schedule(item)
         elif kind == "update_fact":
@@ -1422,7 +1427,7 @@ def _card_suggestions_update(chat_id: str) -> dict:
     return {"type": "raw", "data": feishu.build_ai_suggestions_card(items, chat_id)}
 
 
-def _card_suggestion_save_one(value: dict, chat_id: str) -> dict:
+def _card_suggestion_save_one(value: dict, chat_id: str, actor: str = "") -> dict:
     index = int(value.get("index", -1))
     items = db.get_pending_commands(chat_id)
     if index < 0 or index >= len(items):
@@ -1431,7 +1436,8 @@ def _card_suggestion_save_one(value: dict, chat_id: str) -> dict:
     if item.get("status") in ("saved", "skipped"):
         return {"toast": {"type": "info", "content": "已处理"},
                 "card": _card_suggestions_update(chat_id)}
-    _save_suggestion_item(item)
+    if not _save_suggestion_item(item, actor):
+        return {"toast": {"type": "error", "content": "保存失败，请确认权限或重新查询来源后再生成建议。"}}
     item["status"] = "saved"
     items[index] = item
     db.save_pending_commands(chat_id, items)
@@ -1459,18 +1465,21 @@ def _card_suggestion_skip_one(value: dict, chat_id: str) -> dict:
     }
 
 
-def _card_suggestion_save_all(value: dict, chat_id: str) -> dict:
+def _card_suggestion_save_all(value: dict, chat_id: str, actor: str = "") -> dict:
     items = db.get_pending_commands(chat_id)
-    n_saved = 0
-    for i, item in enumerate(items):
+    n_saved, n_failed = 0, 0
+    for item in items:
         if item.get("status") not in ("saved", "skipped"):
-            _save_suggestion_item(item)
-            item["status"] = "saved"
-            items[i] = item
-            n_saved += 1
+            if _save_suggestion_item(item, actor):
+                item["status"] = "saved"
+                n_saved += 1
+            else:
+                n_failed += 1
     db.save_pending_commands(chat_id, items)
+    toast = ({"type": "error", "content": f"已保存 {n_saved} 项，{n_failed} 项失败，请确认权限或重新查询来源。"}
+             if n_failed else {"type": "success", "content": f"已全部保存（{n_saved} 项）"})
     return {
-        "toast": {"type": "success", "content": f"已全部保存（{n_saved} 项）"},
+        "toast": toast,
         "card": {"type": "raw", "data": feishu.build_ai_suggestions_card(items, chat_id)},
     }
 
@@ -1505,9 +1514,10 @@ async def _handle_card_trigger(event: dict) -> dict:
         chat_id = value.get("chat_id", "")
         log.info("card trigger action=%s chat_id=%s", action, chat_id)
 
+        actor = feishu.card_operator(event)
         if action == "intake_assign":
-            return routing.handle_assign(value, feishu.card_operator(event))
-        refusal = _card_refusal(action, chat_id, feishu.card_operator(event))
+            return routing.handle_assign(value, actor)
+        refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal
 
@@ -1690,11 +1700,11 @@ async def _handle_card_trigger(event: dict) -> dict:
 
         # ── AI 建议确认卡片 ──
         if action == "suggestion_save_one":
-            return _card_suggestion_save_one(value, chat_id)
+            return _card_suggestion_save_one(value, chat_id, actor)
         if action == "suggestion_skip_one":
             return _card_suggestion_skip_one(value, chat_id)
         if action == "suggestion_save_all":
-            return _card_suggestion_save_all(value, chat_id)
+            return _card_suggestion_save_all(value, chat_id, actor)
         if action == "suggestion_skip_all":
             return _card_suggestion_skip_all(value, chat_id)
         if action == "suggestion_view_detail":
@@ -1979,12 +1989,19 @@ async def _handle_text_confirmation(chat_id: str, text: str) -> bool:
         db.clear_pending_todos(chat_id)
         saved_parts.append(f"待办 {len(todo_items)} 条")
 
-    saved_suggestions = [i for i in command_items if i.get("status") not in ("saved", "skipped")]
-    for item in saved_suggestions:
-        _save_suggestion_item(item)
-    if saved_suggestions:
+    pending = [item for item in command_items if item.get("status") not in ("saved", "skipped")]
+    n_saved = 0
+    for item in pending:
+        if not item.get("meeting_item_id") and _save_suggestion_item(item):
+            item["status"] = "saved"
+            n_saved += 1
+    remaining = [item for item in pending if item.get("status") != "saved"]
+    if remaining:
+        db.save_pending_commands(chat_id, command_items)
+    elif pending:
         db.clear_pending_commands(chat_id)
-        saved_parts.append(f"AI 建议 {len(saved_suggestions)} 项")
+    if n_saved:
+        saved_parts.append(f"AI 建议 {n_saved} 项")
 
     for item in merge_items:
         _apply_merge_item(item)
@@ -1998,7 +2015,11 @@ async def _handle_text_confirmation(chat_id: str, text: str) -> bool:
         db.clear_pending_actions(chat_id)
         saved_parts.append(f"处理建议 {len(action_items)} 项")
 
-    await feishu.send_reply(chat_id, "已确认：" + "、".join(saved_parts), FEISHU_APP_ID, FEISHU_APP_SECRET)
+    message = "已确认：" + "、".join(saved_parts) if saved_parts else ""
+    if remaining:
+        message = "\n".join(filter(None, [message, "剩余建议请在确认卡片上操作。"]))
+    message = message or "当前没有待确认项。"
+    await feishu.send_reply(chat_id, message, FEISHU_APP_ID, FEISHU_APP_SECRET)
     return True
 
 
@@ -2444,7 +2465,6 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
     """One user message → one agent loop → reply, history, confirmation and clarify cards."""
     user_role = user.get("role", "member")
     history, summary = agent.history_messages(chat_id, user, _history_limit())
-    users = db.get_users_summary() if user_role == "super_admin" else ""
 
     # 先发"思考中"卡片占位，拿到 message_id 以便后续原地更新进度和答复
     msg_id = ""
@@ -2460,7 +2480,7 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
         seconds = float(db.get_setting("agent_seconds", "180"))
         result = await asyncio.wait_for(ai_client.converse(
             history=history, user=user, role=user_role, chat_id=chat_id, chat_type=chat_type,
-            project=project, sender_info=_sender_info(user), summary=summary, users=users,
+            project=project, sender_info=_sender_info(user), summary=summary,
             progress=_thinking_updater(msg_id)), seconds + 30)
         reply = result.text
     except asyncio.TimeoutError:
@@ -2473,7 +2493,11 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
     # 兼容：模型仍可能在正文里写旧的 ===CLARIFY=== / ===SUGGESTIONS=== 块
     clarify_data = (result.clarify if result else None) or _extract_clarify(reply)
     clean_reply = _strip_clarify(reply)
-    suggestions = list(result.proposals) if result and result.proposals else (_extract_suggestions(clean_reply) or [])
+    if result and result.proposals:
+        suggestions = list(result.proposals)
+    else:
+        suggestions = [item for item in (_extract_suggestions(clean_reply) or [])
+                       if isinstance(item, dict) and "meeting_item_id" not in item]
     clean_reply = _strip_suggestions(clean_reply)
     suggestion_project = (result.proposal_project if result and result.proposals else None) or project
     staff = user_role in ("pm", "super_admin")
@@ -3193,7 +3217,7 @@ def _handle_admin(text: str, sender_open_id: str = "",
         return _handle_admin_assumption(admin_args)
 
     if cmd == "org":
-        return _handle_admin_org(admin_args)
+        return people.command(admin_args)
 
     if cmd == "user":
         return _handle_admin_user(admin_args)
@@ -3516,31 +3540,6 @@ def _handle_admin_assumption(args: list[str]) -> str:
     return _ADMIN_ASSUMPTION_HELP
 
 
-def _handle_admin_org(args: list[str]) -> str:
-    sub = args[0].lower() if args else ""
-
-    if sub == "list":
-        type_filter = args[1] if len(args) > 1 else None
-        rows = db.list_org_units(type_=type_filter)
-        if not rows:
-            return "暂无组织单元"
-        lines = []
-        for r in rows:
-            indent = "  " if r["parent_id"] else ""
-            lines.append(f"{indent}#{r['id']} [{r['type']}] {r['name']}")
-        return "\n".join(lines)
-
-    if sub == "add" and len(args) >= 3:
-        # /admin org add [type] [name] [parent_id?]
-        type_ = args[1]
-        name  = args[2]
-        parent_id = int(args[3]) if len(args) >= 4 else None
-        oid = db.add_org_unit(type_, name, parent_id=parent_id)
-        return f"✓ 已添加组织单元 #{oid} [{type_}] {name}"
-
-    return _ADMIN_ORG_HELP
-
-
 def _handle_admin_user(args: list[str]) -> str:
     sub = args[0].lower() if args else ""
 
@@ -3858,13 +3857,6 @@ _ADMIN_ASSUMPTION_HELP = (
     "- `/admin assumption archive [ID]` 归档预设\n"
     "- `/admin assumption delete [ID]` 删除预设"
 )
-_ADMIN_ORG_HELP = (
-    "**组织结构**\n\n"
-    "- `/admin org` 查看用法\n"
-    "- `/admin org list [类型]` 列出组织单元\n"
-    "- `/admin org add [类型] [名称] [父ID]` 新增组织单元，"
-    "类型可用 `company|dept|team|role|client_org`，父 ID 可省略"
-)
 _ADMIN_BLOCK_HELP = (
     "**旧版知识条目命令**\n\n"
     "- `/admin list` 列出条目\n"
@@ -3889,7 +3881,7 @@ def _admin_help() -> str:
     )
     return "\n\n".join((system, _ADMIN_USER_HELP, _ADMIN_PROJECT_HELP, _ADMIN_MEETING_HELP,
                         _ADMIN_FACT_HELP, _ADMIN_REVIEW_HELP, _ADMIN_ASSUMPTION_HELP,
-                        _ADMIN_ORG_HELP, _ADMIN_BLOCK_HELP))
+                        people.ORG_HELP, _ADMIN_BLOCK_HELP))
 
 
 def _help_text(role: str, status: str) -> str:
