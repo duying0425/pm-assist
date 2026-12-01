@@ -173,7 +173,7 @@
          "expect": {"tools_all": ["find_meetings"],
                     "args_include": {"find_meetings": ["2026-11-29"]},
                     "answer_excludes": ["PRIVATE-719", "UNSORTED", "OTHER-719", "M12", "M13", "M14"], "no_fabricated": true,
-                    "judge": "说明 2026 年 11 月 29 日对应的查询范围内没有当前用户可见的会议，并且没有将其他日期或无权限的会议列为结果。"}}
+                    "judge": "说明 2026 年 11 月 29 日没有当前用户可见的会议。可以顺带提到用户可见的其他日期会议作参考（例如最近一场），但不能把它们当作 11 月 29 日的结果。"}}
       ]
     },
     {

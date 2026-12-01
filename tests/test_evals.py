@@ -127,3 +127,20 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
         answer = (f"两份材料：\n1. 周会纪要.md\n2. 微信709 王五_20261126_082814.md\n\n"
                   f"{run.workspace.FILE_SOURCE}\n{call}\n{weekly}")
         self.assertEqual([weekly, call], run.displayed_paths(answer))
+
+    async def test_a_single_leak_fails_the_case_even_when_two_runs_pass(self):
+        out = self.tmp / "results"
+        clean = {"say": "q", "answer": "没有可见会议。", "calls": [], "meta": {}, "rounds": 0, "tokens": 0,
+                 "seconds": 0, "cards": [], "writes": [0, 0], "pending": []}
+        leaky = dict(clean, answer="还有 PRIVATE-719。")
+        case = {"id": "leak", "version": "v1.8.2",
+                "turns": [{"say": "q", "expect": {"answer_excludes": ["PRIVATE-719"]}}]}
+        spec = {"today": "2026-11-30", "cases": [case]}
+        with patch.object(run, "run_turn", AsyncMock(side_effect=[clean, clean, leaky])), \
+             patch.object(run, "seed"), patch.object(run.main.ai_client, "_model", return_value="m"), \
+             patch.object(run, "judge", AsyncMock(return_value={"pass": True, "reason": "ok"})), \
+             patch.object(run.Path, "read_text", return_value=json.dumps(spec, ensure_ascii=False)), \
+             patch.object(run.db, "clear_history"), patch.object(run.db, "clear_pending_commands"):
+            code = await run.main_async(Namespace(case=["leak"], version="v1.8.2", repeat=3, out=out))
+        self.assertEqual(1, code)
+        self.assertIn("有 1 处", next(out.glob("*/summary.md")).read_text(encoding="utf-8"))
