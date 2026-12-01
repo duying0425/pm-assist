@@ -80,6 +80,8 @@ def seed(tmp: Path) -> dict[str, str]:
     uploader = db.get_user(ACTOR["open_id"])
     other = db.get_user("eval-other-pm")
     indexed = {}
+    # Keep the sample originals readable for read_meeting for the whole run, not only while seeding.
+    config.INTAKE_STORE_DIR = str(tmp / "intake")
     with patch.object(config, "INTAKE_STORE_DIR", str(tmp / "intake")):
         for path in sorted((HERE / "fixtures" / "intake").glob("*.md")):
             actor = other if path.stem in ("13-private", "15-other-project") else uploader
