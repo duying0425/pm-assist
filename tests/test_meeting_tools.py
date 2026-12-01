@@ -96,20 +96,31 @@ class MeetingToolTests(IntakeTestCase):
         self.assertEqual((10, 12), (len(item["actions"]), item["actions_total"]))
 
     async def test_find_and_read_enforce_visibility_and_offer(self):
+        db.update_user("admin", project="719")
         mine = self.ingest(meeting_doc(token="mine", visibility="personal"))["meeting_id"]
         private = self.ingest(meeting_doc(token="private", visibility="personal"),
                               uploader_open_id="other-pm")["meeting_id"]
         pending = self.ingest(meeting_doc(token="pending", title="待分拣", project_hint=None))["meeting_id"]
+        own_project = self.ingest(meeting_doc(token="own-project", title="719 周会"))["meeting_id"]
+        admin_mine = self.ingest(meeting_doc(token="admin-mine", visibility="personal"),
+                                 uploader_open_id="admin")["meeting_id"]
+        admin_pending = self.ingest(meeting_doc(token="admin-pending", title="管理员待分拣", project_hint=None),
+                                    uploader_open_id="admin")["meeting_id"]
         other = self.ingest(meeting_doc(token="other", title="他项目周会", project_hint="other"),
                             uploader_open_id="other-pm")["meeting_id"]
         archived = self.ingest(meeting_doc(token="archived"))["meeting_id"]
         db.set_meeting_route(int(archived[1:]), project="719", status="archived", routed_by="test", reason="忽略")
-        for who, expected in (("pm", {mine}), ("admin", {other}), ("other-pm", {other, private})):
+        all_ids = {mine, private, pending, own_project, admin_mine, admin_pending, other, archived}
+        for who, expected in (("pm", {mine, own_project}), ("admin", {own_project, admin_mine}),
+                              ("other-pm", {other, private})):
             ctx = self.ctx(who)
             result = await self.call("find_meetings", ctx)
             self.assertEqual(expected, {row["id"] for row in result["items"]})
-            for forbidden in {mine, private, other, pending, archived} - expected:
+            for forbidden in all_ids - expected:
                 self.assertEqual("not_found", (await self.call("read_meeting", ctx, id=forbidden))["error"])
+        admin_list = meetings.command(db.get_user("admin"), "/meeting list")
+        self.assertIn("他项目周会", admin_list)
+        self.assertIn("719 周会", admin_list)
         for ctx in (self.ctx("member"), self.ctx("pm", "group"), self.ctx("admin", "group")):
             self.assertFalse({"find_meetings", "read_meeting"} & {t.name for t in agent.offered_tools(ctx)})
         sub = self.ctx()
@@ -171,8 +182,11 @@ class MeetingToolTests(IntakeTestCase):
         self.assertEqual("[00:00:09] 张三(S1)：" + content, "".join(parts))
 
     async def test_system_prompt_overview_source_and_fabricated_ref(self):
+        db.update_user("admin", project="719")
         meeting_id, _ = self.delivery()
         self.ingest(meeting_doc(token="pending", title="待分拣", project_hint=None))
+        self.ingest(meeting_doc(token="admin-pending", title="管理员待分拣", project_hint=None),
+                    uploader_open_id="admin")
         self.ingest(meeting_doc(token="other", title="他项目的会议", project_hint="other", start="2026-11-29"),
                     uploader_open_id="other-pm")
         ctx = self.ctx()
@@ -197,7 +211,8 @@ class MeetingToolTests(IntakeTestCase):
                                              chat_type=chat_type, project=user["project"], sender_info="")
                 prompt = api.await_args.kwargs["messages"][0]["content"]
                 if who == "admin":
-                    self.assertIn("近 14 天 2 场", prompt)
+                    self.assertIn(f"会议：近 14 天 1 场，最近一场为 11-28 719 样品交付周会（{meeting_id}）；本人待分拣 1 场", prompt)
+                    self.assertNotIn("他项目的会议", prompt)
                     self.assertNotIn("系统注册用户", prompt)
                     self.assertNotIn("王五", prompt)
                 else:

@@ -7,7 +7,7 @@
 - 公司：东软睿驰（Neusoft RuiChi），自动驾驶团队
 - 角色：PM，项目负责人，内部工具开发决策者
 - 技术背景：有服务器运维能力，了解基本开发概念，非专业开发者
-- 管理员：杜莹芳（`ou_d1ccad1071d7daf767337953ffeb317a`）、佟海鹏（open_id 待补充）
+- 管理员：杜莹芳（`ou_d1ccad1071d7daf767337953ffeb317a`，同时是 719 项目负责人）。佟海鹏是雅迪项目的 PM，不是管理员
 - 多管理员配置：在 `.env` 的 `ADMIN_OPEN_IDS` 中逗号分隔，如 `ou_xxx,ou_yyy`
 - 协作风格：直接给可运行代码；说"你决定"时直接选最优方案执行，无需再问
 
@@ -51,6 +51,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 
 ## Agent 运行结构
 - 入口：`main._agent_turn` → `ai_client.converse` → `agent.respond` → `agent.run_loop`。私聊、群聊、澄清卡回调、定时任务都走这里；后台任务和子代理走 `agent.run_task`（只读工具、独立上下文）。
+- 身份：模型循环里管理员按 PM 取数，唯一转换点是 `agent.Ctx.__post_init__` 调用 `access.agent_identity`。对话、续跑、定时任务和子代理用本人绑定项目；管理员用 `/workspace task|compare` 命令发起的后台任务用任务项目（`Ctx.scope_project`）。工具内重读用户走 `agent_tools._current_user`，历史回放 `agent.history_messages` 同样先转换。命令、卡片、Web 后台、收件分拣和洗盘/早报仍按真实角色，`access.py` 中的管理员分支服务这些入口。
 - `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`）、台账工具（`query_todos`、`query_facts`）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
 - 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。
 - 系统提示注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）。PM 和管理员私聊还会注入本人可见的近期会议概况（`meetings.overview`）。人员详情由 `query_people` 按需查。`agent_context=full` 可恢复整份台账注入。
@@ -326,7 +327,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 [摘要] 较早对话摘要（如有）
 ```
 
-成员用 `query_facts` 查里程碑、人员、相关方和知识，并可用 `query_people` 查公司组织结构和本人项目相关人员。PM 私聊可查本人项目会议和本人私人会议，管理员私聊可查所有项目会议和本人私人会议。群聊的人员工具限定在有权查看的绑定项目及公司组织结构。
+成员用 `query_facts` 查里程碑、人员、相关方和知识，并可用 `query_people` 查公司组织结构和本人项目相关人员。PM 私聊可查本人项目会议和本人私人会议；管理员在对话中与 PM 相同，跨项目查看只走 `/meeting` 等命令。群聊的人员工具限定在有权查看的绑定项目及公司组织结构。
 
 **AI 分解函数**：`decompose_risk(fact)` → 调用 AI 将 risk 条目拆解为 2-6 条可执行 todo（JSON 格式）
 
@@ -337,7 +338,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 ### 角色概览
 | 角色 | 来源 | 权限概述 |
 |------|------|---------|
-| `super_admin` | .env `ADMIN_OPEN_IDS` 自动注册，或管理员手动提升 | 全部功能 + /admin 系列 + AI 数据查询 |
+| `super_admin` | .env `ADMIN_OPEN_IDS` 自动注册，或管理员手动提升 | 全部命令 + /admin 系列 + Web 后台；AI 对话按本人项目的 PM 取数 |
 | `pm` | 用户申请，管理员审批 | 完整 PM 工作模式（风险/待办/知识库/AI 提取卡片） |
 | `member` | 用户申请，管理员审批 | 轻量 AI 对话（可查里程碑和组织信息；不注入 todos/risks，不触发提取卡片） |
 | `pending` / `unknown` | 已申请未审批 / 从未发消息 | 仅 /start /join /help /version |
@@ -346,7 +347,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 | 功能 | unknown/pending | member | pm | super_admin |
 |------|:-:|:-:|:-:|:-:|
 | /start /join /help /version | ✓ | ✓ | ✓ | ✓ |
-| @Bot AI 对话 | ✗ | ✓（轻量） | ✓（完整） | ✓（管理员） |
+| @Bot AI 对话 | ✗ | ✓（轻量） | ✓（完整） | ✓（同 PM，本人项目） |
 | /clear /leave | ✗ | ✓ | ✓ | ✓ |
 | /risk /todo /note | ✗ | ✗ | ✓ | ✓ |
 | AI 信息提取确认卡片 | ✗ | ✗ | ✓ | ✓ |
@@ -363,7 +364,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 ### AI 说话人注入
 每次对话在 system prompt 注入当前用户身份，例：
-- `管理员-杜莹芳（最高权限，可询问系统数据和数据库信息）`
+- `项目经理PM-杜莹芳（719项目，也是系统管理员，管理操作用 /admin 命令或 Web 后台）`（管理员按 PM 身份对话）
 - `项目经理PM-佟海鹏（雅迪项目）`
 - `项目成员-李浩（雅迪项目）`
 
@@ -486,7 +487,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 ## 权限与推送管理
 ```
-ADMIN_OPEN_IDS=ou_d1ccad1071d7daf767337953ffeb317a,ou_佟海鹏的open_id
+ADMIN_OPEN_IDS=ou_d1ccad1071d7daf767337953ffeb317a,ou_其他管理员的open_id
 NOTIFY_OPEN_IDS=ou_其他需要收日报的人（非管理员也可收）
 INGEST_KEYS=doubao:ou_上传人的open_id:高熵随机密钥
 INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake

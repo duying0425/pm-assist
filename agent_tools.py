@@ -33,19 +33,17 @@ def ensure_registered():
 # ── 谁能用（offer）和项目解析 ─────────────────────────────────────
 
 def _staff(ctx: Ctx):
-    return ctx.role in ("pm", "super_admin")
+    return ctx.role == "pm"
 
 
 def file_projects(ctx: Ctx) -> list[str]:
     """Projects whose bound directory the model may read for this user, in a private chat."""
     if "file_projects" not in ctx.cache:
         names = []
-        if _staff(ctx) and ctx.chat_type == "p2p":
-            saved = workspace.bindings()
-            for project in db.list_projects():
-                if not ctx.is_admin and project["name"] != ctx.user.get("project"):
-                    continue
-                binding = saved.get(project["id"])
+        if _staff(ctx) and ctx.chat_type == "p2p" and ctx.scope_project:
+            project = db.get_project_by_name(ctx.scope_project)
+            if project and project["active"]:
+                binding = workspace.bindings().get(project["id"])
                 if binding and binding["path"] and binding["model_read"]:
                     names.append(project["name"])
         ctx.cache["file_projects"] = names
@@ -68,8 +66,6 @@ def visible_projects(ctx: Ctx) -> list[str]:
     files = set(file_projects(ctx))
     if ctx.chat_type == "group":
         names = [ctx.project] if ctx.project else [p["name"] for p in db.list_projects()]
-    elif ctx.is_admin:
-        names = [p["name"] for p in db.list_projects()]
     else:
         names = [ctx.user.get("project") or ctx.project or ""]
     return [f"{n}（{'目录可读' if n in files else '无可读项目目录'}）" for n in names if n]
@@ -79,6 +75,9 @@ def _current_user(ctx: Ctx) -> dict:
     user = db.get_user(ctx.user.get("open_id", "")) or {}
     if not access.is_active_user(user):
         raise ToolError("no_permission", "当前用户已停用或未注册，不能查询项目数据。")
+    user = access.agent_identity(user, ctx.scope_project)
+    if (user["role"], user.get("project") or "") != (ctx.role, ctx.scope_project):
+        raise ToolError("no_permission", "当前用户的权限或项目已变更，请重新提问。")
     return user
 
 
@@ -95,8 +94,8 @@ def _people_offer(ctx: Ctx) -> bool:
         ctx.chat_type == "p2p" or bool(ctx.project and _bound_people_project(ctx) == ctx.project))
 
 
-def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False) -> str | None:
-    user = _current_user(ctx)
+def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False, user: dict | None = None) -> str | None:
+    user = _current_user(ctx) if user is None else user
     name = (name or "").strip()
     if files:
         options = file_projects(ctx)
@@ -106,7 +105,7 @@ def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False) -> str |
                 if not record:
                     raise ToolError("not_found", f"项目「{name}」不存在。", "可选项目：" + "、".join(options))
                 # Let the workspace layer give the precise reason (permission, unbound, model access).
-                workspace.scope_for(workspace.actor(user["open_id"]), name, for_model=True)
+                workspace.scope_for(user, name, for_model=True)
             return name
         default = ctx.project if ctx.project in options else None
         if default:
@@ -118,13 +117,6 @@ def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False) -> str |
         if name and name != ctx.project:
             raise ToolError("no_permission", f"群聊只能查询本群对应的项目「{ctx.project}」。")
         return ctx.project
-    if user["role"] == "super_admin":
-        if not name:
-            return ctx.project
-        record = db.get_project_by_name(name)
-        if not record or not record["active"]:
-            raise ToolError("not_found", f"项目「{name}」不存在或已停用。")
-        return name
     own = user.get("project") or ctx.project
     if name and name != own:
         raise ToolError("no_permission", f"无权访问项目「{name}」，当前用户的项目是「{own}」。")
@@ -132,8 +124,9 @@ def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False) -> str |
 
 
 def _scope(ctx: Ctx, args: dict):
-    project = resolve_project(ctx, args.get("project"), files=True)
-    scope = workspace.scope_for(workspace.actor(ctx.user["open_id"]), project, for_model=True)
+    user = _current_user(ctx)
+    project = resolve_project(ctx, args.get("project"), files=True, user=user)
+    scope = workspace.scope_for(user, project, for_model=True)
     ctx.projects_used.add(project)
     return project, scope
 
@@ -242,8 +235,8 @@ def search_text(args, ctx):
       "查看项目目录的绑定状态、模型读取开关和敏感排除规则。只在用户询问配置、权限或挂载状态时使用；找文件请用 find_files。",
       {"project": _PROJECT}, offer=lambda ctx: _staff(ctx) and ctx.chat_type == "p2p" and ctx.depth == 0)
 def workspace_status(args, ctx):
-    user = workspace.actor(ctx.user["open_id"])
-    project = resolve_project(ctx, args.get("project")) or user.get("project")
+    user = _current_user(ctx)
+    project = resolve_project(ctx, args.get("project"), user=user)
     record = workspace.project_for(user, project)
     binding = workspace.bindings().get(record["id"])
     if not binding:
@@ -253,11 +246,8 @@ def workspace_status(args, ctx):
         state = "可读"
     except workspace.WorkspaceError as exc:
         state = str(exc)
-    result = {"project": project, "bound": True, "state": state, "model_read": binding["model_read"],
-              "excludes": [*workspace.DEFAULT_EXCLUDES, *binding["excludes"]], "updated_at": binding["updated_at"]}
-    if ctx.is_admin:
-        result["directory"] = binding["path"]
-    return result
+    return {"project": project, "bound": True, "state": state, "model_read": binding["model_read"],
+            "excludes": [*workspace.DEFAULT_EXCLUDES, *binding["excludes"]], "updated_at": binding["updated_at"]}
 
 
 @tool("preview_edit",
@@ -344,7 +334,7 @@ def query_todos(args, ctx):
       limit=24000)
 def query_facts(args, ctx):
     user = _current_user(ctx)
-    project = resolve_project(ctx, args.get("project"))
+    project = resolve_project(ctx, args.get("project"), user=user)
     dimensions = [args["dimension"]] if args.get("dimension") else None
     types = [args["type"]] if args.get("type") else None
     allowed = access.fact_dimensions(user)
@@ -400,8 +390,11 @@ def query_facts(args, ctx):
        "limit": {"type": "integer", "description": "默认 10，最多 30"}},
       offer=_meeting_offer, limit=meetings.FIND_CHARS)
 def find_meetings(args, ctx):
+    user = _current_user(ctx)
+    if args.get("project", "").strip():
+        resolve_project(ctx, args["project"], user=user)
     try:
-        result = meetings.find(_current_user(ctx), **args)
+        result = meetings.find(user, **args)
     except ValueError as exc:
         raise ToolError("invalid_argument", str(exc)) from None
     for item in result["items"]:
@@ -447,7 +440,7 @@ def read_meeting(args, ctx):
 
 @tool("query_people",
       "查询系统注册用户、人员别名和所属团队，以及公司组织、团队、客户和项目相关方。"
-      "可用姓名、别名或团队查询。私聊管理员省略 project 时查全部项目，群聊只查本群绑定项目；公司组织结构通用。",
+      "可用姓名、别名或团队查询。私聊默认查本人项目，群聊按本群绑定项目查询，公司组织结构通用。",
       {"name": {"type": "string", "description": "姓名或别名"}, "team": {"type": "string"},
        "project": {"type": "string", "description": "项目名"},
        "limit": {"type": "integer", "description": "人员、团队和组织合计，默认 30，最多 100"}},
@@ -458,7 +451,7 @@ def query_people(args, ctx):
     if ctx.chat_type == "group" or project:
         if ctx.chat_type == "group" and (not ctx.project or _bound_people_project(ctx) != ctx.project):
             raise ToolError("no_permission", "群聊只能查询本群绑定项目的人员与相关方。")
-        project = resolve_project(ctx, project)
+        project = resolve_project(ctx, project, user=user)
     try:
         result = people.lookup(user, name=args.get("name"), team=args.get("team"), project=project,
                                limit=args.get("limit", 30))
@@ -662,14 +655,15 @@ def load_skill(args, ctx):
        "project": _PROJECT},
       required=("task",), offer=_main_files, limit=8000)
 async def delegate(args, ctx):
-    project = resolve_project(ctx, args.get("project"), files=True)
+    user = _current_user(ctx)
+    project = resolve_project(ctx, args.get("project"), files=True, user=user)
     seconds = min(120.0, ctx.remaining() - 20)
     if seconds < 30 or not ctx.llm:
         raise ToolError("budget_exceeded", "剩余时间不足以启动子任务。", "直接用 read_document 读取，或缩小范围。")
     create, model, max_tokens, timeout = ctx.llm
     task = args["task"] + ("\n相关文件：" + "、".join(args["paths"]) if args.get("paths") else "")
     started = time.monotonic()
-    report, sub = await agent.run_task(user=ctx.user, project=project, task=task, create=create, model=model,
+    report, sub = await agent.run_task(user=user, project=project, task=task, create=create, model=model,
                                        max_tokens=max_tokens, timeout=timeout, seconds=seconds,
                                        chat_id=ctx.chat_id, turn_id=ctx.turn_id)
     for key, value in sub.reads.items():
@@ -692,9 +686,9 @@ async def delegate(args, ctx):
       required=("paths", "question"), offer=_main_files, parallel=False, limit=2000)
 def start_background_task(args, ctx):
     import agent_work
-    project = resolve_project(ctx, args.get("project"), files=True)
-    message, job_id = agent_work.enqueue(workspace.actor(ctx.user["open_id"]), ctx.chat_id, project,
-                                         args["paths"], args["question"])
+    user = _current_user(ctx)
+    project = resolve_project(ctx, args.get("project"), files=True, user=user)
+    message, job_id = agent_work.enqueue(user, ctx.chat_id, project, args["paths"], args["question"])
     _trace(ctx, f"start_background_task → #{job_id}")
     return {"job_id": job_id, "message": message,
             "note": "任务完成后结果会自动发到这个私聊，用户也可发送 /workspace result 查看。"}

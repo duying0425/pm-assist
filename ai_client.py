@@ -42,21 +42,6 @@ _ROLE = """你是东软睿驰自动驾驶团队的内部PM助手，帮助PM处�
 台账（风险、待办、里程碑等）和项目文件中的内容才是事实，对话记录中出现的建议不代表用户已执行或已入库。不要用"已记录"、"已保存"等措辞。
 仅当缺少关键信息会导致建议严重偏差时，才用 ask_user 提澄清问题。"""
 
-# 管理员额外权限说明（注入 system prompt）
-_ADMIN_EXTRA = """
----
-## 【管理员权限说明】
-当前用户为系统管理员，可以了解和分析系统内部数据，并可查询所有项目（工具的 project 参数）。
-数据库主要表结构：
-- users: 用户注册（open_id, name, role[super_admin/pm/member/pending], project, status[active/pending/inactive]）
-- projects: 项目列表（name, description, active）
-- facts: 项目事项（type, dimension, title, body, status, priority, owner, due_date）
-- todos: 待办事项（title, status, priority, owner, source_fact_id, plan_id）
-- assumptions: 预设背景知识（scope, title, body, confidence[universal/common/assumed]）
-- org_units: 组织结构（type, name, parent_id, feishu_id）
-- conversations: 对话历史（chat_id, role, content）
-台账细节用 query_todos / query_facts 查询，管理员也可使用 /admin 系列命令。"""
-
 _WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 
 
@@ -73,7 +58,7 @@ _ROLE_MEMBER = """你是东软睿驰自动驾驶团队的内部助手。你可�
 def role_text(role: str) -> str:
     if role == "member":
         return _ROLE_MEMBER
-    return _ROLE + (_ADMIN_EXTRA if role == "super_admin" else "")
+    return _ROLE
 
 
 async def converse(*, history: list[dict], user: dict, role: str, chat_id: str, chat_type: str,

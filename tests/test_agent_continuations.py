@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import BackgroundTasks
 
-from support import ai_client, agent, bind, db, main, reply, setup_world, write
+from support import ai_client, agent, bind, db, main, reply, setup_world, tool_messages, write
 
 
 class ContinuationTests(unittest.IsolatedAsyncioTestCase):
@@ -160,6 +160,23 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         await jobs()
         self.assertEqual(2, self.model.await_count)
         self.assertIn("权限或资料范围已变化", str(self.messages[-1][1]))
+
+    async def test_admin_resumes_with_pm_permissions(self):
+        db.update_user("admin", project="719")
+        self.user = db.get_user("admin")
+        self.script_partial()
+        await self.first_turn()
+        saved, = self.rows()
+        permissions = json.loads(saved["context"])["permissions"]
+        self.assertEqual(("pm", "719"), (permissions["role"], permissions["project"]))
+        _, jobs = await self.click(actor="admin")
+        self.model.side_effect = [reply(calls=[("query_todos", {"project": "other"}), ("query_todos", {})]),
+                                  reply("只核对了 719 待办。")]
+        await jobs()
+        tools = tool_messages(self.model.await_args_list[-1].kwargs["messages"])
+        denied, own = tools["call-0-query_todos"], tools["call-1-query_todos"]
+        self.assertEqual("no_permission", denied["error"])
+        self.assertEqual(("719", 1), (own["project"], own["total"]))
 
     async def test_clear_after_claim_prevents_replaying_old_messages(self):
         self.script_partial()

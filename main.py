@@ -1938,8 +1938,8 @@ def _sender_info(user: dict) -> str:
     project = user.get("project", "")
     proj_tag = f"（{project}项目）" if project else ""
     if role == "super_admin":
-        proj_tag = f"，当前关注项目：{project}" if project else "，全局视图（未绑定项目）"
-        return f"管理员-{name}（最高权限，可询问系统数据和数据库信息{proj_tag}）"
+        label = f"{project}项目" if project else "未绑定项目"
+        return f"项目经理PM-{name}（{label}，也是系统管理员，管理操作用 /admin 命令或 Web 后台）"
     if role == "pm":
         return f"项目经理PM-{name}{proj_tag}"
     if role == "member":

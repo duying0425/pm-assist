@@ -20,6 +20,13 @@ def is_active_admin(user: dict | None) -> bool:
     return is_active_staff(user) and user["role"] == "super_admin"
 
 
+def agent_identity(user: dict, project: str | None = None) -> dict:
+    """Inside a model loop, an admin acts as a PM of their bound project or command task project."""
+    if user.get("role") == "super_admin":
+        return {**user, "role": "pm", "project": project or user.get("project") or ""}
+    return user
+
+
 MEMBER_DIMENSIONS = ("schedule", "stakeholder", "resource", "scope")
 
 

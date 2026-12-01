@@ -54,10 +54,11 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(team["hint"])
 
     async def test_project_and_role_scopes_in_private_and_group(self):
+        db.update_user("admin", project="719")
         for actor, names, organizations in (
-            ("admin", {"管理员", "李四", "杜莹芳", "王五", "目录独立人员"}, {"他项目客户", "公司目录客户"}),
-            ("pm", {"李四", "杜莹芳", "目录独立人员"}, {"公司目录客户"}),
-            ("member", {"李四", "杜莹芳", "目录独立人员"}, {"公司目录客户"}),
+            ("admin", {"管理员", "李四", "杜莹芳", "目录独立人员"}, {"公司目录客户"}),
+            ("pm", {"管理员", "李四", "杜莹芳", "目录独立人员"}, {"公司目录客户"}),
+            ("member", {"管理员", "李四", "杜莹芳", "目录独立人员"}, {"公司目录客户"}),
         ):
             result = await self.call(ctx=self.ctx(actor))
             self.assertEqual(names, {row["name"] for row in result["people"]})
@@ -71,7 +72,7 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
             ctx = self.ctx(actor, "group", "719")
             self.assertEqual("no_permission", (await self.call(ctx=ctx, project="other"))["error"])
             out = await self.call(ctx=ctx)
-            self.assertEqual({"李四", "杜莹芳", "目录独立人员"}, {row["name"] for row in out["people"]})
+            self.assertEqual({"管理员", "李四", "杜莹芳", "目录独立人员"}, {row["name"] for row in out["people"]})
         self.assertEqual("no_permission", (await self.call(ctx=self.ctx("other-pm", "group", "719")))["error"])
         db.upsert_user("inactive", name="停用", role="pm", project="719", status="inactive")
         self.assertEqual("unknown_tool", (await self.call(ctx=self.ctx("inactive")))["error"])

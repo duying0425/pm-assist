@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 from support import NAS, ai_client, bind, main, reply, setup_world, tool_messages, write
 import agent
+import agent_tools
 import agent_work
 import db
 import workspace
@@ -174,6 +175,90 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertEqual(risk["error"], "no_permission")
         self.assertEqual([i["id"] for i in schedule["items"]], [milestone])
 
+    def test_bound_admin_private_loop_has_pm_scope(self):
+        db.update_user("admin", project="719")
+        user = db.get_user("admin")
+        ctx = agent.Ctx(user=user, role=user["role"], project="719")
+        self.assertEqual(("pm", "719"), (ctx.role, ctx.user["project"]))
+        self.assertEqual(["719（目录可读）"], agent_tools.visible_projects(ctx))
+        self.assertEqual("super_admin", user["role"])
+        pm = db.get_user("pm")
+        pm_ctx = agent.Ctx(user=pm, role=pm["role"], project="other", scope_project="other")
+        self.assertIs(pm, pm_ctx.user)  # a PM cannot borrow a task project
+        self.assertEqual("719", pm_ctx.project)
+        calls = [(tool, {"project": "other"}) for tool in
+                 ("find_files", "query_todos", "find_meetings", "query_people")]
+        calls += [("workspace_status", {"project": "719"})]
+        _, api = self.ask([reply(calls=calls), reply("只能查 719。")], who="admin")
+        denied = list(tool_messages(api.await_args_list[1].kwargs["messages"]).values())
+        self.assertEqual(["no_permission"] * 4, [r["error"] for r in denied[:4]])
+        self.assertTrue(denied[4]["bound"])
+        self.assertNotIn("directory", denied[4])
+        prompt = api.await_args_list[0].kwargs["messages"][0]["content"]
+        self.assertIn("项目经理PM-管理员（719项目", prompt)
+        for forbidden in ("可查询所有项目", "数据库主要表结构", "最高权限", "全局视图"):
+            self.assertNotIn(forbidden, prompt)
+        people_tool = next(t["function"] for t in api.await_args_list[0].kwargs["tools"]
+                           if t["function"]["name"] == "query_people")
+        self.assertNotIn("全部项目", people_tool["description"])
+
+    def test_reloading_admin_on_tool_call_keeps_this_turns_scope(self):
+        db.update_user("admin", project="719")
+        write(self, "纪要.md", "719 项目纪要")
+
+        steps = iter([
+            ({"project": "other"}, reply(calls=[("read_document", {"path": "纪要.md"}),
+                                               ("query_todos", {"project": "other"})])),
+            ({"status": "inactive"}, reply(calls=[("query_people", {})])),
+            ({}, reply("查询结束。")),
+        ])
+
+        def model_reply(**kwargs):
+            changes, response = next(steps)
+            if changes:
+                db.update_user("admin", **changes)
+            return response
+
+        _, api = self.ask(model_reply, who="admin")
+        results = tool_messages(api.await_args_list[-1].kwargs["messages"])
+        self.assertEqual("719 项目纪要", results["call-0-read_document"]["text"])
+        self.assertEqual("no_permission", results["call-1-query_todos"]["error"])
+        self.assertEqual("no_permission", results["call-0-query_people"]["error"])
+
+    def test_admin_in_a_group_gets_what_a_pm_of_the_same_project_gets(self):
+        db.update_user("admin", project="719")
+        db.set_chat_binding("chat", "other")
+        db.add_fact("milestone", "他项目交付", "", project="other", due_date="2099-12-01")
+        db.add_todo("他项目待办", project="other")
+        seen = {}
+        for who in ("pm", "admin"):
+            _, api = self.ask([reply(calls=[("query_todos", {}), ("query_facts", {"project": "other"}),
+                                            ("query_todos", {"project": "719"})]),
+                               reply("答复")], who=who, chat_type="group", project="other")
+            prompt = api.await_args_list[0].kwargs["messages"][0]["content"]
+            seen[who] = (self.tools_offered(api), "他项目交付" in prompt,
+                         json.dumps(list(tool_messages(api.await_args_list[1].kwargs["messages"]).values()),
+                                    ensure_ascii=False, sort_keys=True))
+        self.assertEqual(seen["pm"], seen["admin"])
+        self.assertIn("no_permission", seen["admin"][2])  # the group binding still limits both to other
+
+    def test_unbound_admin_receives_only_default_ledger_context(self):
+        self.assertIsNone(main._resolve_project("chat", db.get_user("admin"), "p2p"))
+        db.add_fact("milestone", "默认项目里程碑", "", project="默认", due_date="2099-12-01")
+        db.add_fact("milestone", "他项目里程碑", "", project="other", due_date="2099-12-01")
+        db.add_todo("他项目待办正文", project="other")
+        db.set_setting("agent_context", "full")
+        result, api = self.ask([reply(calls=[("query_todos", {})]), reply("已查看默认项目。")],
+                               who="admin", project=None)
+        prompt = api.await_args_list[0].kwargs["messages"][0]["content"]
+        self.assertIn("未绑定项目", prompt)
+        self.assertIn("默认项目里程碑", prompt)
+        self.assertNotIn("他项目里程碑", prompt)
+        self.assertNotIn("他项目待办正文", prompt)
+        ledger, = tool_messages(api.await_args_list[1].kwargs["messages"]).values()
+        self.assertEqual(("默认", 0), (ledger["project"], ledger["total"]))
+        self.assertEqual("默认", result.project)
+
     def test_ledger_queries_filter_and_report_totals(self):
         a = db.add_todo("发测试报告", owner="杜莹芳", due_date="2026-11-27", project="719")
         b = db.add_todo("确认样品", owner="杜莹芳", due_date="2026-12-20", project="719")
@@ -217,12 +302,14 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertEqual(result.clarify, {"q": "哪个项目？", "opts": ["719", "other"]})
 
     def test_delegate_runs_a_fresh_read_only_subagent(self):
+        db.update_user("admin", project="719")
         write(self, "会议/1128.md", "# 周会\n决定样品延期。")
         result, api = self.ask([
             reply(calls=[("delegate", {"task": "总结 会议/1128.md 的决定"})]),
-            reply(calls=[("read_document", {"path": "会议/1128.md"})]),
+            reply(calls=[("read_document", {"path": "会议/1128.md"}), ("query_todos", {"project": "other"})]),
             reply("决定：样品延期（会议/1128.md）"),
             reply("周会决定样品延期。")],
+            who="admin",
             history=[{"role": "user", "content": "之前的问题"}, {"role": "assistant", "content": "之前的回答"},
                      {"role": "user", "content": "总结 1128 的会议"}])
         sub_first = api.await_args_list[1].kwargs
@@ -230,6 +317,8 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertNotIn("之前的回答", str(sub_first["messages"]))
         sub_tools = {t["function"]["name"] for t in sub_first["tools"]}
         self.assertFalse(sub_tools & {"delegate", "propose_ledger_changes", "ask_user", "start_background_task"})
+        denied = tool_messages(api.await_args_list[2].kwargs["messages"])["call-1-query_todos"]
+        self.assertEqual("no_permission", denied["error"])
         report = list(tool_messages(api.await_args_list[3].kwargs["messages"]).values())[0]
         self.assertIn("样品延期", report["report"])
         self.assertEqual(report["read"], ["会议/1128.md"])
@@ -325,6 +414,24 @@ class ConversationFlowTests(unittest.TestCase):
         db.update_user("pm", project="other")
         self.assertEqual(agent.history_messages("chat", db.get_user("pm"), 20)[0], [])
 
+    def test_admin_history_replays_only_own_project(self):
+        db.update_user("admin", project="719")
+        other_id = db.add_message("chat", "assistant", "他项目旧答复", project="other", trace="他项目工具轨迹")
+        db.save_conversation_summary("chat", "他项目旧摘要", other_id, ["other"], False, None)
+        db.add_message("chat", "assistant", "旧全量答复")
+        db.add_message("chat", "assistant", "本人项目旧答复", project="719")
+        db.set_setting("max_history", "3")
+        self.turn("继续讨论", [reply("新答复")], who="admin")
+        messages = self.api.await_args_list[0].kwargs["messages"]
+        # Rows without a project tag replay as before; only the other project's row and summary are dropped.
+        self.assertEqual(["旧全量答复\n\n本人项目旧答复", "继续讨论"], [m["content"] for m in messages[1:]])
+        self.assertNotIn("他项目旧摘要", messages[0]["content"])
+        db.set_setting("max_history", "10")
+        self.turn("继续讨论", [reply("新答复")], who="admin")
+        sent = str(self.api.await_args_list[0].kwargs["messages"])
+        self.assertNotIn("他项目旧答复", sent)
+        self.assertNotIn("他项目工具轨迹", sent)
+
     def test_late_reply_after_clear_is_not_written(self):
         def clear_then_answer(**kwargs):
             db.clear_history("chat")
@@ -344,6 +451,7 @@ class ConversationFlowTests(unittest.TestCase):
 
     def test_schedule_is_proposed_confirmed_and_fired_as_a_turn(self):
         from datetime import datetime
+        db.update_user("admin", project="719")
         rule = agent_work.parse_rule({"type": "weekly", "weekday": 5, "time": "17:00"})
         self.assertEqual(agent_work.next_run(rule, datetime(2026, 11, 30, 9, 0)), datetime(2026, 12, 4, 17, 0))
         self.assertEqual(agent_work.next_run(agent_work.parse_rule({"type": "workdays", "time": "09:00"}),
@@ -354,26 +462,31 @@ class ConversationFlowTests(unittest.TestCase):
         self.turn("每周五五点提醒我看本周到期的待办", [
             reply(calls=[("schedule_task", {"prompt": "列出本周到期的待办", "when": {"type": "weekly", "weekday": 5,
                                                                                  "time": "17:00"}})]),
-            reply("已生成定时任务建议，请在卡片上确认。")])
+            reply("已生成定时任务建议，请在卡片上确认。")], who="admin")
         with db.get_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_schedules").fetchone()[0], 0)
         pending = db.get_pending_commands("chat")
         self.assertEqual(pending[0]["kind"], "new_schedule")
         main._card_suggestion_save_one({"index": 0}, "chat")
-        self.assertIn("每周五 17:00", agent_work.remind_command("pm", "/remind list"))
+        self.assertIn("每周五 17:00", agent_work.remind_command("admin", "/remind list"))
         with db.get_conn() as conn:
             conn.execute("UPDATE agent_schedules SET next_run='2026-01-01 00:00'")
-        script = AsyncMock(side_effect=[reply(calls=[("query_todos", {"due_to": "2026-12-06"})]), reply("本周到期 0 条。")])
+        script = AsyncMock(side_effect=[reply(calls=[("query_todos", {"due_to": "2026-12-06"}),
+                                                     ("query_todos", {"project": "other"})]),
+                                        reply("本周到期 0 条。")])
         with patch.object(ai_client._client.chat.completions, "create", script), \
                 patch.object(ai_client, "compact_history", AsyncMock()):
             asyncio.run(main._run_due_schedules())
         rows = db.get_history_rows("chat", 10)
         self.assertTrue(rows[-2]["content"].startswith("〔定时任务 #1〕"))
         self.assertEqual(rows[-1]["content"], "本周到期 0 条。")
+        own, other = tool_messages(script.await_args_list[1].kwargs["messages"]).values()
+        self.assertEqual("719", own["project"])
+        self.assertEqual("no_permission", other["error"])
         with db.get_conn() as conn:
             self.assertGreater(conn.execute("SELECT next_run FROM agent_schedules").fetchone()[0], "2026-01-01 00:00")
-        self.assertIn("已取消", agent_work.remind_command("pm", "/remind cancel 1"))
-        self.assertIn("暂无", agent_work.remind_command("pm", "/remind list"))
+        self.assertIn("已取消", agent_work.remind_command("admin", "/remind cancel 1"))
+        self.assertIn("暂无", agent_work.remind_command("admin", "/remind list"))
         self.turn("每天提醒我", [reply("群里不能建定时任务。")], chat="group-chat", chat_type="group")
         offered = {t["function"]["name"] for t in self.api.await_args.kwargs["tools"]}
         self.assertNotIn("schedule_task", offered)
@@ -396,6 +509,56 @@ class BackgroundAndHistoryTests(unittest.TestCase):
     def setUp(self):
         setup_world(self)
         bind(self)
+
+    def test_admin_command_task_runs_as_pm_of_task_project(self):
+        db.update_user("admin", project="719")
+        directory = "/volume2/其他资料/other"
+        root = self.tmp / directory[1:]
+        root.mkdir(parents=True)
+        (root / "他项目.md").write_text("他项目文档", encoding="utf-8")
+        workspace.CATALOG.write_text(json.dumps({NAS: [], directory: []}), encoding="utf-8")
+        workspace.command("admin", f"/workspace bind other {directory}")
+        self.assertIn("他项目.md", workspace.command("admin", "/workspace ls other ."))
+        self.assertIn("已排队", workspace.command("admin", "/workspace task other 他项目.md | 核对", "chat"))
+        user = db.get_user("admin")
+        script = [reply(calls=[("read_document", {"path": "他项目.md"}),
+                               ("query_todos", {"project": "719"}),
+                               ("find_files", {"project": "719"})]), reply("完成核对。")]
+        api = AsyncMock(side_effect=script)
+        run = agent.run_task
+        contexts = []
+
+        async def capture_task(**kwargs):
+            text, ctx = await run(**kwargs)
+            contexts.append(ctx)
+            return text, ctx
+
+        with patch.object(agent, "run_task", side_effect=capture_task) as run_task, \
+                patch.object(ai_client._client.chat.completions, "create", api):
+            asyncio.run(agent_work.run_one())
+        self.assertEqual(user, run_task.call_args.kwargs["user"])
+        self.assertEqual("other", run_task.call_args.kwargs["project"])
+        ctx, = contexts
+        self.assertEqual(("pm", "other", "other"), (ctx.role, ctx.user["project"], ctx.project))
+        read, ledger, files = tool_messages(api.await_args_list[1].kwargs["messages"]).values()
+        self.assertEqual(("other", "他项目文档"), (read["project"], read["text"]))
+        self.assertEqual(["no_permission", "no_permission"], [ledger["error"], files["error"]])
+        self.assertIn("完成核对", workspace.command("admin", "/workspace result other 1", "chat"))
+
+        write(self, "本项目.md", "本项目文档")
+        calls = [("start_background_task", {"project": "other", "paths": ["他项目.md"], "question": "核对"}),
+                 ("start_background_task", {"paths": ["本项目.md"], "question": "核对"})]
+        api = AsyncMock(side_effect=[reply(calls=calls), reply("已提交本项目任务。")])
+        with patch.object(agent_work, "enqueue", wraps=agent_work.enqueue) as enqueue, \
+                patch.object(ai_client._client.chat.completions, "create", api):
+            asyncio.run(ai_client.converse(history=[{"role": "user", "content": "核对"}], user=user, role=user["role"],
+                                           chat_id="chat", chat_type="p2p", project="719", sender_info=""))
+        other, own = tool_messages(api.await_args_list[1].kwargs["messages"]).values()
+        self.assertEqual("no_permission", other["error"])
+        self.assertTrue(own["ok"])
+        enqueue.assert_called_once()
+        actor, _, project, *_ = enqueue.call_args.args
+        self.assertEqual(("pm", "719", "719"), (actor["role"], actor["project"], project))
 
     def test_background_job_is_pushed_and_survives_file_changes(self):
         write(self, "长文.md", "第一版内容")

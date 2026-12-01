@@ -114,10 +114,18 @@ class Ctx:
     prompt_tokens: int = 0
     llm: tuple | None = None                 # (create, model, max_tokens, timeout) for subagents
     cache: dict = field(default_factory=dict)
+    scope_project: str | None = None        # in: task project a command started the job for; after init: identity project
 
-    @property
-    def is_admin(self):
-        return self.role == "super_admin"
+    def __post_init__(self):
+        # The one place a model loop takes its identity: admin rights stay with commands, cards and the
+        # web backend, and here an admin is a PM of one project (access.agent_identity).
+        self.user = access.agent_identity(self.user, self.scope_project)
+        self.role = self.user.get("role", self.role)
+        self.scope_project = self.user.get("project") or ""
+        if self.role == "pm" and (self.chat_type == "p2p" or self.project is None):
+            # A PM's private chat is always their own project (main._resolve_project, incl. its 默认 fallback);
+            # setting it here also covers an unbound admin and callers that replay a saved project.
+            self.project = self.scope_project or access.GENERAL_PROJECT
 
     def remaining(self):
         return self.deadline - time.monotonic()
@@ -582,7 +590,7 @@ def load_skills() -> dict[str, dict]:
                     meta[key.strip()] = value.strip()
         name = meta.get("name") or path.stem
         skills[name] = {"name": name, "description": meta.get("description", ""), "body": body.strip(),
-                        "roles": [r.strip() for r in meta.get("roles", "pm,super_admin").split(",")]}
+                        "roles": [r.strip() for r in meta.get("roles", "pm").split(",")]}
     return skills
 
 
@@ -640,7 +648,7 @@ LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dict, overview: str,
                  projects: list[str], meeting_overview: str = "") -> str:
     sections = [role_text]
-    if ctx.role in ("pm", "super_admin"):
+    if ctx.role == "pm":
         sections.append(AGENT_RULES)
         sections.append(LEDGER_RULES)
     else:
@@ -654,7 +662,7 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
     if sender_info:
         sections.append(f"## 当前对话用户\n{sender_info}\n会话类型：{'私聊' if ctx.chat_type == 'p2p' else '群聊'}")
     if projects:
-        default = ctx.project or ("（未绑定，可查询全部项目）" if ctx.is_admin else "")
+        default = ctx.project or ""
         sections.append("## 可访问的项目\n" + "\n".join(f"- {p}" for p in projects) + f"\n默认项目：{default}")
     skills = [s for s in load_skills().values() if ctx.role in s["roles"]]
     if skills and "load_skill" in {t.name for t in offered_tools(ctx)}:
@@ -686,7 +694,7 @@ def can_see(user: dict, project: str, uses_files: bool) -> bool:
         record = db.get_project_by_name(name)
         if not record or not record["active"]:
             return False
-        if user.get("role") != "super_admin" and name != user.get("project"):
+        if name != user.get("project"):
             return False
         if uses_files and not (saved.get(record["id"]) or {}).get("model_read"):
             return False
@@ -694,6 +702,7 @@ def can_see(user: dict, project: str, uses_files: bool) -> bool:
 
 
 def history_messages(chat_id: str, user: dict, limit: int) -> tuple[list[dict], str]:
+    user = access.agent_identity(user)  # replay only what this user may see inside a model loop
     rows = db.get_history_rows(chat_id, limit)
     messages = []
     for row in rows:
@@ -897,11 +906,11 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         user = db.get_user(user.get("open_id", "")) or {}
         if not access.is_active_user(user):
             raise ContinuationUnavailable("当前账号已停用，无法继续查询。")
-        role = user["role"]
     budget = budget or Budget.from_settings()
     started = time.monotonic()
     ctx = Ctx(user=user, role=role, chat_id=chat_id, chat_type=chat_type, project=project,
               budget=budget, deadline=started + budget.seconds, progress=progress)
+    user, project = ctx.user, ctx.project
     permissions = access.continuation_scope(user, chat_id, chat_type)
     attempt = continuation["attempt"] if continuation else 0
     if continuation:
@@ -910,7 +919,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         dims = access.fact_dimensions(user)
         assumptions = db.get_assumptions_context(project)
         overview = db.get_context_overview(project, dims)
-        if db.get_setting("agent_context", "overview") == "full" and role != "member":
+        if db.get_setting("agent_context", "overview") == "full" and ctx.role != "member":
             # Rollback switch: the v1.7 style full ledger in the prompt, tools still available.
             context = db.get_full_context(project)
             overview = "\n\n".join(filter(None, [overview, context.get("risks", ""), context.get("schedule", ""),
@@ -969,8 +978,8 @@ async def run_task(*, user: dict, project: str, task: str, create, model: str, m
     budget = Budget.from_settings(rounds=SUBAGENT_ROUNDS + 2, seconds=seconds)
     ctx = Ctx(user=user, role=user.get("role", "pm"), chat_id=chat_id, chat_type="p2p", project=project,
               depth=depth, budget=budget, deadline=time.monotonic() + seconds,
-              allowed=set(agent_tools.READ_ONLY_TOOLS), turn_id=turn_id or uuid4().hex[:16])
-    system = (f"你是 PM 助手的子任务执行者，代表用户 {user.get('name') or ''} 只读地查阅项目「{project}」的文件和台账。\n"
+              allowed=set(agent_tools.READ_ONLY_TOOLS), turn_id=turn_id or uuid4().hex[:16], scope_project=project)
+    system = (f"你是 PM 助手的子任务执行者，代表用户 {ctx.user.get('name') or ''} 只读地查阅项目「{ctx.project}」的文件和台账。\n"
               f"今天是 {today_text()}。\n" + AGENT_RULES.split("\n", 1)[1].replace(
                   "- 写入只能通过 propose_ledger_changes 生成确认卡片，用户确认后才入库；不要说\"已记录\"\"已保存\"。", "") +
               "\n- 完成后用简洁中文报告结论和依据（文件路径、章节或时间戳、台账 ID），写明缺少的证据。不超过 1500 字。")
