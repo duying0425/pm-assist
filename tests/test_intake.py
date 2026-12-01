@@ -141,12 +141,12 @@ class IntakeTests(IntakeTestCase):
             "header": {"token": main.FEISHU_VERIFICATION_TOKEN, "event_type": "card.action.trigger"},
             "event": {
                 "operator": {"open_id": "pm", "user_id": "user", "union_id": "union", "tenant_key": "tenant"},
-                "action": {"value": {"action": "intake_assign", "kind": "meeting", "id": second_id, "target": "私人"}},
+                "action": {"value": {"action": "intake_assign", "kind": "meeting", "id": second_id, "target": "忽略"}},
                 "context": {"open_message_id": "om_new", "open_chat_id": "oc_chat"},
             },
         }).json()
         self.assertEqual("raw", new["card"]["type"])
-        self.assertEqual("personal", db.get_meeting(second_id)["visibility"])
+        self.assertEqual("archived", db.get_meeting(second_id)["status"])
 
     def test_card_operator_reads_both_callback_formats_and_nested_ids(self):
         for payload in (

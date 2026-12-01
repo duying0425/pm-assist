@@ -76,6 +76,27 @@ class RoutingTests(IntakeTestCase):
                 self.assertIn("模型未给出结果", route.reason)
                 self.assertEqual(routing.MODEL_ROUTING_MAX_TOKENS, _FakeClient.calls[0]["max_tokens"])
 
+    async def test_unrelated_material_goes_to_manual_sorting_with_model_reason(self):
+        _FakeClient.calls = []
+        answer = '{"project": "", "reason": "与工作无关的推销电话", "confidence": "high"}'
+        with patch("openai.AsyncOpenAI", lambda **kwargs: _FakeClient(_Response(answer, "stop"))):
+            route = await routing.classify_with_model(routing.RoutingInput(title="营销来电"), db.list_projects())
+        self.assertEqual(("", "manual", "与工作无关的推销电话"), (route.project, route.routed_by, route.reason))
+        self.assertEqual("unassigned", route.status)
+        system = _FakeClient.calls[0]["messages"][0]["content"]
+        self.assertIn("「默认」只收与工作有关", system)
+        self.assertIn("与工作无关的资料", system)
+
+    def test_private_is_no_longer_a_sorting_choice(self):
+        report = self.ingest(meeting_doc(token="no-private", title="无项目会议", project_hint=None))
+        meeting_id = int(report["meeting_id"][1:])
+        refused = routing.handle_assign({"kind": "meeting", "id": meeting_id, "target": "私人"}, "pm")
+        self.assertEqual({"toast"}, set(refused))
+        self.assertIn("不能归入「私人」", refused["toast"]["content"])
+        self.assertEqual(("unassigned", "project"), (
+            db.get_meeting(meeting_id)["status"], db.get_meeting(meeting_id)["visibility"],
+        ))
+
     async def test_admins_decide_only_when_uploader_cannot(self):
         report = self.ingest(meeting_doc(token="fallback", title="无项目会议", project_hint=None))
         meeting_id = int(report["meeting_id"][1:])
@@ -172,12 +193,12 @@ class RoutingTests(IntakeTestCase):
         result = await intake.finish_sorting("meeting", int(low["meeting_id"][1:]))
         self.assertEqual("unassigned", result["status"])
         self.assertEqual("manual", db.get_meeting(int(low["meeting_id"][1:]))["routed_by"])
-        # Only the uploader decides, and only their own project, 默认, 私人 and 忽略 are offered.
+        # Only the uploader decides, and only their own project, 默认 and 忽略 are offered.
         self.assertEqual(["pm"], [call.args[0] for call in send.await_args_list])
         sent_card = send.await_args_list[0].args[1]
         self.assertEqual("会议待分拣", sent_card["header"]["title"]["content"])
         targets = [button["value"]["target"] for button in _buttons(sent_card)]
-        self.assertEqual(["719", "默认", "私人", "忽略"], targets)
+        self.assertEqual(["719", "默认", "忽略"], targets)
 
 
     async def test_receipt_is_updated_in_place_with_model_result(self):
@@ -201,7 +222,7 @@ class RoutingTests(IntakeTestCase):
             updated["header"]["title"]["content"], updated["header"]["template"],
         ))
         text = _text(updated)
-        for expected in ("**项目**  719", "模型高把握分拣：摘要与项目描述一致", f"/meeting move M{meeting_id} 项目名|私人"):
+        for expected in ("**项目**  719", "模型高把握分拣：摘要与项目描述一致", f"/meeting move M{meeting_id} 项目名"):
             self.assertIn(expected, text)
         self.assertNotIn(intake.SORTING_IN_PROGRESS, text)
         self.dm_send.assert_not_called()
@@ -294,7 +315,7 @@ class RoutingTests(IntakeTestCase):
         before = db.get_meeting(meeting_id)
         cases = (
             (meeting_id, "719", "other-pm", "无权限"),
-            (meeting_id, "other", "pm", "不能归入项目"),
+            (meeting_id, "other", "pm", "不能归入「other」"),
             (meeting_id, "719", "admin", "无权限"),
             ("no-id", "719", "pm", "编号无效"),
             (999, "719", "admin", "不存在"),

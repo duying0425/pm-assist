@@ -441,10 +441,10 @@ def build_intake_sorting_card(item: dict, kind: str, projects: list[dict], reaso
         f"**参与方单位**  {'、'.join(orgs) if orgs else '（未填写）'}",
         f"**摘要片段**\n{summary}",
         f"**分拣理由**\n{reason or item['routing'].get('reason') or '规则和模型均未能确定项目'}",
-        "「私人」：只有上传人可见，适合与工作无关的个人资料。「忽略」：直接丢弃，不出现在列表和检索中。",
+        "「忽略」：与工作无关的资料直接丢弃，不出现在列表和检索中，原件仍保留。",
     ]
     elements: list[dict] = [_md("\n\n".join(details)), {"tag": "hr"}]
-    choices = [(project["name"], "primary") for project in projects] + [("私人", ""), ("忽略", "danger")]
+    choices = [(project["name"], "primary") for project in projects] + [("忽略", "danger")]
     buttons = [{
         "tag": "button", "text": {"tag": "plain_text", "content": target},
         "value": {"action": "intake_assign", "kind": kind, "id": item["id"], "target": target},

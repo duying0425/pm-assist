@@ -264,7 +264,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **统一收件与会议接入**：
 - `meetings.parse(text)` → 解析校验不读取台账和飞书配置；空值如实进 `missing`，正文坏行保守登记并给章节/行号告警。
 - `intake.receive(...)` → 读取 YAML 的 `schema`，交给注册的处理器。会议处理器调用规则分拣，托管原件后登记来源、去重合并并重算索引。`project` 按上传人权限校验，已完成分拣的关联会议保留原归属，私人会议按上传人隔离。并入时若已有有效原件无法读取或校验失败，本次入库回滚并清理新原件。
-- `routing.classify_with_model(input, projects)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。处理器写回时校验资料仍待分拣。
+- `routing.classify_with_model(input, projects)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。提示要求「默认」只收与工作有关的资料，与工作无关的返回空项目转人工。处理器写回时校验资料仍待分拣。
 - `meetings.reindex()` → 依据原件重建卡片、条目和逐字稿行，保留分拣历史和匹配条目的 `todo_id`。有效原件无法读取或校验失败时，保留该会议的现有索引并报告会议编号、来源编号和原因。
 - `meetings.card(id)` → 会议详情、回执和待分拣卡共用的序列化数据。`find` 用精简卡片，`read` 按章节读取并支持分页。通用报告返回 `item_id`，会议同时返回相同的 `meeting_id`。
 - `access.check_project / access.visible_items_sql` → 统一显式项目权限和资料查询范围。
@@ -553,7 +553,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today)` | 定时09:00 / `/review run` / `/status run` |
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
 | 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型分好附 `move_hint` 改正命令，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
-| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目、「默认」、私人、忽略；上传人不可用时发全部管理员 |
+| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目、「默认」、忽略（模型判断与工作无关的资料也转到这里）；上传人不可用时发全部管理员 |
 | 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
 
 **卡片交互 action 汇总**：
@@ -574,7 +574,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_fact_detail` | 原地更新为卡片7 |
 | `clarify_option` | 原地占位 + 异步 `_clarify_and_respond` |
 | `agent_continue` / `agent_decline` | `value` 带 `continuation_id`。提问人同意后卡片回执，后台续跑并在原会话发送新消息。拒绝后原卡更新为已结束。越权、过期、重复点击只回 toast |
-| `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目、「默认」、私人或忽略；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
+| `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目、「默认」或忽略（v1.8.2 补丁起不再接受「私人」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2分组**（kind/type 决定所在分组，无内容的组不显示）：
 - ⚠️ 风险/问题：`kind=new_fact`，type∈{risk,issue,blocker,dependency}

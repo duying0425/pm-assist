@@ -683,7 +683,7 @@ def card(meeting_id: int, *, visible_to: dict | None = None, conn=None, indexed:
         routing={"routed_by": detail["routed_by"], "reason": detail["routing_reason"]},
         count_text=f"决议 {counts['decisions']} / 行动项 {counts['actions']} / 逐字稿 {counts['transcript_lines']} 行",
         warning_hint="，请用 /meeting show 查看",
-        move_hint=f"/meeting move M{meeting_id} 项目名|私人",
+        move_hint=f"/meeting move M{meeting_id} 项目名",
     )
     if not compact:
         return detail
