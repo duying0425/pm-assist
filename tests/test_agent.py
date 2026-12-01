@@ -4,6 +4,7 @@ These verify the loop and its boundaries (every call answered, permissions, budg
 history), not answer quality. Answer quality is measured by replaying `evals/` with the real model.
 """
 import asyncio
+from datetime import datetime
 import json
 import os
 import time
@@ -16,6 +17,11 @@ import agent_tools
 import agent_work
 import db
 import workspace
+
+
+def sent_time_prefix(created_at: str) -> str:
+    beijing_time = datetime.fromisoformat(created_at).astimezone(workspace.SHANGHAI)
+    return f"〔发送时间 {beijing_time:%Y-%m-%d %H:%M}〕\n"
 
 
 class AgentHarnessTests(unittest.TestCase):
@@ -414,6 +420,38 @@ class ConversationFlowTests(unittest.TestCase):
         db.update_user("pm", project="other")
         self.assertEqual(agent.history_messages("chat", db.get_user("pm"), 20)[0], [])
 
+    def test_history_replays_each_user_send_time_before_merging(self):
+        first_time = "2026-12-01 17:14:30"
+        second_time = "2026-12-01 17:16:45"
+        answer = db.add_message("chat", "assistant", "旧答复", project="719")
+        first = db.add_message("chat", "user", "先问一个问题", project="719")
+        second = db.add_message("chat", "user", "再补充一句", project="719")
+        with db.get_conn() as conn:
+            conn.executemany("UPDATE conversations SET created_at=? WHERE id=?", [
+                ("2026-12-01 13:42:00", answer), (first_time, first), (second_time, second),
+            ])
+
+        history, _ = agent.history_messages("chat", db.get_user("pm"), 20)
+        expected_user_content = (
+            f"{sent_time_prefix(first_time)}先问一个问题\n\n"
+            f"{sent_time_prefix(second_time)}再补充一句"
+        )
+        self.assertEqual(history, [
+            {"role": "assistant", "content": "旧答复"},
+            {"role": "user", "content": expected_user_content},
+        ])
+        self.assertEqual([row["content"] for row in db.get_history_rows("chat", 20)],
+                         ["旧答复", "先问一个问题", "再补充一句"])
+
+    def test_history_replays_plain_user_content_when_send_time_is_unusable(self):
+        question = db.add_message("chat", "user", "问题", project="719")
+        for created_at in ("", "无效时间"):
+            with self.subTest(created_at=created_at):
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE conversations SET created_at=? WHERE id=?", (created_at, question))
+                history, _ = agent.history_messages("chat", db.get_user("pm"), 20)
+                self.assertEqual(history, [{"role": "user", "content": "问题"}])
+
     def test_admin_history_replays_only_own_project(self):
         db.update_user("admin", project="719")
         other_id = db.add_message("chat", "assistant", "他项目旧答复", project="other", trace="他项目工具轨迹")
@@ -423,8 +461,12 @@ class ConversationFlowTests(unittest.TestCase):
         db.set_setting("max_history", "3")
         self.turn("继续讨论", [reply("新答复")], who="admin")
         messages = self.api.await_args_list[0].kwargs["messages"]
+        question = db.get_history_rows("chat", 2)[0]
         # Rows without a project tag replay as before; only the other project's row and summary are dropped.
-        self.assertEqual(["旧全量答复\n\n本人项目旧答复", "继续讨论"], [m["content"] for m in messages[1:]])
+        self.assertEqual(messages[1:], [
+            {"role": "assistant", "content": "旧全量答复\n\n本人项目旧答复"},
+            {"role": "user", "content": sent_time_prefix(question["created_at"]) + "继续讨论"},
+        ])
         self.assertNotIn("他项目旧摘要", messages[0]["content"])
         db.set_setting("max_history", "10")
         self.turn("继续讨论", [reply("新答复")], who="admin")

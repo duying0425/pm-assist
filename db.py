@@ -461,7 +461,7 @@ def add_message(chat_id: str, role: str, content: str, *, project: str = "",
 def get_history_rows(chat_id: str, limit: int) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, role, content, project, uses_files, trace FROM conversations"
+            "SELECT id, role, content, project, uses_files, trace, created_at FROM conversations"
             " WHERE chat_id=? ORDER BY id DESC LIMIT ?", (chat_id, limit),
         ).fetchall()
     return [dict(r) for r in reversed(rows)]

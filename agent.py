@@ -701,6 +701,16 @@ def can_see(user: dict, project: str, uses_files: bool) -> bool:
     return True
 
 
+def _sent_at(created_at: str | None) -> str:
+    try:
+        local_time = datetime.strptime(created_at or "", "%Y-%m-%d %H:%M:%S")
+        # SQLite stores the process's local wall time without an offset.
+        beijing_time = local_time.astimezone(workspace.SHANGHAI)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+    return f"{beijing_time:%Y-%m-%d %H:%M}"
+
+
 def history_messages(chat_id: str, user: dict, limit: int) -> tuple[list[dict], str]:
     user = access.agent_identity(user)  # replay only what this user may see inside a model loop
     rows = db.get_history_rows(chat_id, limit)
@@ -709,7 +719,11 @@ def history_messages(chat_id: str, user: dict, limit: int) -> tuple[list[dict], 
         if not can_see(user, row["project"], row["uses_files"]):
             continue
         content = row["content"]
-        if row["role"] == "assistant" and row["trace"]:
+        if row["role"] == "user":
+            sent_at = _sent_at(row.get("created_at"))
+            if sent_at:
+                content = f"〔发送时间 {sent_at}〕\n{content}"
+        elif row["role"] == "assistant" and row["trace"]:
             content += f"\n\n{NOTE_MARK}\n{row['trace']}"
         if messages and messages[-1]["role"] == row["role"]:
             # Some providers reject successive messages of one role (filtered rows, unanswered questions).
