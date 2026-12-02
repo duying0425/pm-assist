@@ -85,22 +85,32 @@ def continuation_scope(user: dict, chat_id: str, chat_type: str) -> dict:
 
     bound = db.get_chat_binding(chat_id) if chat_type == "group" else None
     project = user.get("project") or ""
-    active = [p for p in db.list_projects() if is_active_admin(user) or p["name"] in (project, bound, GENERAL_PROJECT)]
+    active = [p for p in db.list_projects() if is_active_admin(user) or p["name"] in (project, bound)]
     saved = workspace.bindings() if offers_meeting_tools(user, chat_type) else {}
     files = {p["name"]: saved[p["id"]] for p in active if p["id"] in saved and can_use_project(user, p["name"])}
     return {"role": user.get("role"), "project": project, "binding": bound,
             "active": sorted(p["name"] for p in active), "files": files}
 
 
-GENERAL_PROJECT = "默认"
+UNBOUND_PROJECT = "默认"
+"""Where a non-admin without a bound project resolves to (main._resolve_project, agent.Ctx).
+
+The project row is closed and holds no data (closed 2026-12-02 after it had become a shared
+bucket). Project tools and project commands answer "bind a project first" for it instead of
+querying, and it is never offered for sorting or reopened, so the name only marks "no project".
+"""
+
+
+def is_unbound(project: str | None) -> bool:
+    return project == UNBOUND_PROJECT
 
 
 def intake_projects(uploader: dict | None, *, conn=None) -> list[str]:
     """Projects an uploader's materials may be sorted into by rules, the model or a sorting card.
 
-    Only the uploader's own bound project plus the general project 默认, so nothing lands in
-    another PM's project unless someone moves it deliberately (/meeting move). An admin
-    without a bound project may use every active project, matching main._resolve_project.
+    Only the uploader's own bound project, so nothing lands in another PM's project unless
+    someone moves it deliberately (/meeting move). An admin without a bound project may use
+    every active project, matching main._resolve_project.
     """
     import db
 
@@ -110,7 +120,7 @@ def intake_projects(uploader: dict | None, *, conn=None) -> list[str]:
     own = uploader.get("project") or ""
     if not own and is_active_admin(uploader):
         return active
-    return sorted((name for name in active if name in (own, GENERAL_PROJECT)), key=lambda name: name != own)
+    return [name for name in active if name == own]
 
 
 def visible_items_sql(user: dict, alias: str) -> tuple[str, list]:

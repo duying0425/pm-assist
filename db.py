@@ -320,12 +320,11 @@ def init_db():
             conn.execute("ALTER TABLE facts ADD COLUMN dimension TEXT NOT NULL DEFAULT ''")
         except Exception:
             pass
-        # upgrade: add updated_at to projects if coming from old schema
-        try:
-            conn.execute("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))")
-        except Exception:
-            pass
         project_columns = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
+        if "updated_at" not in project_columns:
+            # SQLite rejects ADD COLUMN with an expression default, so add a constant one and backfill.
+            conn.execute("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE projects SET updated_at=created_at")
         if "aliases" not in project_columns:
             conn.execute("ALTER TABLE projects ADD COLUMN aliases TEXT NOT NULL DEFAULT ''")
         meeting_columns = {r["name"] for r in conn.execute("PRAGMA table_info(meetings)")}
@@ -401,12 +400,15 @@ def _migrate_project_names(conn):
 
 
 def _seed_initial_project(conn):
-    """确保系统预置项目存在，幂等。"""
+    """确保系统预置项目存在，幂等。
+
+    「默认」是未绑定用户的保留名（access.UNBOUND_PROJECT），只占住名称，建成关闭状态、不存数据。
+    """
     existing = {r[0] for r in conn.execute("SELECT name FROM projects").fetchall()}
     if "默认" not in existing:
         conn.execute(
-            "INSERT INTO projects(name, description, created_by) VALUES(?,?,?)",
-            ("默认", "系统默认项目", "system"),
+            "INSERT INTO projects(name, description, created_by, active) VALUES(?,?,?,0)",
+            ("默认", "未绑定用户的保留项目（已关闭）", "system"),
         )
     if "雅迪" not in existing:
         conn.execute(
@@ -1792,7 +1794,8 @@ def get_project(project_id: int) -> dict | None:
 def add_project(name: str, description: str = "", created_by: str = "") -> int:
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO projects(name, description, created_by) VALUES(?,?,?)",
+            "INSERT INTO projects(name, description, created_by, updated_at)"
+            " VALUES(?,?,?,datetime('now','localtime'))",
             (name, description, created_by),
         )
         return cur.lastrowid

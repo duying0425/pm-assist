@@ -50,12 +50,13 @@ class _FakeClient:
 
 
 class RoutingTests(IntakeTestCase):
-    def test_sorting_scope_is_own_project_plus_general(self):
+    def test_sorting_scope_is_own_project_only(self):
         pm, admin = db.get_user("pm"), db.get_user("admin")
-        self.assertEqual(["719", "默认"], routing.access.intake_projects(pm))
+        self.assertEqual(["719"], routing.access.intake_projects(pm))
         self.assertEqual({p["name"] for p in db.list_projects()}, set(routing.access.intake_projects(admin)))
+        self.assertNotIn("默认", routing.access.intake_projects(admin))  # the reserved unbound project is closed
         db.update_user("admin", project="719")
-        self.assertEqual(["719", "默认"], routing.access.intake_projects(db.get_user("admin")))
+        self.assertEqual(["719"], routing.access.intake_projects(db.get_user("admin")))
         self.assertEqual([], routing.access.intake_projects(db.get_user("member")))
 
     async def test_model_only_sees_uploaders_projects_and_skips_without_them(self):
@@ -63,7 +64,7 @@ class RoutingTests(IntakeTestCase):
         model = AsyncMock(return_value={"project": "other", "reason": "像 other", "confidence": "high"})
         result = await routing.sort_with_model("meeting", int(report["meeting_id"][1:]), model_call=model)
         payload = model.await_args.args[0]
-        self.assertEqual(["719", "默认"], [p["name"] for p in payload["projects"]])
+        self.assertEqual(["719"], [p["name"] for p in payload["projects"]])
         self.assertEqual("unassigned", result["status"])
 
     async def test_empty_or_cut_off_model_answer_has_a_clear_reason(self):
@@ -84,8 +85,9 @@ class RoutingTests(IntakeTestCase):
         self.assertEqual(("", "manual", "与工作无关的推销电话"), (route.project, route.routed_by, route.reason))
         self.assertEqual("unassigned", route.status)
         system = _FakeClient.calls[0]["messages"][0]["content"]
-        self.assertIn("「默认」只收与工作有关", system)
+        self.assertIn("资料不属于给出的任何项目时不要硬选", system)
         self.assertIn("与工作无关的资料", system)
+        self.assertNotIn("默认", system)
 
     def test_private_is_no_longer_a_sorting_choice(self):
         report = self.ingest(meeting_doc(token="no-private", title="无项目会议", project_hint=None))
@@ -193,12 +195,14 @@ class RoutingTests(IntakeTestCase):
         result = await intake.finish_sorting("meeting", int(low["meeting_id"][1:]))
         self.assertEqual("unassigned", result["status"])
         self.assertEqual("manual", db.get_meeting(int(low["meeting_id"][1:]))["routed_by"])
-        # Only the uploader decides, and only their own project, 默认 and 忽略 are offered.
+        # Only the uploader decides, and only their own project and 忽略 are offered.
         self.assertEqual(["pm"], [call.args[0] for call in send.await_args_list])
         sent_card = send.await_args_list[0].args[1]
         self.assertEqual("会议待分拣", sent_card["header"]["title"]["content"])
         targets = [button["value"]["target"] for button in _buttons(sent_card)]
-        self.assertEqual(["719", "默认", "忽略"], targets)
+        self.assertEqual(["719", "忽略"], targets)
+        refused = routing.handle_assign({"kind": "meeting", "id": int(low["meeting_id"][1:]), "target": "默认"}, "pm")
+        self.assertIn("只能选择你自己的项目或忽略", refused["toast"]["content"])
 
 
     async def test_receipt_is_updated_in_place_with_model_result(self):

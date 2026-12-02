@@ -68,7 +68,7 @@ def visible_projects(ctx: Ctx) -> list[str]:
         names = [ctx.project] if ctx.project else [p["name"] for p in db.list_projects()]
     else:
         names = [ctx.user.get("project") or ctx.project or ""]
-    return [f"{n}（{'目录可读' if n in files else '无可读项目目录'}）" for n in names if n]
+    return [f"{n}（{'目录可读' if n in files else '无可读项目目录'}）" for n in names if n and not access.is_unbound(n)]
 
 
 def _current_user(ctx: Ctx) -> dict:
@@ -113,11 +113,14 @@ def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False, user: di
         if len(options) == 1:
             return options[0]
         raise ToolError("invalid_argument", "请在 project 参数中指定项目。", "可查文件的项目：" + "、".join(options))
+    own = ctx.project if ctx.chat_type == "group" else user.get("project") or ctx.project
+    if not own or access.is_unbound(own):
+        raise ToolError("not_bound", "当前用户还没有绑定项目，不能查询项目台账、会议或提出入库建议。",
+                        "告诉用户发 /start 查看项目并申请加入；公司组织结构可用 query_people（不传 project）查询。")
     if ctx.chat_type == "group":
-        if name and name != ctx.project:
-            raise ToolError("no_permission", f"群聊只能查询本群对应的项目「{ctx.project}」。")
-        return ctx.project
-    own = user.get("project") or ctx.project
+        if name and name != own:
+            raise ToolError("no_permission", f"群聊只能查询本群对应的项目「{own}」。")
+        return own
     if name and name != own:
         raise ToolError("no_permission", f"无权访问项目「{name}」，当前用户的项目是「{own}」。")
     return own

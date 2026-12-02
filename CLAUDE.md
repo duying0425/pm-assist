@@ -52,6 +52,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 ## Agent 运行结构
 - 入口：`main._agent_turn` → `ai_client.converse` → `agent.respond` → `agent.run_loop`。私聊、群聊、澄清卡回调、定时任务都走这里；后台任务和子代理走 `agent.run_task`（只读工具、独立上下文）。
 - 身份：模型循环里管理员按 PM 取数，唯一转换点是 `agent.Ctx.__post_init__` 调用 `access.agent_identity`。对话、续跑、定时任务和子代理用本人绑定项目；管理员用 `/workspace task|compare` 命令发起的后台任务用任务项目（`Ctx.scope_project`）。工具内重读用户走 `agent_tools._current_user`，历史回放 `agent.history_messages` 同样先转换。命令、卡片、Web 后台、收件分拣和洗盘/早报仍按真实角色，`access.py` 中的管理员分支服务这些入口。
+- 未绑定项目：非管理员（以及模型循环里未绑定的管理员）解析为 `access.UNBOUND_PROJECT`（「默认」，2026-12-02 起是已关闭、不存数据的保留项目）。不能用空值代替，台账查询把空项目当作全部项目。`agent_tools.resolve_project` 对它返回 `not_bound`，系统提示写明未绑定；项目命令（`/schedule /risk /review /status /note /todo`）和项目类菜单回复先 `/start` 绑定；公司组织结构仍可用 `query_people` 查。「默认」不能 `/join`、不能重新开启、不参与分拣。
 - `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`）、台账工具（`query_todos`、`query_facts`）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
 - 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。
 - 系统提示注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）。PM 和管理员私聊还会注入本人可见的近期会议概况（`meetings.overview`）。人员详情由 `query_people` 按需查。`agent_context=full` 可恢复整份台账注入。
@@ -217,7 +218,7 @@ open_id / name / role(super_admin|pm|member) / project / status(pending|active|r
 ```
 name / description / aliases（逗号分隔）/ created_by / active / updated_at
 ```
-默认种入「雅迪」项目；`init_db()` 自动处理 updated_at 列升级（幂等）。
+默认种入「雅迪」项目，以及已关闭的保留项目「默认」（只占住名称）；`init_db()` 自动处理 updated_at 列升级（幂等，旧库加常量默认值后用 created_at 回填）。
 
 ### 其他表
 
@@ -264,7 +265,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **统一收件与会议接入**：
 - `meetings.parse(text)` → 解析校验不读取台账和飞书配置；空值如实进 `missing`，正文坏行保守登记并给章节/行号告警。
 - `intake.receive(...)` → 读取 YAML 的 `schema`，交给注册的处理器。会议处理器调用规则分拣，托管原件后登记来源、去重合并并重算索引。`project` 按上传人权限校验，已完成分拣的关联会议保留原归属，私人会议按上传人隔离。并入时若已有有效原件无法读取或校验失败，本次入库回滚并清理新原件。
-- `routing.classify_with_model(input, projects)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。提示要求「默认」只收与工作有关的资料，与工作无关的返回空项目转人工。处理器写回时校验资料仍待分拣。
+- `routing.classify_with_model(input, projects)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。提示要求资料不属于给出的项目、或与工作无关时返回空项目转人工，不要硬选。处理器写回时校验资料仍待分拣。
 - `meetings.reindex()` → 依据原件重建卡片、条目和逐字稿行，保留分拣历史和匹配条目的 `todo_id`。有效原件无法读取或校验失败时，保留该会议的现有索引并报告会议编号、来源编号和原因。
 - `meetings.card(id)` → 会议详情、回执和待分拣卡共用的序列化数据。`find` 用精简卡片，`read` 按章节读取并支持分页。通用报告返回 `item_id`，会议同时返回相同的 `meeting_id`。
 - `access.check_project / access.visible_items_sql` → 统一显式项目权限和资料查询范围。
@@ -521,7 +522,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_morning_report` | 查看早报 | pm+ |
 | `admin_users` | 人员信息 | member+ |
 
-> 快捷菜单事件无 chat_id，`view_*` 使用发起人 open_id 作为 chat_id，项目按用户绑定解析（super_admin 无绑定时查全量）。
+> 快捷菜单事件无 chat_id，`view_*` 使用发起人 open_id 作为 chat_id，项目按用户绑定解析（super_admin 无绑定时查全量；未绑定的非管理员提示先绑定，不查任何项目）。
 
 ## 飞书卡片模板清单
 
@@ -553,7 +554,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today)` | 定时09:00 / `/review run` / `/status run` |
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
 | 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型分好附 `move_hint` 改正命令，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
-| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目、「默认」、忽略（模型判断与工作无关的资料也转到这里）；上传人不可用时发全部管理员 |
+| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目和忽略（模型判断不属于该项目或与工作无关的资料也转到这里）；上传人不可用时发全部管理员 |
 | 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
 
 **卡片交互 action 汇总**：
@@ -574,7 +575,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_fact_detail` | 原地更新为卡片7 |
 | `clarify_option` | 原地占位 + 异步 `_clarify_and_respond` |
 | `agent_continue` / `agent_decline` | `value` 带 `continuation_id`。提问人同意后卡片回执，后台续跑并在原会话发送新消息。拒绝后原卡更新为已结束。越权、过期、重复点击只回 toast |
-| `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目、「默认」或忽略（v1.8.2 补丁起不再接受「私人」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
+| `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2分组**（kind/type 决定所在分组，无内容的组不显示）：
 - ⚠️ 风险/问题：`kind=new_fact`，type∈{risk,issue,blocker,dependency}
@@ -605,6 +606,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **回退到 v1.7.1**：直接运行旧镜像即可，v1.8.0 的表和列都是新增；只想恢复整份台账注入时设 `agent_context=full`。
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 - **线上表结构可能与 `init_db` 的建表语句不同**：`CREATE TABLE IF NOT EXISTS` 不改旧表，测试用的新库与线上库的列默认值会不一致。时间列尤其注意：`conversations`、`processed_events`、`agent_continuations` 默认 `CURRENT_TIMESTAMP`（UTC），facts、todos、meetings、agent_traces 等默认 `datetime('now','localtime')`，随容器 `TZ`。business 自 2026-12-02 起设 `TZ: Asia/Shanghai`；2026-11-28 迁入 NAS 至 12-02 09:34 之间，按本地时间写的列实为 UTC。读写时间前用 `sqlite_master` 查线上实际定义。
+- **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
 - **线上版本：v1.8.2 补丁，镜像 `pm-assist:1.8.2-6e35b7f`（2026-12-02 09:50 切换，发布目录 `releases/sent-at-utc-6e35b7f`，上一版 `1.8.2-6d38763`）**；以飞书 `/version` 为准（补丁不改版本号，仍显示 1.8.2）。本补丁：回放给模型的用户消息带北京时间的发送时间（`conversations.created_at` 按 UTC 读写）；business 加 `TZ: Asia/Shanghai`（09:34 随 `1.8.2-6d38763` 生效，此前迁入 NAS 后一直是 UTC）。发布检查 161 项测试在 Linux、北京时区下全部通过；提示和工具未变，未跑真实模型回放；上线后 `live.py`（新增：容器时区、SQLite 本地时间、管理员会话回放的最新提问 01:35 UTC → 09:35）和公网 `/api/ingest` 均通过。`1.8.2-6d38763` 按进程本地时间读取对话时间，加时区后回放早 8 小时，上线检查发现后 16 分钟内以本版替换。

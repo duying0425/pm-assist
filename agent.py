@@ -123,9 +123,9 @@ class Ctx:
         self.role = self.user.get("role", self.role)
         self.scope_project = self.user.get("project") or ""
         if self.role == "pm" and (self.chat_type == "p2p" or self.project is None):
-            # A PM's private chat is always their own project (main._resolve_project, incl. its 默认 fallback);
-            # setting it here also covers an unbound admin and callers that replay a saved project.
-            self.project = self.scope_project or access.GENERAL_PROJECT
+            # A PM's private chat is always their own project (main._resolve_project, incl. its unbound
+            # fallback); setting it here also covers an unbound admin and callers that replay a saved project.
+            self.project = self.scope_project or access.UNBOUND_PROJECT
 
     def remaining(self):
         return self.deadline - time.monotonic()
@@ -661,7 +661,10 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
                     "日历（星期以此为准，不要自行推算；日期不在表中时只写日期，不写星期）：\n" + calendar_text())
     if sender_info:
         sections.append(f"## 当前对话用户\n{sender_info}\n会话类型：{'私聊' if ctx.chat_type == 'p2p' else '群聊'}")
-    if projects:
+    if access.is_unbound(ctx.project):
+        sections.append("## 可访问的项目\n当前用户还没有绑定项目，项目台账、会议和文件都不可查；"
+                        "公司组织结构仍可用 query_people 查询。需要项目信息时请用户发 /start 申请加入项目。")
+    elif projects:
         default = ctx.project or ""
         sections.append("## 可访问的项目\n" + "\n".join(f"- {p}" for p in projects) + f"\n默认项目：{default}")
     skills = [s for s in load_skills().values() if ctx.role in s["roles"]]
@@ -932,8 +935,9 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
     else:
         dims = access.fact_dimensions(user)
         assumptions = db.get_assumptions_context(project)
-        overview = db.get_context_overview(project, dims)
-        if db.get_setting("agent_context", "overview") == "full" and ctx.role != "member":
+        unbound = access.is_unbound(project)
+        overview = "" if unbound else db.get_context_overview(project, dims)
+        if db.get_setting("agent_context", "overview") == "full" and ctx.role != "member" and not unbound:
             # Rollback switch: the v1.7 style full ledger in the prompt, tools still available.
             context = db.get_full_context(project)
             overview = "\n\n".join(filter(None, [overview, context.get("risks", ""), context.get("schedule", ""),

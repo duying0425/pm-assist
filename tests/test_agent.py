@@ -249,22 +249,35 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertEqual(seen["pm"], seen["admin"])
         self.assertIn("no_permission", seen["admin"][2])  # the group binding still limits both to other
 
-    def test_unbound_admin_receives_only_default_ledger_context(self):
+    def test_unbound_admin_gets_no_project_data(self):
         self.assertIsNone(main._resolve_project("chat", db.get_user("admin"), "p2p"))
-        db.add_fact("milestone", "默认项目里程碑", "", project="默认", due_date="2099-12-01")
+        db.add_fact("milestone", "保留项目里程碑", "", project="默认", due_date="2099-12-01")
         db.add_fact("milestone", "他项目里程碑", "", project="other", due_date="2099-12-01")
         db.add_todo("他项目待办正文", project="other")
         db.set_setting("agent_context", "full")
-        result, api = self.ask([reply(calls=[("query_todos", {})]), reply("已查看默认项目。")],
-                               who="admin", project=None)
+        _, api = self.ask([reply(calls=[("query_todos", {}), ("query_facts", {"project": "other"})]),
+                           reply("你还没有绑定项目。")], who="admin", project=None)
         prompt = api.await_args_list[0].kwargs["messages"][0]["content"]
-        self.assertIn("未绑定项目", prompt)
-        self.assertIn("默认项目里程碑", prompt)
-        self.assertNotIn("他项目里程碑", prompt)
-        self.assertNotIn("他项目待办正文", prompt)
-        ledger, = tool_messages(api.await_args_list[1].kwargs["messages"]).values()
-        self.assertEqual(("默认", 0), (ledger["project"], ledger["total"]))
-        self.assertEqual("默认", result.project)
+        self.assertIn("还没有绑定项目", prompt)
+        for text in ("保留项目里程碑", "他项目里程碑", "他项目待办正文", "默认项目："):
+            self.assertNotIn(text, prompt)
+        results = list(tool_messages(api.await_args_list[1].kwargs["messages"]).values())
+        self.assertEqual(["not_bound", "not_bound"], [r["error"] for r in results])
+        self.assertIn("/start", results[0]["next"])
+
+    def test_unbound_member_project_commands_and_menus_ask_to_bind(self):
+        db.update_user("member", project="")
+        member = db.get_user("member")
+        self.assertTrue(main.access.is_unbound(main._resolve_project("chat", member, "p2p")))
+        db.add_fact("milestone", "他项目里程碑", "", project="other", due_date="2099-12-01")
+        sent = []
+        send = AsyncMock(side_effect=lambda chat, reply, *a, **k: sent.append(reply))
+        with patch.object(main.feishu, "send_reply", send), patch.object(main.feishu, "send_reply_to_user", send):
+            asyncio.run(main._handle_bot_menu({"event_key": "view_schedule",
+                                               "operator": {"operator_id": {"open_id": "member"}}}))
+        self.assertTrue(sent)
+        self.assertIn("还没有绑定项目", str(sent[-1]))
+        self.assertNotIn("他项目里程碑", str(sent))
 
     def test_ledger_queries_filter_and_report_totals(self):
         a = db.add_todo("发测试报告", owner="杜莹芳", due_date="2026-11-27", project="719")

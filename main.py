@@ -1810,10 +1810,16 @@ async def _handle_bot_menu(event: dict):
             await send("对话历史已清除。")
             return
 
+        # 项目类菜单：未绑定的非管理员不查任何项目（否则 None 会变成全部项目）
+        if access.is_unbound(project) and event_key in (
+                "view_todos", "view_risks", "view_schedule", "view_morning_report", "run_review", "run_status"):
+            await send(_UNBOUND_REPLY)
+            return
+
         # 查看类菜单：按角色分级访问
         if event_key in ("view_todos", "view_risks", "view_schedule"):
-            # super_admin 无项目绑定时查全量；其他角色按绑定项目过滤
-            query_project = project if user.get("project") else None
+            # super_admin 无项目绑定时 project 为 None，查全量；其他角色按绑定项目过滤
+            query_project = project
             if event_key == "view_schedule":
                 # member/pm/super_admin 均可查看里程碑；super_admin 无绑定时 query_project=None 查全量
                 await send(_handle_schedule([], project=query_project))
@@ -1834,7 +1840,7 @@ async def _handle_bot_menu(event: dict):
                 await send("此功能仅限项目经理PM和管理员使用。")
                 return
             today = datetime.now().strftime("%m月%d日")
-            query_project = project if user.get("project") else None
+            query_project = project
             status_text = db.get_latest_morning_status(query_project)
             review = db.get_latest_nightly_review(query_project)
             review_text = _strip_merge_candidates_json(review) if review else None
@@ -1850,7 +1856,7 @@ async def _handle_bot_menu(event: dict):
             await send("开始 AI 洗盘，完成后会发送报告。")
             result = await _handle_review_run(
                 "/review run",
-                project=project if user.get("project") else None,
+                project=project,
                 user_role=user_role,
             )
             await send(result)
@@ -1863,7 +1869,7 @@ async def _handle_bot_menu(event: dict):
                 return
             await send("开始生成项目状态汇报，完成后会发送结果。")
             result = await _handle_status_run(
-                project=project if user.get("project") else None,
+                project=project,
                 user_role=user_role,
             )
             await send(result)
@@ -1898,8 +1904,10 @@ async def _handle_bot_menu(event: dict):
 
 
 def _resolve_project(chat_id: str, user: dict, chat_type: str = "group") -> str | None:
-    """确定本次对话的项目：群聊绑定 > 用户绑定 > 管理员返回 None（全量）> 默认。
+    """确定本次对话的项目：群聊绑定 > 用户绑定 > 管理员返回 None（全量）> 未绑定标记。
     只有群聊（chat_type=group）才查 chat_bindings；单聊跟着"人"走。
+    未绑定的非管理员返回 access.UNBOUND_PROJECT（已关闭、无数据），项目命令和工具据此提示先绑定，
+    不能返回空值：台账查询把空项目当作全部项目。
     """
     if chat_type == "group":
         binding = db.get_chat_binding(chat_id)
@@ -1910,7 +1918,11 @@ def _resolve_project(chat_id: str, user: dict, chat_type: str = "group") -> str 
         return p
     if user.get("role") == "super_admin":
         return None  # admin without binding sees cross-project data
-    return "默认"
+    return access.UNBOUND_PROJECT
+
+
+_PROJECT_COMMANDS = ("/schedule", "/risk", "/review", "/status", "/note", "/todo")
+_UNBOUND_REPLY = "你还没有绑定项目，项目信息不可查。发 /start 查看项目并申请加入。"
 
 
 def _get_or_init_user(open_id: str, name: str) -> dict:
@@ -2373,6 +2385,10 @@ async def _handle_message(event: dict):
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
+    if access.is_unbound(project) and (text.split(None, 1) or [""])[0] in _PROJECT_COMMANDS:
+        await feishu.send_reply(chat_id, _UNBOUND_REPLY, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return
+
     # ── member / PM / 管理员：里程碑查看 ──
     if text.startswith("/schedule"):
         schedule_args = text.split(None, 1)[1].split() if len(text.split(None, 1)) > 1 else []
@@ -2651,6 +2667,8 @@ async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
     role_req = parts[2].lower()
     if role_req not in ("pm", "member"):
         return "角色只能是 pm 或 member\n例：/join 雅迪 pm"
+    if access.is_unbound(project_name):
+        return f"「{project_name}」是系统保留名，不能加入或创建。发 /start 查看可用项目。"
 
     # 验证项目是否存在
     project = db.get_project_by_name(project_name)
@@ -3739,6 +3757,9 @@ def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: st
             pid = int(args[1])
         except ValueError:
             return "ID 必须是数字"
+        target = db.get_project(pid)
+        if target and access.is_unbound(target["name"]):
+            return f"「{target['name']}」是未绑定用户的保留项目，已永久关闭，不能重新开启。"
         db.update_project(pid, active=1)
         return f"✓ 项目 #{pid} 已重新开启"
 

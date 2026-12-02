@@ -27,6 +27,26 @@ class AccessTests(unittest.TestCase):
             access.check_project(admin, "other")
         self.assertEqual("not_found", caught.exception.reason)
 
+    def test_old_projects_table_gains_updated_at(self):
+        # Production's projects table predates updated_at; the old ALTER with an expression default failed silently.
+        conn = db.get_conn()
+        conn.executescript(
+            "CREATE TABLE projects_old AS SELECT id, name, description, aliases, created_by, active, created_at"
+            " FROM projects; DROP TABLE projects; ALTER TABLE projects_old RENAME TO projects;")
+        conn.close()
+        db.init_db()
+        before = db.get_project_by_name("719")
+        self.assertEqual(before["created_at"], before["updated_at"])
+        db.update_project(self.other_pid, active=0)
+        self.assertEqual(0, db.get_project(self.other_pid)["active"])
+        db.add_project("新项目")
+        self.assertTrue(db.get_project_by_name("新项目")["updated_at"])
+
+    def test_unbound_project_is_reserved_and_closed(self):
+        reserved = db.get_project_by_name(access.UNBOUND_PROJECT)
+        self.assertEqual(0, reserved["active"])
+        self.assertNotIn(access.UNBOUND_PROJECT, [p["name"] for p in db.list_projects()])
+
     def test_visibility_predicate_uses_supplied_alias_and_denies_inactive_staff(self):
         pm = db.get_user("pm")
         sql, params = access.visible_items_sql(pm, "material")
