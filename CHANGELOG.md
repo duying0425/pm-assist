@@ -71,6 +71,8 @@
 - 修复线上 `projects` 表缺 `updated_at`：旧迁移用表达式默认值 `ALTER TABLE` 被 SQLite 拒绝且异常被吞掉，`/admin project close|open|alias` 一直报错。改为加常量默认值并用 `created_at` 回填，新建项目显式写入。
 - 发布前用真实模型按新提示核对：M7 三次均转人工（与上一版一致），模拟的推销来电和部门例会各三次均返回空项目转人工，没有被塞进 719。
 
+部署：2026-12-02 11:21 切换到 `pm-assist:1.8.2-b0079e4`（发布目录 `releases/default-closed-b0079e4`，切换前备份 `backups/20261202T032109Z-pre-default-closed-rbp5hrd2`）。发布检查 164 项测试在 Linux 通过；上线检查确认「默认」关闭且为空、分拣范围只有 719、`projects.updated_at` 已补齐、未绑定用户的菜单和 `/schedule` 提示绑定、工具返回 `not_bound`，公网 `/api/ingest` 返回 401。
+
 ## v1.8.1 — 会议接入与内部分拣
 
 2026-11-30 21:01 在 NAS 上线，镜像 `pm-assist:1.8.1-ac8b1df`（发布目录 `releases/intake-ac8b1df`，新增依赖 PyYAML 以固定哈希的 wheel 离线安装）。
