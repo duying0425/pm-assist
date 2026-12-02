@@ -108,7 +108,7 @@ def init_db():
                 chat_id     TEXT    NOT NULL,
                 role        TEXT    NOT NULL,
                 content     TEXT    NOT NULL,
-                created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
+                created_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP  -- UTC, as in the deployed schema
             );
             CREATE TABLE IF NOT EXISTS processed_events (
                 event_id    TEXT    PRIMARY KEY,
@@ -452,7 +452,9 @@ def add_message(chat_id: str, role: str, content: str, *, project: str = "",
                 "SELECT 1 FROM conversations WHERE id=? AND chat_id=?", (after_id, chat_id)).fetchone():
             return None
         cur = conn.execute(
-            "INSERT INTO conversations(chat_id, role, content, project, uses_files, trace) VALUES(?,?,?,?,?,?)",
+            # created_at in UTC: the deployed table defaults to CURRENT_TIMESTAMP; agent._sent_at reads UTC.
+            "INSERT INTO conversations(chat_id, role, content, project, uses_files, trace, created_at)"
+            " VALUES(?,?,?,?,?,?,datetime('now'))",
             (chat_id, role, content, project or "", int(bool(uses_files)), trace or ""),
         )
         return cur.lastrowid

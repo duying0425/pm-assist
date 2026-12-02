@@ -4,7 +4,7 @@ These verify the loop and its boundaries (every call answered, permissions, budg
 history), not answer quality. Answer quality is measured by replaying `evals/` with the real model.
 """
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import time
@@ -20,7 +20,8 @@ import workspace
 
 
 def sent_time_prefix(created_at: str) -> str:
-    beijing_time = datetime.fromisoformat(created_at).astimezone(workspace.SHANGHAI)
+    """conversations.created_at is UTC; the replay shows Beijing time."""
+    beijing_time = datetime.fromisoformat(created_at).replace(tzinfo=timezone.utc).astimezone(workspace.SHANGHAI)
     return f"〔发送时间 {beijing_time:%Y-%m-%d %H:%M}〕\n"
 
 
@@ -442,6 +443,17 @@ class ConversationFlowTests(unittest.TestCase):
         ])
         self.assertEqual([row["content"] for row in db.get_history_rows("chat", 20)],
                          ["旧答复", "先问一个问题", "再补充一句"])
+
+    def test_send_time_is_utc_in_storage_and_beijing_in_replay(self):
+        # The live table defaults to CURRENT_TIMESTAMP; the replay must not depend on the process TZ.
+        before = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+        question = db.add_message("chat", "user", "现在几点", project="719")
+        stored = datetime.fromisoformat(db.get_history_rows("chat", 1)[0]["created_at"])
+        self.assertLessEqual(abs(stored - before), timedelta(seconds=5))
+        with db.get_conn() as conn:
+            conn.execute("UPDATE conversations SET created_at=? WHERE id=?", ("2026-12-01 09:14:27", question))
+        history, _ = agent.history_messages("chat", db.get_user("pm"), 20)
+        self.assertEqual(history, [{"role": "user", "content": "〔发送时间 2026-12-01 17:14〕\n现在几点"}])
 
     def test_history_replays_plain_user_content_when_send_time_is_unusable(self):
         question = db.add_message("chat", "user", "问题", project="719")

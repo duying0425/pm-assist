@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import logging
@@ -703,9 +703,9 @@ def can_see(user: dict, project: str, uses_files: bool) -> bool:
 
 def _sent_at(created_at: str | None) -> str:
     try:
-        local_time = datetime.strptime(created_at or "", "%Y-%m-%d %H:%M:%S")
-        # SQLite stores the process's local wall time without an offset.
-        beijing_time = local_time.astimezone(workspace.SHANGHAI)
+        # conversations.created_at is UTC (db.add_message), whatever the container's TZ.
+        utc_time = datetime.strptime(created_at or "", "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        beijing_time = utc_time.astimezone(workspace.SHANGHAI)
     except (TypeError, ValueError, OverflowError, OSError):
         return ""
     return f"{beijing_time:%Y-%m-%d %H:%M}"
