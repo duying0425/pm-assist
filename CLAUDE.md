@@ -75,7 +75,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.1`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -647,7 +647,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.9.0 补丁，镜像 `pm-assist:1.9.0-072249b`（2026-12-08 14:14 切换，发布目录 `releases/card-timeout-072249b`，上一版 `1.9.0-e9196c1`）**；以飞书 `/version` 为准。本补丁：`/admin user` 各子命令可按姓名或 open_id 指定用户（`main._find_admin_user`），`list` 显示完整 open_id；审核卡和分拣卡点击在线程里处理、2.5 秒未完成先回 toast 再原地更新卡片（`main._answer_in_time`），事件去重改为 `db.claim_event` 并移出事件循环；卡片不再显示内部 C 编号。发布检查 201 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。飞书现场效果待验证。
+- **线上版本：v1.9.1，镜像 `pm-assist:1.9.1-5cf4e26`（2026-12-08 16:03 切换，发布目录 `releases/absorb-5cf4e26`，上一版 `1.9.0-072249b`）**；以飞书 `/version` 为准。本版：温故知新 2a 资料登记与每日扫描（`sources.py`、`source_items` / `source_scans` 表、`project_workspaces` 加 `owner` / `absorb_skips`、`/absorb` 命令、每天 06:30 扫描，不调模型），`people.find_user` 取代 `main._find_admin_user`。发布检查 210 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。首次扫描 719 用时 61.6 秒：登记 620 份 md/txt，待吸收 221 份约 67.8 万字，30 天前的 397 份约 331.2 万字，读取失败 2 份。2b 的用量上限看几天 `/absorb` 的每日改动量后再定。
+- 上一补丁 `1.9.0-072249b`（2026-12-08 14:14，发布目录 `releases/card-timeout-072249b`，上一版 `1.9.0-e9196c1`）：`/admin user` 各子命令可按姓名或 open_id 指定用户，`list` 显示完整 open_id；审核卡和分拣卡点击在线程里处理、2.5 秒未完成先回 toast 再原地更新卡片（`main._answer_in_time`），事件去重改为 `db.claim_event` 并移出事件循环；卡片不再显示内部 C 编号。发布检查 201 项测试在 Linux 通过。
 - 上一补丁 `1.9.0-e9196c1`（2026-12-08 13:40，发布目录 `releases/join-multi-e9196c1`，上一版 `1.9.0-8eced54`）：`/join` 加入一个或多个项目、原项目保留，创建项目审批卡只有管理员能点。发布检查 190 项测试在 Linux 通过。
 - 上一版 `1.9.0-8eced54`（2026-12-08 12:12，发布目录 `releases/inbox-multiproject-8eced54`，上一版 `1.8.2-b0079e4`）：温故知新第 1 阶段（`ledger.py` 写入目标注册表、`candidates.py` 待审队列与统一审核卡、会议行动项按项目推送、`/inbox`）和一人多项目（`user_projects`、`/project` 切换、`/admin user addproject|dropproject`）。发布检查 186 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。切换时 719 有 10 条未关联的会议行动项，杜莹芳已加入 719（已解决审核人缺失），建议已推送。飞书现场效果待验证。
 - 上一补丁 `1.8.2-b0079e4`（2026-12-02 11:21）：关闭「默认」项目，未绑定用户解析为已关闭的保留项目；分拣只给本人项目；修复 `projects.updated_at` 缺列；164 项测试通过。

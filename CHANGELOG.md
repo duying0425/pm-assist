@@ -2,6 +2,8 @@
 
 ## v1.9.1 — 温故知新第 2a 阶段：资料登记与每日扫描
 
+部署：2026-12-08 16:03 切换到 `pm-assist:1.9.1-5cf4e26`（发布目录 `releases/absorb-5cf4e26`，上一版 `1.9.0-072249b`，切换前备份 `backups/20261208T080308Z-pre-absorb-ft75z2kc`）。发布检查 210 项测试在 Linux 通过（本机 Windows 210 项通过）；上线检查确认 VERSION 1.9.1、`.md` 和 `.txt` 有读取器、`/absorb` 用法存在、`main._scan_sources` 存在且旧的 `main._find_admin_user` 已去掉、`source_items` / `source_scans` 两张表和 `project_workspaces` 的 `owner` / `absorb_skips` 两列存在、`people.find_user` 按姓名找到杜莹芳，待审建议 719 已入库 2 条、待审 8 条；公网 `/api/ingest` 返回 401，切换后日志无报错。首次扫描（16:06 在容器内手动执行 `sources.scan_all()`，用时 61.6 秒，扫描完整）：已绑定且开启模型读取的只有 719，登记 620 份 md/txt（共约 399.0 万字），待吸收 221 份约 67.8 万字，资料日期在 30 天前的 397 份约 331.2 万字（首次建档不吸收），读取失败 2 份（两份 `card_titles.txt`，无法按文本提取）；资料作者未设置，默认取杜莹芳。
+
 规格见 `docs/项目自动化/温故知新.md` 第 10 节。这一步只登记和统计，不调用模型、不写台账，为 2b「带着记忆读新资料」准备待吸收清单，并先量出每天实际改动量，再定 2b 的模型用量上限。
 
 - 新表 `source_items` 登记每个项目工作区里的 Markdown 和 txt：大小、修改时间、哈希、按段落的指纹和字数、资料日期、作者、状态；`source_scans` 每次扫描记一行。`project_workspaces` 加 `owner`（资料作者）和 `absorb_skips`（不吸收清单）。
