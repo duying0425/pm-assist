@@ -2,7 +2,7 @@
 
 ### v1.9.0 补丁（2026-12-08）— 按姓名管理用户，审核卡点击不再超时
 
-部署：待发布。
+部署：2026-12-08 14:14 切换到 `pm-assist:1.9.0-072249b`（发布目录 `releases/card-timeout-072249b`，上一版 `1.9.0-e9196c1`，切换前备份 `backups/20261208T061356Z-pre-card-timeout-cbatjyoy`）。发布检查 201 项测试在 Linux 通过（本机 Windows 201 项通过）；上线检查确认 VERSION 1.9.0、`main._find_admin_user` 按姓名找到杜莹芳、`main._answer_in_time` 为 2.5 秒、`db.claim_event` 存在且旧的 `is_processed` / `mark_processed` 已去掉、`/admin user` 用法写明「姓名或open_id」，719 的 8 条待审建议卡片行都不含 C 编号（待审建议 719 已入库 2 条、待审 8 条）；公网 `/api/ingest` 返回 401，切换后日志无报错。
 
 **审核卡点击不再超时，卡片去掉内部编号**
 
