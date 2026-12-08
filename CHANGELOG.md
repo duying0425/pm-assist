@@ -1,5 +1,11 @@
 # pm-assist 变更历史
 
+### 未发布 — /admin user 子命令可按姓名指定用户
+
+- `/admin user remove` 支持按姓名删除；`role`、`project`、`addproject`、`dropproject`、`approve`、`reject` 同样可写姓名或 open_id。
+- 先按 open_id 精确匹配，再按完整姓名匹配；同名多人或只部分匹配时不执行，列出候选姓名和 open_id。删除成功的回复附带被删用户的 open_id。
+- `/admin user list` 显示完整 open_id（原来只显示前 16 位），可直接复制给其他子命令用。
+
 ### v1.9.0 补丁（2026-12-08）— /join 加入一个或多个项目，原项目保留
 
 部署：2026-12-08 13:40 切换到 `pm-assist:1.9.0-e9196c1`（发布目录 `releases/join-multi-e9196c1`，上一版 `1.9.0-8eced54`，切换前备份 `backups/20261208T054022Z-pre-join-multi-b3nqwcej`）。发布检查 190 项测试在 Linux 通过（本机 Windows 190 项通过）；上线检查确认 VERSION 1.9.0、`approve_project` / `reject_project` 只有管理员能点、`/join` 用法说明存在，各项目审核人：雅迪 佟海鹏、719 杜莹芳、本田 杜莹芳；待审建议 719 已入库 2 条、待审 8 条；公网 `/api/ingest` 返回 401，切换后日志无报错。

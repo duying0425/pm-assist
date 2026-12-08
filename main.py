@@ -3195,13 +3195,13 @@ async def _handle_admin_user_approve_reject(text: str) -> str:
     """处理 /admin user approve/reject [open_id]，含飞书通知。"""
     parts = text.split()
     if len(parts) < 4:
-        return "用法：/admin user approve [open_id] 或 /admin user reject [open_id]"
+        return "用法：/admin user approve [姓名或open_id] 或 /admin user reject [姓名或open_id]"
     sub = parts[2]  # approve or reject
-    open_id = parts[3]
-    user = db.get_user(open_id)
+    user, err = _find_admin_user(" ".join(parts[3:]))
     if not user:
-        return f"找不到用户 {open_id[:16]}…"
-    name = user.get("name", open_id[:16])
+        return err
+    open_id = user["open_id"]
+    name = user.get("name") or open_id[:16]
 
     if sub == "approve":
         if user.get("status") == "active":
@@ -3648,6 +3648,33 @@ def _handle_admin_assumption(args: list[str]) -> str:
     return _ADMIN_ASSUMPTION_HELP
 
 
+def _find_admin_user(key: str) -> tuple[dict | None, str]:
+    """按 open_id 或姓名找一个用户，给 /admin user 的各子命令用。
+
+    先认 open_id，再认完整姓名；同名多人或只部分匹配时不替管理员猜，返回提示让其改用 open_id。
+    """
+    key = key.strip()
+    if not key:
+        return None, "请提供姓名或 open_id"
+    user = db.get_user(key)
+    if user:
+        return user, ""
+    rows = db.list_users()
+    exact = [r for r in rows if (r["name"] or "").strip() == key]
+    if len(exact) == 1:
+        return exact[0], ""
+
+    def _listing(found: list) -> str:
+        return "\n".join(f"- {r['name'] or '(未知)'}  {r['open_id']}" for r in found[:10])
+
+    if exact:
+        return None, f"有 {len(exact)} 个叫「{key}」的用户，请改用 open_id：\n{_listing(exact)}"
+    partial = [r for r in rows if key in (r["name"] or "")]
+    if partial:
+        return None, f"没有叫「{key}」的用户，你要找的是不是：\n{_listing(partial)}"
+    return None, f"找不到用户：{key}"
+
+
 def _handle_admin_user(args: list[str]) -> str:
     sub = args[0].lower() if args else ""
 
@@ -3663,7 +3690,7 @@ def _handle_admin_user(args: list[str]) -> str:
             proj = f"/{r['project']}" if r["project"] else ""
             lines.append(
                 f"{status_tag} {r['name'] or '(未知)'} [{role_zh}{proj}]"
-                f"  {r['open_id'][:16]}…  加入:{r['created_at'][:10]}"
+                f"  {r['open_id']}  加入:{r['created_at'][:10]}"
             )
         return f"用户列表（共 {len(rows)} 人）：\n" + "\n".join(lines)
 
@@ -3687,31 +3714,32 @@ def _handle_admin_user(args: list[str]) -> str:
         return "\n---\n".join(lines)
 
     if sub == "role" and len(args) >= 3:
-        open_id = args[1]
         new_role = args[2].lower()
         if new_role not in ("pm", "member", "super_admin"):
             return "角色只能是 pm | member | super_admin"
-        db.update_user(open_id, role=new_role)
-        return f"✓ 已将 {open_id[:16]}… 的角色改为 {new_role}"
+        user, err = _find_admin_user(args[1])
+        if not user:
+            return err
+        db.update_user(user["open_id"], role=new_role)
+        return f"✓ 已将 {user.get('name') or user['open_id'][:16]} 的角色改为 {new_role}"
 
     if sub == "remove" and len(args) >= 2:
-        open_id = args[1]
-        user = db.get_user(open_id)
+        user, err = _find_admin_user(" ".join(args[1:]))
         if not user:
-            return f"找不到用户 {open_id[:16]}…"
-        db.delete_user(open_id)
-        return f"✓ 已删除用户 {user.get('name', open_id[:16])}"
+            return err
+        db.delete_user(user["open_id"])
+        return f"✓ 已删除用户 {user.get('name') or user['open_id'][:16]}（{user['open_id']}）"
 
     if sub in ("addproject", "dropproject") and len(args) >= 3:
         return _admin_user_extra_project(sub, args[1], args[2])
 
     if sub == "project" and len(args) >= 3:
-        open_id = args[1]
         new_project = args[2]
-        user = db.get_user(open_id)
+        user, err = _find_admin_user(args[1])
         if not user:
-            return f"找不到用户 {open_id[:16]}…"
-        name = user.get("name", open_id[:16])
+            return err
+        open_id = user["open_id"]
+        name = user.get("name") or open_id[:16]
         if new_project == "-":
             db.update_user(open_id, project="")
             return f"✓ 已清除 {name} 的项目绑定"
@@ -3726,12 +3754,13 @@ def _handle_admin_user(args: list[str]) -> str:
     return _ADMIN_USER_HELP
 
 
-def _admin_user_extra_project(sub: str, open_id: str, project_name: str) -> str:
+def _admin_user_extra_project(sub: str, who: str, project_name: str) -> str:
     """/admin user addproject|dropproject：一人负责多个项目。当前项目仍由 /admin user project 设置。"""
-    user = db.get_user(open_id)
+    user, err = _find_admin_user(who)
     if not user:
-        return f"找不到用户 {open_id[:16]}…"
-    name = user.get("name", open_id[:16])
+        return err
+    open_id = user["open_id"]
+    name = user.get("name") or open_id[:16]
     if sub == "addproject":
         proj = db.get_project_by_name(project_name)
         if not proj or not proj.get("active") or access.is_unbound(project_name):
@@ -3949,13 +3978,13 @@ _ADMIN_USER_HELP = (
     "- `/admin user` 查看用法\n"
     "- `/admin user list` 列出所有用户\n"
     "- `/admin user show [姓名或open_id]` 查看用户详情\n"
-    "- `/admin user role [open_id] [pm|member|super_admin]` 修改角色\n"
-    "- `/admin user project [open_id] [项目名|-]` 修改当前项目绑定，`-` 清除绑定\n"
-    "- `/admin user addproject [open_id] [项目名]` 让此人再负责一个项目（一人多项目）\n"
-    "- `/admin user dropproject [open_id] [项目名]` 移出一个项目\n"
-    "- `/admin user approve [open_id]` 批准申请并通知用户\n"
-    "- `/admin user reject [open_id]` 拒绝申请并通知用户\n"
-    "- `/admin user remove [open_id]` 删除用户"
+    "- `/admin user role [姓名或open_id] [pm|member|super_admin]` 修改角色\n"
+    "- `/admin user project [姓名或open_id] [项目名|-]` 修改当前项目绑定，`-` 清除绑定\n"
+    "- `/admin user addproject [姓名或open_id] [项目名]` 让此人再负责一个项目（一人多项目）\n"
+    "- `/admin user dropproject [姓名或open_id] [项目名]` 移出一个项目\n"
+    "- `/admin user approve [姓名或open_id]` 批准申请并通知用户\n"
+    "- `/admin user reject [姓名或open_id]` 拒绝申请并通知用户\n"
+    "- `/admin user remove [姓名或open_id]` 删除用户；同名多人时需用 open_id"
 )
 _ADMIN_PROJECT_HELP = (
     "**项目和群聊绑定**\n\n"

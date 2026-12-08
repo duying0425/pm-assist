@@ -472,10 +472,11 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 # 用户管理
 /admin user list  /admin user show [姓名/open_id]
-/admin user role [open_id] [pm|member|super_admin]
-/admin user project [open_id] [项目名|-]
-/admin user addproject [open_id] [项目名]  /admin user dropproject [open_id] [项目名]   一人多项目
-/admin user approve [open_id]  /admin user reject [open_id]  /admin user remove [open_id]
+/admin user role [姓名/open_id] [pm|member|super_admin]
+/admin user project [姓名/open_id] [项目名|-]
+/admin user addproject [姓名/open_id] [项目名]  /admin user dropproject [姓名/open_id] [项目名]   一人多项目
+/admin user approve [姓名/open_id]  /admin user reject [姓名/open_id]  /admin user remove [姓名/open_id]
+  （姓名须完整且唯一；同名多人或只部分匹配时列出候选，改用 open_id。解析在 main._find_admin_user）
 
 # 项目管理
 /admin project list  /admin project add [名称] | [描述]
