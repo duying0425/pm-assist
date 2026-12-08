@@ -1003,15 +1003,19 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
 _CANDIDATE_DONE = {"approved": "saved", "ignored": "skipped"}
 
 
-def _candidate_row_text(candidate: dict) -> str:
-    """One queued change: the proposal as the suggestion card renders it, plus where it came from and its result."""
+def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
+    """One queued change: the proposal as the suggestion card renders it, plus where it came from and its result.
+
+    No internal numbers: a chat change is shown in the conversation it came from, a background change says
+    where it came from in words (its reason). The project is named only on a card that mixes projects.
+    """
     payload = {**candidate["payload"], "status": _CANDIDATE_DONE.get(candidate["status"], "pending")}
     lines = [_suggestion_row_text(payload)]
-    origin = candidate.get("origin_ref", "") if candidate.get("origin") != "chat" else "对话"
-    meta = [f"C{candidate['id']}", origin, candidate.get("project", "")]
+    meta = [f"项目：{candidate['project']}" if show_project and candidate.get("project") else ""]
     if candidate["payload"].get("reason") and candidate.get("origin") != "chat":
         meta.append(candidate["payload"]["reason"][:60])
-    lines.append(" · ".join(filter(None, meta)))
+    if any(meta):
+        lines.append(" · ".join(filter(None, meta)))
     similar = candidate["payload"].get("similar")
     if similar and candidate["status"] == "pending":
         lines.append(f"⚠️ {similar.get('note', '可能重复')}：{similar.get('ref', '')}")
@@ -1031,6 +1035,7 @@ def _candidate_row_text(candidate: dict) -> str:
 def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
     """温故知新统一审核卡：所有来源的待审变更共用。按钮只带候选编号，状态每次从数据库读出后重建。"""
     ids = [c["id"] for c in items]
+    mixed = len({c.get("project") or "" for c in items}) > 1
     groups: dict[str, list[dict]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
     for candidate in items:
         groups[_suggestion_group(candidate["payload"])].append(candidate)
@@ -1042,7 +1047,7 @@ def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
         elements.append(_md(f"**{title}**"))
         for candidate in groups[key]:
             columns = [{"tag": "column", "width": "weighted", "weight": 4,
-                        "elements": [_lark_div(_candidate_row_text(candidate))]}]
+                        "elements": [_lark_div(_candidate_row_text(candidate, show_project=mixed))]}]
             if candidate["status"] == "pending":
                 for label, action, kind in (("入库", "candidate_approve", "primary"),
                                             ("忽略", "candidate_ignore", "default")):

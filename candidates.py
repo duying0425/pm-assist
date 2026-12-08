@@ -136,6 +136,13 @@ def collect() -> int:
 
 # ── 审核 ─────────────────────────────────────────────────────
 
+def _label(candidate: dict) -> str:
+    """How a change is named in toasts and lists: its title, not its internal number."""
+    payload = candidate["payload"]
+    title = payload.get("title") or payload.get("entity_title") or payload.get("when_text") or "这条建议"
+    return f"「{title[:20]}」"
+
+
 def _done_text(candidate: dict) -> str:
     return {"approved": "已入库", "ignored": "已忽略", "expired": "已过期，未入库",
             "failed": f"未入库：{candidate.get('error', '')}"}.get(candidate["status"], "已处理")
@@ -148,19 +155,19 @@ def review(candidate_id: int, actor: str, *, approve: bool) -> dict:
         with db.transaction(write=True) as conn:
             candidate = db.get_candidate(candidate_id, conn=conn)
             if not candidate:
-                return {"ok": False, "status": "", "message": f"找不到建议 C{candidate_id}"}
+                return {"ok": False, "status": "", "message": "找不到这条建议，可能已被删除"}
             if not access.can_review(user, candidate["project"], candidate["target_type"], candidate["payload"]):
                 return {"ok": False, "status": candidate["status"],
                         "message": f"无权限：你不能处理项目「{candidate['project'] or '本会话'}」的这条建议"}
             if _stale(candidate):
                 db.finish_candidate(conn, candidate_id, "expired", reviewer="")
-                return {"ok": False, "status": "expired", "message": f"C{candidate_id} 已过期，未入库"}
+                return {"ok": False, "status": "expired", "message": f"{_label(candidate)}已过期，未入库"}
             if candidate["status"] != "pending":
                 return {"ok": True, "status": candidate["status"], "already": True,
-                        "message": f"C{candidate_id} {_done_text(candidate)}"}
+                        "message": f"{_label(candidate)}{_done_text(candidate)}"}
             if not approve:
                 db.finish_candidate(conn, candidate_id, "ignored", reviewer=actor)
-                return {"ok": True, "status": "ignored", "message": f"已忽略 C{candidate_id}"}
+                return {"ok": True, "status": "ignored", "message": f"已忽略{_label(candidate)}"}
             conn.execute("SAVEPOINT candidate_apply")
             try:
                 change = ledger.from_proposal(candidate["payload"], candidate["project"])
@@ -169,10 +176,10 @@ def review(candidate_id: int, actor: str, *, approve: bool) -> dict:
                 conn.execute("ROLLBACK TO candidate_apply")
                 conn.execute("RELEASE candidate_apply")
                 db.finish_candidate(conn, candidate_id, "failed", reviewer=actor, error=str(exc))
-                return {"ok": False, "status": "failed", "message": f"C{candidate_id} 未入库：{exc}"}
+                return {"ok": False, "status": "failed", "message": f"{_label(candidate)}未入库：{exc}"}
             conn.execute("RELEASE candidate_apply")
             db.finish_candidate(conn, candidate_id, "approved", reviewer=actor, target_id=target_id)
-            return {"ok": True, "status": "approved", "target_id": target_id, "message": f"已入库 C{candidate_id}"}
+            return {"ok": True, "status": "approved", "target_id": target_id, "message": f"已入库{_label(candidate)}"}
     except Exception:
         # Nothing was written: the whole transaction rolled back and the change is still pending.
         log.exception("candidate review failed id=%s", candidate_id)
@@ -320,6 +327,6 @@ def command(user: dict, text: str) -> dict | str:
         for c in done[-20:]:
             title = c["payload"].get("title") or c["payload"].get("entity_title") or ""
             target = f"（#{'T' if c['target_type'] == 'todo' else ''}{c['target_id']}）" if c.get("target_id") else ""
-            lines.append(f"- C{c['id']} {c['project']} {title[:30]}：{_done_text(c)}{target}")
+            lines.append(f"- {c['project']} {title[:30]}：{_done_text(c)}{target}")
         return "\n".join(lines)
     return inbox_card(user) or "没有待审建议。"

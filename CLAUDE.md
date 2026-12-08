@@ -263,7 +263,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8`、`agent_seconds=540`、`agent_result_chars=450000`。`model_context_tokens` 仍按模型窗口配置，缺省 128000。显式设置优先。飞书入口的外层超时取实际 `agent_seconds + 30`，每次同意继续时重新读取预算。
 
-**candidates**（温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(C 编号) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）。
+**candidates**（温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(内部 C 编号，卡片不显示) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -530,6 +530,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 快捷菜单：在飞书开放平台 → 应用能力 → 机器人 → 快捷菜单中配置，event_key 须与下表完全一致
 - 回调地址：`https://pm.tmhcorps.cn/webhook/feishu`
 - 卡片回调响应格式：`{"toast":..., "card":{"type":"raw","data":{...}}}`（缺少此格式会报错200672）
+- 卡片回调必须 3 秒内应答，否则飞书报错（2026-12-08 实测 200341），但服务端照样会写库。同步写库的卡片处理器（待审建议卡、分拣卡）经 `main._answer_in_time` 在线程里执行，2.5 秒未完成先回 toast，完成后 `update_message_card` 原地更新；事件去重 `db.claim_event` 也在线程里。NAS 上 SQLite 同步写偶发数秒（发布时 `ship.py check` 占磁盘更明显），async 函数里直接调 `db.*` 写入会卡住整个事件循环，新代码用 `asyncio.to_thread`
 
 ### 快捷菜单事件键
 | event_key | 建议菜单名 | 最低权限 |

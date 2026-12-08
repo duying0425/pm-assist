@@ -77,7 +77,12 @@ class MultiProjectTests(IntakeTestCase):
         self.assertEqual(["pm"], [c.args[0] for c in self.dm_send.await_args_list])
         queued = db.list_candidates(projects=["雅迪2"])[0]
         self.assertEqual("雅迪2", queued["project"])
-        self.assertIn(f"C{queued['id']}", str(candidates.command(self.pm, "/inbox")))
+        self.assertIn(f"'id': {queued['id']}", str(candidates.command(self.pm, "/inbox")))
+        self.ingest(meeting_doc(token="m719", title="719 周会"))
+        candidates.collect()
+        mixed = str(candidates.command(self.pm, "/inbox"))  # two projects on one card: each row names its own
+        self.assertIn("项目：719", mixed)
+        self.assertIn("项目：雅迪2", mixed)
         self.assertEqual("approved", candidates.review(queued["id"], "pm", approve=True)["status"])
         self.assertEqual(1, db.query_todos("雅迪2")["total"])
         other = db.get_user("other-pm")

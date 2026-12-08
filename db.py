@@ -453,18 +453,12 @@ def _seed_initial_project(conn):
 
 # ── 事件去重 ───────────────────────────────────────────────
 
-def is_processed(event_id: str) -> bool:
-    with get_conn() as conn:
+def claim_event(event_id: str) -> bool:
+    """Record a Feishu event id; False when it was already recorded (a redelivery)."""
+    with closing(get_conn()) as conn, conn:
         return conn.execute(
-            "SELECT 1 FROM processed_events WHERE event_id=?", (event_id,)
-        ).fetchone() is not None
-
-
-def mark_processed(event_id: str):
-    with get_conn() as conn:
-        conn.execute(
             "INSERT OR IGNORE INTO processed_events(event_id) VALUES(?)", (event_id,)
-        )
+        ).rowcount == 1
 
 
 # ── 对话历史 ───────────────────────────────────────────────

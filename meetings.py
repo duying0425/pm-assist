@@ -1002,7 +1002,7 @@ def action_candidates(project: str) -> list[dict]:
             "body": f"来自会议 {label} 的行动项：{row['text']}",
             "meeting_action": {"meeting_id": row["meeting_id"], "owner": row["owner"], "due": row["due"],
                                "text": row["text"], "item_id": row["id"]},
-            "origin_ref": f"M{row['meeting_id']}", "reason": f"会议 {label} 的行动项尚未入库",
+            "origin_ref": f"M{row['meeting_id']}", "reason": f"来自会议 {label}",
         })
     return proposals
 

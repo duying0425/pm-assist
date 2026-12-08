@@ -7,6 +7,7 @@ import re
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
+from collections.abc import Callable
 from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -768,10 +769,10 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
         if response is not None:
             return response  # The conditional claim also handles redeliveries of this event ID.
 
-    if event_id:
-        if db.is_processed(event_id):
-            return {"ok": True}
-        db.mark_processed(event_id)
+    # SQLite waits up to 5 s for a write lock; off the event loop, so one slow write does not stall
+    # every other request and the scheduler (card callbacks must be answered within 3 s).
+    if event_id and not await asyncio.to_thread(db.claim_event, event_id):
+        return {"ok": True}
 
     if event_type == "im.message.receive_v1":
         background_tasks.add_task(handle_message, body.get("event", {}))
@@ -788,6 +789,38 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
 
 
 # ── 卡片回调 ──────────────────────────────────────────────
+
+CARD_ANSWER_SECONDS = 2.5  # Feishu shows an error when a card callback is not answered within 3 seconds
+_late_card_updates: set[asyncio.Task] = set()
+
+
+async def _answer_in_time(work: Callable[[], dict], message_id: str) -> dict:
+    """Run a synchronous card handler (database writes) off the event loop and answer Feishu in time.
+
+    When the handler is not done before the deadline (a write waiting for the database lock), Feishu
+    gets a toast now and the result is put on the card in place once it is ready; the handler itself
+    is not cancelled, so the change is still made exactly once.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(work))
+    done, _ = await asyncio.wait({task}, timeout=CARD_ANSWER_SECONDS)
+    if done:
+        return task.result()
+
+    async def update_when_done():
+        try:
+            result = await task
+        except Exception:
+            log.exception("late card handler failed message=%s", message_id)
+            return
+        card = (result.get("card") or {}).get("data")
+        if card and not await feishu.update_message_card(message_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET):
+            log.warning("late card update failed message=%s", message_id)
+
+    late = asyncio.create_task(update_when_done())
+    _late_card_updates.add(late)
+    late.add_done_callback(_late_card_updates.discard)
+    log.warning("card handler over %.1fs, answering first message=%s", CARD_ANSWER_SECONDS, message_id)
+    return {"toast": {"type": "info", "content": "正在处理，完成后卡片会自动更新"}}
 
 async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTasks) -> dict | None:
     value = payload.get("action", {}).get("value", {})
@@ -854,9 +887,9 @@ async def _handle_card_callback(body: dict) -> dict:
 
     actor = feishu.card_operator(body)
     if action == "intake_assign":
-        return routing.handle_assign(value, actor)
+        return await _answer_in_time(lambda: routing.handle_assign(value, actor), body.get("open_message_id", ""))
     if str(action).startswith("candidate_"):
-        return candidates.handle_card(value, actor)
+        return await _answer_in_time(lambda: candidates.handle_card(value, actor), body.get("open_message_id", ""))
     refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
@@ -1444,10 +1477,11 @@ async def _handle_card_trigger(event: dict) -> dict:
         log.info("card trigger action=%s chat_id=%s", action, chat_id)
 
         actor = feishu.card_operator(event)
+        message_id = event.get("context", {}).get("open_message_id", "")
         if action == "intake_assign":
-            return routing.handle_assign(value, actor)
+            return await _answer_in_time(lambda: routing.handle_assign(value, actor), message_id)
         if str(action).startswith("candidate_"):
-            return candidates.handle_card(value, actor)
+            return await _answer_in_time(lambda: candidates.handle_card(value, actor), message_id)
         refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal

@@ -1,4 +1,5 @@
 """温故知新第 1 阶段：待审队列、统一审核卡、会议行动项收集与推送（docs/项目自动化/温故知新.md 第 4 节）。"""
+import asyncio
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -62,7 +63,9 @@ class ChatQueueTests(IntakeTestCase):
         queued = candidates.chat_batch("chat")
         self.assertEqual(3, len(queued))
         self.assertEqual(0, db.query_todos("719")["total"])
-        self.assertIn("C%d" % queued[0]["id"], str(card))
+        self.assertIn("'id': %d" % queued[0]["id"], str(card))
+        self.assertNotIn("C%d" % queued[0]["id"], str(card))  # no internal numbers on the card
+        self.assertNotIn("项目：", str(card))  # one project: named in the header only
         with db.get_conn() as conn:  # two days pass; the old 30-minute pending store would have expired
             conn.execute("UPDATE candidates SET created_at=datetime('now','-2 days')")
         first = queued[0]["id"]
@@ -214,7 +217,7 @@ class MeetingActionTests(IntakeTestCase):
         self.assertIn("仅限", candidates.command(db.get_user("member"), "/inbox"))
         queued = self.pending()[0]["id"]
         candidates.review(queued, "pm", approve=True)
-        self.assertIn(f"C{queued}", candidates.command(db.get_user("pm"), "/inbox all"))
+        self.assertIn("提交报告：已入库", candidates.command(db.get_user("pm"), "/inbox all"))
 
     async def test_chat_proposal_for_an_already_queued_action_reuses_the_row(self):
         meeting_id = self.meeting()
@@ -223,7 +226,8 @@ class MeetingActionTests(IntakeTestCase):
         card = candidates.submit("chat", "719", "pm", [{"kind": "new_todo", "title": "提交报告",
                                                         "meeting_item_id": item_id}])
         self.assertEqual(1, len(self.pending()))
-        self.assertIn(f"C{self.pending()[0]['id']}", str(card))
+        self.assertIn(f"'id': {self.pending()[0]['id']}", str(card))
+        self.assertIn(f"来自会议 M{meeting_id}《719 项目周会》", str(card))
 
     def test_expire_marks_old_rows(self):
         self.meeting()
@@ -233,3 +237,43 @@ class MeetingActionTests(IntakeTestCase):
         self.assertEqual("expired", db.list_candidates(projects=["719"], status=None)[0]["status"])
         meetings.reindex()
         self.assertEqual(0, candidates.collect())
+
+
+class CardDeadlineTests(IntakeTestCase):
+    """Feishu wants a card callback answered within 3 s; a slow write answers first and updates the card later."""
+
+    async def test_slow_review_answers_with_a_toast_and_updates_the_card_after(self):
+        card = candidates.submit("chat", "719", "pm", [{"kind": "new_todo", "title": "整理纪要"}])
+        queued = candidates.chat_batch("chat")[0]["id"]
+        real = candidates.handle_card
+
+        def slow(value, actor):
+            import time
+            time.sleep(0.3)  # e.g. waiting for the database write lock
+            return real(value, actor)
+
+        event = {"operator": {"open_id": "pm"}, "context": {"open_message_id": "om_card"},
+                 "action": {"value": {"action": "candidate_approve", "id": queued, "ids": [queued]}}}
+        with patch.object(main, "CARD_ANSWER_SECONDS", 0.05), patch.object(candidates, "handle_card", slow):
+            answer = await main._handle_card_trigger(event)
+            self.assertIn("正在处理", answer["toast"]["content"])
+            for _ in range(50):
+                if self.receipt_update.await_count:
+                    break
+                await asyncio.sleep(0.02)
+        message_id, updated = self.receipt_update.await_args.args[:2]
+        self.assertEqual("om_card", message_id)
+        self.assertIn("已入库", str(updated))
+        self.assertEqual(1, db.query_todos("719")["total"])
+        self.assertIsNotNone(card)
+
+    async def test_fast_review_answers_directly(self):
+        candidates.submit("chat", "719", "pm", [{"kind": "new_todo", "title": "整理纪要"}])
+        queued = candidates.chat_batch("chat")[0]["id"]
+        answer = await main._handle_card_trigger(card_click("pm", "candidate_approve", id=queued, ids=[queued]))
+        self.assertEqual("success", answer["toast"]["type"])
+        self.receipt_update.assert_not_awaited()
+
+    def test_event_ids_are_claimed_once(self):
+        self.assertTrue(db.claim_event("ev-1"))
+        self.assertFalse(db.claim_event("ev-1"))
