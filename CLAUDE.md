@@ -632,7 +632,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.9.0，镜像 `pm-assist:1.9.0-8eced54`（2026-12-08 12:12 切换，发布目录 `releases/inbox-multiproject-8eced54`，上一版 `1.8.2-b0079e4`）**；以飞书 `/version` 为准。本版：温故知新第 1 阶段（`ledger.py` 写入目标注册表、`candidates.py` 待审队列与统一审核卡、会议行动项按项目推送、`/inbox`）和一人多项目（`user_projects`、`/project` 切换、`/admin user addproject|dropproject`）。发布检查 186 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。切换时 719 有 10 条未关联的会议行动项，但 719 暂无审核人（杜莹芳当前项目为本田），入队后待有人加入 719 才推送。飞书现场效果待验证。
+- **线上版本：v1.9.0 补丁，镜像 `pm-assist:1.9.0-e9196c1`（2026-12-08 13:40 切换，发布目录 `releases/join-multi-e9196c1`，上一版 `1.9.0-8eced54`）**；以飞书 `/version` 为准。本补丁：`/join` 加入一个或多个项目、原项目保留，创建项目审批卡只有管理员能点。发布检查 190 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。飞书现场效果待验证。
+- 上一版 `1.9.0-8eced54`（2026-12-08 12:12，发布目录 `releases/inbox-multiproject-8eced54`，上一版 `1.8.2-b0079e4`）：温故知新第 1 阶段（`ledger.py` 写入目标注册表、`candidates.py` 待审队列与统一审核卡、会议行动项按项目推送、`/inbox`）和一人多项目（`user_projects`、`/project` 切换、`/admin user addproject|dropproject`）。发布检查 186 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。切换时 719 有 10 条未关联的会议行动项，杜莹芳已加入 719（已解决审核人缺失），建议已推送。飞书现场效果待验证。
 - 上一补丁 `1.8.2-b0079e4`（2026-12-02 11:21）：关闭「默认」项目，未绑定用户解析为已关闭的保留项目；分拣只给本人项目；修复 `projects.updated_at` 缺列；164 项测试通过。
 - 上一补丁 `1.8.2-6e35b7f`（2026-12-02 09:50）：回放给模型的用户消息带北京时间的发送时间，business 加 `TZ: Asia/Shanghai`；161 项测试通过。`1.8.2-588a674`（2026-12-01 17:26）：模型判断与工作无关的资料转人工分拣，待分拣卡去掉「私人」；158 项测试通过。`1.8.2-b2b9929`（16:34）：模型分拣结束后原地更新登记回执。`1.8.2-15b691d`（15:58）：管理员在对话中按本人项目的 PM 取数。飞书现场效果待验证。
 - 上一版 v1.8.2（`1.8.2-e44fd0d`，2026-12-01 14:38）：发布检查 146 项测试通过；真实模型回放 v1.8.0 与 v1.8.2 两套题集 19 题全部达标且无泄露，答复规范符合率 47/69。

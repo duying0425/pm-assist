@@ -2,7 +2,7 @@
 
 ### v1.9.0 补丁（2026-12-08）— /join 加入一个或多个项目，原项目保留
 
-部署：待发布。
+部署：2026-12-08 13:40 切换到 `pm-assist:1.9.0-e9196c1`（发布目录 `releases/join-multi-e9196c1`，上一版 `1.9.0-8eced54`，切换前备份 `backups/20261208T054022Z-pre-join-multi-b3nqwcej`）。发布检查 190 项测试在 Linux 通过（本机 Windows 190 项通过）；上线检查确认 VERSION 1.9.0、`approve_project` / `reject_project` 只有管理员能点、`/join` 用法说明存在，各项目审核人：雅迪 佟海鹏、719 杜莹芳、本田 杜莹芳；待审建议 719 已入库 2 条、待审 8 条；公网 `/api/ingest` 返回 401，切换后日志无报错。
 
 起因：用户记得加入项目用 `/join`，但 v1.9.0 里已注册的人发 `/join` 被拒绝，管理员发 `/join` 会把当前项目直接换掉（本田被替换成新项目）。上线后杜莹芳用 `/admin user addproject` 加入了 719。
 
