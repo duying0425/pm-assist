@@ -616,6 +616,10 @@ def calendar_text(today=None) -> str:
     return "\n".join(rows)
 
 
+# 写入规则单独成行：子任务是只读的，会从 AGENT_RULES 里去掉这一行。
+_WRITE_RULE = ("- 写入只能通过 propose_ledger_changes 生成待审建议卡，用户点「入库」后才写入；不要说\"已记录\"\"已保存\"。"
+               "提出的内容称「待审建议」，入库前不要叫它待办；会议纪要里的分工叫「行动项」，入库后才成为待办（#T）。")
+
 AGENT_RULES = """## 工作方式
 - 你代表当前用户办事。用可用工具查询台账、会议、人员和项目文件；权限由服务端在工具执行时校验，被拒绝时如实告诉用户原因。
 - 先判断回答需要什么信息，再调用工具。互不依赖的调用放在同一轮并行发出。简单问题可以直接回答，不必调用工具。
@@ -626,7 +630,7 @@ AGENT_RULES = """## 工作方式
 - 涉及分工时区分原文明示的承诺、建议和主体不明的事项；"我"指当前用户。
 - 用户说"第二份""上面那个""这份"时，按你上一条答复里向用户展示的顺序和内容理解。历史答复末尾的〔系统附注〕由服务端生成，记录当时实际调用的工具、读过的文件和返回的 ID，只用来确认完整路径和 ID；附注里的顺序不是展示顺序，也不要在答复里复述附注。
 - 服务端会在答复末尾附上实际读取过的文件和会议来源，你不需要另列来源清单。
-- 写入只能通过 propose_ledger_changes 生成确认卡片，用户确认后才入库；不要说"已记录""已保存"。
+""" + _WRITE_RULE + """
 
 ## 答复方式
 - 先用一两句话给结论，再给依据。问什么答什么，不复述问题，不写客套话。
@@ -1003,8 +1007,7 @@ async def run_task(*, user: dict, project: str, task: str, create, model: str, m
               depth=depth, budget=budget, deadline=time.monotonic() + seconds,
               allowed=set(agent_tools.READ_ONLY_TOOLS), turn_id=turn_id or uuid4().hex[:16], scope_project=project)
     system = (f"你是 PM 助手的子任务执行者，代表用户 {ctx.user.get('name') or ''} 只读地查阅项目「{ctx.project}」的文件和台账。\n"
-              f"今天是 {today_text()}。\n" + AGENT_RULES.split("\n", 1)[1].replace(
-                  "- 写入只能通过 propose_ledger_changes 生成确认卡片，用户确认后才入库；不要说\"已记录\"\"已保存\"。", "") +
+              f"今天是 {today_text()}。\n" + AGENT_RULES.split("\n", 1)[1].replace(_WRITE_RULE, "") +
               "\n- 完成后用简洁中文报告结论和依据（文件路径、章节或时间戳、台账 ID），写明缺少的证据。不超过 1500 字。")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": task}]
     outcome = await run_loop(messages, ctx, create=create, model=model, max_tokens=max_tokens, timeout=timeout)

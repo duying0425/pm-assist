@@ -451,8 +451,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 # 定时任务（私聊说“每周五 17:00 提醒我…”生成建议卡，确认后生效）
 /remind list  /remind cancel [ID]
 
-# 待审建议（私聊）
-/inbox             本人可审项目的待审 AI 建议（审核卡）
+# 收件箱：待审建议（私聊）
+/inbox             打开收件箱：本人可审项目的待审建议（待审建议卡）
 /inbox all         另列最近 7 天已处理的
 
 # 资料吸收（私聊，温故知新 2a：只登记和统计，不调模型）
@@ -568,15 +568,15 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 **通用规范**：
 - 卡片发送：`send_reply(chat_id, card_dict)` / `send_reply_to_user(open_id, card_dict)` 统一出口
 - 卡片原地更新：`update_message_card(message_id, card)` → `PATCH /im/v1/messages/{id}`（须含 `update_multi:true`，勿用 `/body` 子路径）
-- pending 存储：对话 AI 建议和分解建议→`candidates` 表（30 天有效，见卡片 20）；洗盘建议→`pending_commands`；洗盘合并→`pending_merges`；洗盘清洗→`pending_actions`；TTL=30分钟
+- pending 存储：对话建议和分解建议（待审建议）→`candidates` 表（30 天有效，见卡片 20）；洗盘建议→`pending_commands`；洗盘合并→`pending_merges`；洗盘清洗→`pending_actions`；TTL=30分钟
 
 **卡片一览**：
 
 | # | 用途 | Builder | 触发方式 |
 |---|------|---------|---------|
 | 1 | 通用 Markdown 文本 / 占位 | `build_md_card(text, title, color)` `build_thinking_card()` | AI回复/命令响应/思考中占位 |
-| 2 | AI 建议确认（列表） | `build_ai_suggestions_card(items, chat_id)` | 解析到 `===SUGGESTIONS===` 块 / decompose |
-| 3 | AI 建议详情 | `build_suggestion_detail_card(item, chat_id, index)` | 卡片2点击"详情" |
+| 2 | 洗盘建议确认（列表，标题「洗盘建议」） | `build_ai_suggestions_card(items, chat_id)` | 洗盘报告的合并/清洗建议（`pending_commands`，第 4 阶段并入待审建议）；对话建议和 decompose 已改走卡片20 |
+| 3 | 洗盘建议详情 | `build_suggestion_detail_card(item, chat_id, index)` | 卡片2点击"详情" |
 | 4 | 注册审批 | `build_approval_card(open_id, name, role, project)` | 用户 /join 申请 |
 | 5 | 洗盘合并建议 | `build_merge_confirm_card(merges, chat_id)` | 解析到 `===MERGE_CANDIDATES_JSON===` |
 | 6 | 洗盘动作建议 | `build_action_confirm_card(actions, chat_id)` | 解析到 `===ACTION_CANDIDATES_JSON===` |
@@ -592,7 +592,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
 | 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型分好附 `move_hint` 改正命令，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
 | 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目和忽略（模型判断不属于该项目或与工作无关的资料也转到这里）；上传人不可用时发全部管理员 |
-| 20 | 温故知新待审建议 | `build_candidates_card(items, remaining)` | 对话建议（答复后立即发到原会话）、会议行动项（按节奏私聊推送给项目 PM 和绑定该项目的管理员）、`/inbox`；按钮 `candidate_approve` / `candidate_ignore` / `candidate_approve_all` / `candidate_ignore_all` / `candidate_more`，只带候选编号，状态从 `candidates` 表读，点击时按当前权限校验 |
+| 20 | 待审建议（温故知新统一审核卡） | `build_candidates_card(items, remaining)` | 对话建议（答复后立即发到原会话）、会议行动项（按节奏私聊推送给项目 PM 和绑定该项目的管理员）、`/inbox`；按钮 `candidate_approve` / `candidate_ignore` / `candidate_approve_all` / `candidate_ignore_all` / `candidate_more`，只带候选编号，状态从 `candidates` 表读，点击时按当前权限校验 |
 | 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
 
 **卡片交互 action 汇总**：
@@ -615,13 +615,29 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `agent_continue` / `agent_decline` | `value` 带 `continuation_id`。提问人同意后卡片回执，后台续跑并在原会话发送新消息。拒绝后原卡更新为已结束。越权、过期、重复点击只回 toast |
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
-**卡片2分组**（kind/type 决定所在分组，无内容的组不显示）：
+**卡片2、20 分组**（`feishu._SUGGESTION_SECTIONS`，kind/type 决定所在分组，无内容的组不显示）：
 - ⚠️ 风险/问题：`kind=new_fact`，type∈{risk,issue,blocker,dependency}
 - 📅 里程碑：`kind=new_fact`，type=milestone
 - 📋 知识/决策/信息：`kind=new_fact`，其余 type
-- ☐ 待办事项：`kind=new_todo`
+- ☐ 新增待办：`kind=new_todo`（还不是待办，入库后才有 #T 编号；会议行动项也在这组，来源行写「会议行动项，来自 M12《标题》（日期）」）
 - ⏰ 定时任务：`kind=new_schedule`（确认后写入 `agent_schedules`）
 - ✏️ 更新建议：`kind∈{update_fact,update_todo}`
+
+## 界面用词（2026-12-08 定）
+
+卡片、命令帮助、回执、PM手册和给模型的提示都按这张表用词，新功能沿用：
+
+| 界面叫法 | 指什么 | 代码里 |
+|---------|-------|-------|
+| 待审建议 | AI 提出、等人确认的台账变更：新增待办、新增事项（风险、里程碑、决策等）、改已有条目、定时任务。点「入库」前不算数 | `candidates` 表，卡片20 |
+| 收件箱 | `/inbox`，列出本人可审的全部待审建议 | `candidates.command` / `inbox_card` |
+| 待办 | 已入库的台账待办，带 #T 编号，`/todo list` 查看 | `todos` 表 |
+| 行动项 | 会议纪要里的一条分工。先作为待审建议送审，入库后成为待办，并回填 `meeting_items.todo_id` | `meeting_items(kind=action)` |
+| 洗盘建议 | 洗盘报告的合并/清洗建议，暂不进收件箱（第 4 阶段并入待审建议） | `pending_commands` 等，卡片2、5、6 |
+
+- 待审建议里的新待办叫「新增待办」或「新增待办的建议」，不单独叫「待办」；「候选」只在代码和设计文档里用，界面上不出现。
+- 待审建议卡的动作统一为「入库」「忽略」；入库后行尾写「已入库：待办 #T12」「已入库：事项 #12」「已入库：定时任务 3」。
+- `待审批` 是另一回事：账号注册和加入项目的申请。
 
 ## 已知坑
 - SSH 登录用 `duyingfang` 而非 `root`

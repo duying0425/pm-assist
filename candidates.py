@@ -1,4 +1,4 @@
-"""温故知新：待审队列（docs/项目自动化/温故知新.md 第 4 节）。
+"""温故知新：待审队列（docs/项目自动化/温故知新.md 第 4 节）。界面上叫「待审建议」，入口 /inbox 叫「收件箱」。
 
 AI-proposed ledger changes wait here until a person approves or ignores them. The queue exists only because
 people review slowly: a card may be clicked days later, long after the 30-minute `pending_notes` would have
@@ -314,16 +314,16 @@ def inbox_card(user: dict | None, *, exclude: list[int] | None = None) -> dict |
 
 
 def command(user: dict, text: str) -> dict | str:
-    """/inbox [all]: pending changes as a review card; `all` also lists what was handled in the last 7 days."""
+    """/inbox [all] (收件箱): pending changes as a review card; `all` also lists what was handled in the last 7 days."""
     if not access.is_active_staff(user):
         return "此命令仅限项目经理PM和管理员使用。"
     projects = access.review_projects(user)
     if not projects:
-        return "你还没有绑定项目，没有可审的建议。发 /start 查看项目并申请加入。"
+        return "你还没有绑定项目，收件箱里没有可审的待审建议。发 /start 查看项目并申请加入。"
     if text.split()[1:2] == ["all"]:
         since = _stamp(_now() - timedelta(days=7))
         done = db.list_candidates(projects=projects, status=None, reviewed_since=since)
-        lines = [f"待审 {len(db.list_candidates(projects=projects))} 条。最近 7 天处理 {len(done)} 条："]
+        lines = [f"收件箱：待审建议 {len(db.list_candidates(projects=projects))} 条。最近 7 天处理 {len(done)} 条："]
         for c in done[-20:]:
             title = c["payload"].get("title") or c["payload"].get("entity_title") or ""
             target = f"（#{'T' if c['target_type'] == 'todo' else ''}{c['target_id']}）" if c.get("target_id") else ""

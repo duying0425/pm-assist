@@ -227,7 +227,7 @@ class MeetingActionTests(IntakeTestCase):
                                                         "meeting_item_id": item_id}])
         self.assertEqual(1, len(self.pending()))
         self.assertIn(f"'id': {self.pending()[0]['id']}", str(card))
-        self.assertIn(f"来自会议 M{meeting_id}《719 项目周会》", str(card))
+        self.assertIn(f"会议行动项，来自 M{meeting_id}《719 项目周会》", str(card))
 
     def test_expire_marks_old_rows(self):
         self.meeting()

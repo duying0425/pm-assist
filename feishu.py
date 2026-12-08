@@ -810,13 +810,13 @@ _TYPE_TAG = {
 }
 
 
-# ── AI 建议确认卡片（统一入口）────────────────────────────────
+# ── 建议卡片：待审建议卡（candidates）与洗盘建议卡（pending_commands）共用分组 ──────────
 
 _SUGGESTION_SECTIONS = [
     ("risk_fact",    "⚠️ 风险 / 问题"),
     ("schedule_fact","📅 里程碑"),
     ("other_fact",   "📋 知识 / 决策 / 信息"),
-    ("todo",         "☐ 待办事项"),
+    ("todo",         "☐ 新增待办"),
     ("schedule",     "⏰ 定时任务"),
     ("update",       "✏️ 更新建议"),
     ("merge",        "🔀 合并建议"),
@@ -919,7 +919,7 @@ def _suggestion_row_text(item: dict) -> str:
 
 
 def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
-    """AI建议确认卡片：按类型分组，实时状态更新，支持逐条/批量保存跳过。"""
+    """洗盘建议确认卡片（旧 pending_commands）：按类型分组，实时状态更新，支持逐条/批量保存跳过。"""
     groups: dict[str, list[tuple[int, dict]]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
     for i, item in enumerate(items[:10]):
         groups[_suggestion_group(item)].append((i, item))
@@ -967,16 +967,16 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
     processed = n_saved + n_skipped
 
     if processed >= total and total > 0:
-        title_text = f"✅ AI 建议处理完毕（保存 {n_saved} · 跳过 {n_skipped}）"
+        title_text = f"✅ 洗盘建议处理完毕（保存 {n_saved} · 跳过 {n_skipped}）"
         header_color = "green"
         elements.append({"tag": "hr"})
         elements.append(_md(
-            f"共处理 {total} 项 AI 建议：新增/更新 {n_saved} 项，跳过 {n_skipped} 项。"
+            f"共处理 {total} 项洗盘建议：保存 {n_saved} 项，跳过 {n_skipped} 项。"
         ))
     else:
         title_text = (
-            f"💡 AI 建议（已处理 {processed}/{total}）" if processed > 0
-            else f"💡 AI 建议（{total} 项）"
+            f"💡 洗盘建议（已处理 {processed}/{total}）" if processed > 0
+            else f"💡 洗盘建议（{total} 项）"
         )
         header_color = "green" if processed > 0 else "blue"
         elements.extend([
@@ -1021,8 +1021,8 @@ def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
         lines.append(f"⚠️ {similar.get('note', '可能重复')}：{similar.get('ref', '')}")
     status = candidate["status"]
     if status == "approved":
-        prefix = {"todo": "#T", "fact": "#", "schedule": "定时任务 "}.get(candidate["target_type"], "#")
-        lines.append(f"✅ 已入库 {prefix}{candidate.get('target_id') or ''}".rstrip())
+        prefix = {"todo": "待办 #T", "fact": "事项 #", "schedule": "定时任务 "}.get(candidate["target_type"], "#")
+        lines.append(f"✅ 已入库：{prefix}{candidate.get('target_id') or ''}".rstrip())
     elif status == "ignored":
         lines.append("⏭ 已忽略")
     elif status == "expired":
@@ -1033,7 +1033,7 @@ def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
 
 
 def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
-    """温故知新统一审核卡：所有来源的待审变更共用。按钮只带候选编号，状态每次从数据库读出后重建。"""
+    """待审建议卡（温故知新统一审核卡）：所有来源共用。按钮只带内部编号，状态每次从数据库读出后重建。"""
     ids = [c["id"] for c in items]
     mixed = len({c.get("project") or "" for c in items}) > 1
     groups: dict[str, list[dict]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
@@ -1067,8 +1067,12 @@ def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
         header = _header(f"✅ {label}（已处理 {len(items)} 项）", "green")
     else:
         header = _header(f"💡 {label}（{pending} 项待确认）", "blue")
-    buttons = []
+    buttons, notes = [], []
     if pending:
+        # 待审建议还不是待办：入库前不在 /todo list 里（用词约定见 CLAUDE.md「界面用词」）
+        new_todo = any(c["status"] == "pending" and c.get("target_type") == "todo" and c.get("op") == "add"
+                       for c in items)
+        notes.append("点「入库」后才写进台账" + ("，新增待办入库后才会出现在 /todo list。" if new_todo else "。"))
         buttons += [
             {"tag": "button", "text": {"tag": "plain_text", "content": "本页全部入库"}, "type": "primary",
              "value": {"action": "candidate_approve_all", "ids": ids}},
@@ -1076,9 +1080,11 @@ def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
              "value": {"action": "candidate_ignore_all", "ids": ids}},
         ]
     if remaining > 0:
-        elements.extend([{"tag": "hr"}, _md(f"还有 {remaining} 条待审。也可随时私聊发送 /inbox 查看。")])
+        notes.append(f"收件箱里还有 {remaining} 条待审建议，可随时私聊发 /inbox 查看。")
         buttons.append({"tag": "button", "text": {"tag": "plain_text", "content": "下一批"}, "type": "default",
                         "value": {"action": "candidate_more", "ids": ids}})
+    if notes:
+        elements.extend([{"tag": "hr"}, _md("\n".join(notes))])
     if buttons:
         elements.extend([{"tag": "hr"}, _button_row(buttons)])
     return _card(elements, header=header, forward=False)

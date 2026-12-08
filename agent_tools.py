@@ -480,7 +480,7 @@ _LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo")
 
 
 @tool("propose_ledger_changes",
-      "生成台账入库或更新建议。不会直接写入：服务端在你的答复之后发送确认卡片，用户逐条确认后才入库。"
+      "生成台账入库或更新建议（待审建议）。不会直接写入：服务端在你的答复之后发送待审建议卡，用户逐条点「入库」后才写入。"
       "items 每项含 kind（new_fact | new_todo | update_fact | update_todo）。new_fact 需 type、title，可带 body、"
       "priority、owner、due_date；new_todo 需 title，可带 body、priority、owner、due_date、source_fact_id、plan_id；"
       "会议行动项转待办时带 find_meetings 返回的 meeting_item_id，确认后关联待办；已有 todo 编号的行动项不用再次提议。"
@@ -502,7 +502,7 @@ def propose_ledger_changes(args, ctx):
             clean = ledger.from_proposal({k: v for k, v in item.items() if k != "meeting_item_id"}, project).payload
             if clean["kind"] == "new_todo" and item.get("meeting_item_id") is not None:
                 if not _meeting_offer(ctx):
-                    raise ValueError("会议行动项请在私聊中查询并生成待办建议。")
+                    raise ValueError("会议行动项请在私聊中查询后再提出入库建议。")
                 value = str(item["meeting_item_id"])
                 if not value.isdecimal() or len(value) > 18:
                     raise ValueError("meeting_item_id 请填写 find_meetings 返回的行动项数字编号。")
@@ -514,7 +514,7 @@ def propose_ledger_changes(args, ctx):
                     ctx.ids.add(todo)
                     continue
                 if action_id in action_ids:
-                    raise ValueError("该行动项已有待确认建议，请在卡片上确认。")
+                    raise ValueError("该行动项已在待审建议里，请提示用户在卡片上确认或发 /inbox 查看。")
                 clean = ledger.from_proposal({**clean, "meeting_item_id": action_id}, project).payload
                 action_ids.add(action_id)
             accepted.append(clean)
@@ -527,7 +527,8 @@ def propose_ledger_changes(args, ctx):
     _trace(ctx, f"propose_ledger_changes → 待确认 {len(accepted[:room])} 项，退回 {len(rejected)} 项")
     result = {"accepted": len(accepted[:room]), "rejected": rejected}
     if accepted[:room]:
-        result["note"] = "确认卡片会在你的答复之后发送，用户确认前不会写入。请在答复中提示用户在卡片上确认。"
+        result["note"] = ("待审建议卡会在你的答复之后发送，用户点「入库」前不会写入。答复里称它们为待审建议"
+                          "（例如「新增待办的建议」），提示用户在卡片上确认，不要说已新增待办。")
     if any("todo" not in item for item in rejected):
         result["next"] = "按 reason 修正需要修改的条目后，可再次调用。"
     return result

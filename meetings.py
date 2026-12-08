@@ -844,7 +844,7 @@ def _line_text(line: dict) -> str:
 def _action_text(item: dict) -> str:
     action = _action(item)
     done = "x" if action["done"] else " "
-    todo = action["todo"] or "待办未关联"
+    todo = action["todo"] or "未记成待办"
     return f"- [{done}] {action['owner'] or '负责人未明'} | {action['due'] or '期限未明'} | {action['text']}（行动项 {action['meeting_item_id']}，{todo}）"
 
 
@@ -1002,7 +1002,7 @@ def action_candidates(project: str) -> list[dict]:
             "body": f"来自会议 {label} 的行动项：{row['text']}",
             "meeting_action": {"meeting_id": row["meeting_id"], "owner": row["owner"], "due": row["due"],
                                "text": row["text"], "item_id": row["id"]},
-            "origin_ref": f"M{row['meeting_id']}", "reason": f"来自会议 {label}",
+            "origin_ref": f"M{row['meeting_id']}", "reason": f"会议行动项，来自 {label}",
         })
     return proposals
 

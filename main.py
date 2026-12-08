@@ -331,11 +331,11 @@ def _sanitize_ai_execution_claims(text: str, will_send_card: bool = False) -> st
         return text
     if will_send_card:
         return (
-            "**提示：** AI 检测到可保存的建议，已弹出确认卡片，请按需确认入库。\n\n"
+            "**提示：** 下面提到的内容还没入库，已作为待审建议发卡片，点「入库」后才会写进台账。\n\n"
             + text
         )
     return (
-        "**提示：** AI 提及了可记录的信息，但本次未生成确认卡片。如需保存，请用 `/note`、`/risk add` 或 `/todo` 命令手动记录。\n\n"
+        "**提示：** AI 提及了可记录的信息，但本次没有生成待审建议，台账未改动。如需保存，请用 `/note`、`/risk add` 或 `/todo` 命令手动记录。\n\n"
         + text
     )
 
@@ -2025,7 +2025,7 @@ async def _handle_text_confirmation(chat_id: str, text: str, actor: str = "") ->
     elif pending:
         db.clear_pending_commands(chat_id)
     if n_saved:
-        saved_parts.append(f"AI 建议 {n_saved} 项")
+        saved_parts.append(f"建议 {n_saved} 项")
 
     for item in merge_items:
         _apply_merge_item(item)
@@ -3032,9 +3032,10 @@ async def _handle_admin_fact_decompose(text: str, chat_id: str = "", requested_b
         card = await asyncio.to_thread(
             candidates.submit, chat_id, project, requested_by, [{**t, "kind": "new_todo"} for t in todos])
         if not card:
-            return "分解出的待办都不完整，未生成建议。"
+            return "拆出的条目都不完整，没有生成待审建议。"
         await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return f"已为 #{fact_id}《{fact['title'][:20]}》生成 {len(todos)} 条待办建议，请在卡片中确认。"
+        return (f"已为 #{fact_id}《{fact['title'][:20]}》拆出 {len(todos)} 条待审建议（新增待办），"
+                "在卡片上点「入库」后才成为待办。")
     # 无 chat_id 时直接入库（兜底，正常不会走到这里）
     saved: list[tuple[int, str]] = []
     for t in todos:
@@ -3980,7 +3981,8 @@ _TODO_HELP = (
     "- `/todo update [ID] [字段] [值]` 更新 `title|body|priority|owner|due_date`，"
     "优先级可用 `high|medium|low`\n"
     "- `/todo done [ID]` 标记完成\n"
-    "- `/todo cancel [ID]` 取消待办"
+    "- `/todo cancel [ID]` 取消待办\n\n"
+    "AI 提出的新待办先进收件箱（`/inbox`），入库后才出现在这里。"
 )
 _REVIEW_HELP = (
     "**AI 洗盘**\n\n"
@@ -4033,7 +4035,7 @@ _ADMIN_FACT_HELP = (
     "- `/admin fact delete [ID]` 删除条目\n"
     "- `/admin fact add [类型] [标题] [| 正文]` 新增条目。常用类型包括 "
     "`risk|issue|blocker|dependency|milestone|decision|team|client|knowledge|process|org`\n"
-    "- `/admin fact decompose [ID]` 用 AI 将风险拆成待办，卡片确认后入库"
+    "- `/admin fact decompose [ID]` 用 AI 将风险拆成待审建议（新增待办），在卡片上入库后成为待办"
 )
 _ADMIN_REVIEW_HELP = (
     "**洗盘管理**\n\n"
@@ -4102,7 +4104,7 @@ def _help_text(role: str, status: str) -> str:
     conversation = (
         "**会话**\n\n"
         "- 私聊可直接发消息与 AI 对话\n"
-        "- `/clear` 清除当前会话历史、待确认项和后台文件任务（AI 建议卡仍可在 `/inbox` 中确认）"
+        "- `/clear` 清除当前会话历史、待确认项和后台文件任务（待审建议不受影响，仍在收件箱 `/inbox` 里）"
     )
     sections = [common, conversation, _SCHEDULE_HELP]
     if role in ("pm", "super_admin"):
@@ -4114,10 +4116,11 @@ def _help_text(role: str, status: str) -> str:
             "创建定时任务可在私聊说「每周五下午五点提醒我检查到期待办」，然后确认卡片。"
         )
         inbox = (
-            "**待审建议**\n\n"
-            "- `/inbox` 查看待确认的 AI 建议（对话建议、会议行动项等），在卡片上逐条入库或忽略\n"
-            "- `/inbox all` 同时列出最近 7 天已处理的建议\n\n"
-            "建议卡在 30 天内都可以确认；会议归入项目后，未入库的行动项会自动送来审核。"
+            "**收件箱（待审建议）**\n\n"
+            "- `/inbox` 打开收件箱：AI 提出、等你确认的待审建议（对话里提的、会议行动项等），在卡片上逐条入库或忽略\n"
+            "- `/inbox all` 同时列出最近 7 天已处理的\n\n"
+            "待审建议 30 天内都可以确认，入库后才写进台账。会议归入项目后，还没记成待办的行动项会作为待审建议自动送来，"
+            "入库后成为待办（#T 编号）。"
         )
         sections.extend((_RISK_HELP, _TODO_HELP, _REVIEW_HELP, _STATUS_HELP, meetings.HELP,
                          notes_and_reminders, inbox, sources.HELP, workspace.command_help(role)))
