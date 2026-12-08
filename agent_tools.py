@@ -13,12 +13,12 @@ import access
 import agent
 from agent import Ctx, ToolError, tool
 import db
+import ledger
 import meetings
 import people
 import workspace
 
-FACT_TYPES = ["risk", "issue", "blocker", "dependency", "milestone", "decision", "process",
-              "team", "client", "org", "knowledge"]
+FACT_TYPES = ledger.FACT_TYPES
 DIMENSIONS = ["risk", "schedule", "decision", "resource", "stakeholder", "scope"]
 READ_ONLY_TOOLS = ("list_directory", "find_files", "read_document", "search_text", "query_todos",
                    "query_facts", "find_meetings", "read_meeting", "query_people", "update_plan")
@@ -41,11 +41,13 @@ def file_projects(ctx: Ctx) -> list[str]:
     if "file_projects" not in ctx.cache:
         names = []
         if _staff(ctx) and ctx.chat_type == "p2p" and ctx.scope_project:
-            project = db.get_project_by_name(ctx.scope_project)
-            if project and project["active"]:
-                binding = workspace.bindings().get(project["id"])
-                if binding and binding["path"] and binding["model_read"]:
-                    names.append(project["name"])
+            saved = workspace.bindings()
+            for name in access.projects_of(ctx.user):  # the current project first
+                project = db.get_project_by_name(name)
+                if project and project["active"]:
+                    binding = saved.get(project["id"])
+                    if binding and binding["path"] and binding["model_read"]:
+                        names.append(project["name"])
         ctx.cache["file_projects"] = names
     return ctx.cache["file_projects"]
 
@@ -67,7 +69,7 @@ def visible_projects(ctx: Ctx) -> list[str]:
     if ctx.chat_type == "group":
         names = [ctx.project] if ctx.project else [p["name"] for p in db.list_projects()]
     else:
-        names = [ctx.user.get("project") or ctx.project or ""]
+        names = access.projects_of(ctx.user) or [ctx.project or ""]
     return [f"{n}（{'目录可读' if n in files else '无可读项目目录'}）" for n in names if n and not access.is_unbound(n)]
 
 
@@ -122,7 +124,10 @@ def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False, user: di
             raise ToolError("no_permission", f"群聊只能查询本群对应的项目「{own}」。")
         return own
     if name and name != own:
-        raise ToolError("no_permission", f"无权访问项目「{name}」，当前用户的项目是「{own}」。")
+        mine = access.projects_of(user)
+        if name in mine and access.can_use_project(user, name):
+            return name
+        raise ToolError("no_permission", f"无权访问项目「{name}」，当前用户的项目是「{'、'.join(mine) or own}」。")
     return own
 
 
@@ -471,57 +476,7 @@ def query_people(args, ctx):
 
 # ── 交互工具 ────────────────────────────────────────────────────
 
-_PROPOSAL_FIELDS = {"owner", "priority", "due_date", "status"}
-
-
-def _check_proposal(item, project):
-    if not isinstance(item, dict):
-        raise ValueError("应为对象")
-    kind = item.get("kind")
-    clean = {"kind": kind}
-    if kind in ("new_fact", "new_todo"):
-        title = str(item.get("title") or "").strip()
-        if not title:
-            raise ValueError("缺少 title")
-        clean.update(title=title[:80], body=str(item.get("body") or "")[:2000],
-                     owner=str(item.get("owner") or "")[:40])
-        if item.get("due_date"):
-            clean["due_date"] = _day(item["due_date"], "due_date")
-        priority = item.get("priority") or ("medium" if kind == "new_todo" else "")
-        if priority not in ("", "high", "medium", "low"):
-            raise ValueError("priority 只能是 high、medium、low")
-        clean["priority"] = priority
-        if kind == "new_fact":
-            if item.get("type") not in FACT_TYPES:
-                raise ValueError("type 取值：" + "、".join(FACT_TYPES))
-            clean["type"] = item["type"]
-        for link in ("source_fact_id", "plan_id"):
-            if item.get(link):
-                fact = db.get_fact(int(item[link]))
-                if not fact or (project and fact["project"] != project):
-                    raise ValueError(f"{link}={item[link]} 不是本项目的事项")
-                clean[link] = int(item[link])
-        return clean
-    if kind in ("update_fact", "update_todo"):
-        if not item.get("id"):
-            raise ValueError("缺少 id（先用查询工具确认）")
-        record = (db.get_fact if kind == "update_fact" else db.get_todo)(int(item["id"]))
-        if not record or (project and record["project"] != project):
-            raise ValueError(f"id={item['id']} 在本项目不存在")
-        field = item.get("field")
-        if field not in _PROPOSAL_FIELDS:
-            raise ValueError("field 只能是 owner、priority、due_date、status")
-        value = str(item.get("value") or "")
-        if field == "priority" and value not in ("high", "medium", "low"):
-            raise ValueError("priority 只能是 high、medium、low")
-        statuses = ("active", "resolved", "archived") if kind == "update_fact" else ("open", "done", "cancelled")
-        if field == "status" and value not in statuses:
-            raise ValueError("status 只能是 " + "、".join(statuses))
-        if field == "due_date":
-            value = _day(value, "value")
-        clean.update(id=int(item["id"]), field=field, value=value)
-        return clean
-    raise ValueError("kind 只能是 new_fact、new_todo、update_fact、update_todo")
+_LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo")
 
 
 @tool("propose_ledger_changes",
@@ -539,10 +494,12 @@ def propose_ledger_changes(args, ctx):
     if ctx.proposal_project and ctx.proposal_project != project:
         raise ToolError("invalid_argument", f"本轮的入库建议只能属于一个项目（已有 {ctx.proposal_project}）。")
     accepted, rejected = [], []
-    action_ids = {item["meeting_item_id"] for item in ctx.proposals if "meeting_item_id" in item}
+    action_ids = {item["meeting_action"]["item_id"] for item in ctx.proposals if item.get("meeting_action")}
     for index, item in enumerate(args["items"]):
         try:
-            clean = _check_proposal(item, project)
+            if not isinstance(item, dict) or item.get("kind") not in _LEDGER_KINDS:
+                raise ValueError("kind 只能是 " + "、".join(_LEDGER_KINDS))
+            clean = ledger.from_proposal({k: v for k, v in item.items() if k != "meeting_item_id"}, project).payload
             if clean["kind"] == "new_todo" and item.get("meeting_item_id") is not None:
                 if not _meeting_offer(ctx):
                     raise ValueError("会议行动项请在私聊中查询并生成待办建议。")
@@ -558,7 +515,7 @@ def propose_ledger_changes(args, ctx):
                     continue
                 if action_id in action_ids:
                     raise ValueError("该行动项已有待确认建议，请在卡片上确认。")
-                clean["meeting_item_id"] = action_id
+                clean = ledger.from_proposal({**clean, "meeting_item_id": action_id}, project).payload
                 action_ids.add(action_id)
             accepted.append(clean)
         except (ValueError, workspace.WorkspaceError) as exc:
@@ -599,7 +556,7 @@ def schedule_task(args, ctx):
             "chat_id": ctx.chat_id, "open_id": ctx.user["open_id"]}
     if len(ctx.proposals) >= 10:
         raise ToolError("budget_exceeded", "本轮建议已满 10 项。")
-    ctx.proposals.append(item)
+    ctx.proposals.append(ledger.from_proposal(item, project or "").payload)
     ctx.proposal_project = ctx.proposal_project or project
     _trace(ctx, f"schedule_task({item['when_text']}) → 待确认")
     return {"when": item["when_text"], "first_run": item["first_run"],

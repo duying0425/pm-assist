@@ -9,6 +9,7 @@
 Each file job runs the same agent harness (`agent.run_task`) with read-only tools.
 """
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 import difflib
 import json
@@ -335,13 +336,13 @@ def _now():
     return datetime.now(workspace.SHANGHAI).replace(tzinfo=None)
 
 
-def add_schedule(item):
-    """Called only after the user confirmed the proposal card."""
+def add_schedule(item, *, conn=None):
+    """Called only after the user confirmed the proposal card (ledger's schedule target)."""
     rule = parse_rule(item["rule"])
     first = next_run(rule, _now())
     if not first:
         raise workspace.WorkspaceError("执行时间已经过去。")
-    with db.get_conn() as conn:
+    with nullcontext(conn) if conn is not None else db.transaction(write=True) as conn:
         count = conn.execute("SELECT COUNT(*) FROM agent_schedules WHERE open_id=? AND status='active'",
                              (item["open_id"],)).fetchone()[0]
         if count >= MAX_SCHEDULES:

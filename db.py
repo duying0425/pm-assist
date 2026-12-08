@@ -296,6 +296,39 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_meeting_sources_token    ON meeting_sources(minute_token);
             CREATE INDEX IF NOT EXISTS idx_meeting_sources_audio    ON meeting_sources(audio_sha256);
             CREATE INDEX IF NOT EXISTS idx_meeting_sources_meeting  ON meeting_sources(meeting_id);
+            -- 温故知新：待审队列。AI 提出的台账变更在人确认前存在这里（docs/项目自动化/温故知新.md 第 4 节）。
+            CREATE TABLE IF NOT EXISTS candidates (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                project      TEXT NOT NULL,
+                origin       TEXT NOT NULL,
+                origin_ref   TEXT NOT NULL DEFAULT '',
+                op           TEXT NOT NULL,
+                target_type  TEXT NOT NULL,
+                target_id    INTEGER,
+                payload      TEXT NOT NULL DEFAULT '{}',
+                reason       TEXT NOT NULL DEFAULT '',
+                fingerprint  TEXT NOT NULL,
+                status       TEXT NOT NULL DEFAULT 'pending',
+                requested_by TEXT NOT NULL DEFAULT '',
+                batch        TEXT NOT NULL DEFAULT '',
+                pushed_at    TEXT,
+                reviewer     TEXT NOT NULL DEFAULT '',
+                reviewed_at  TEXT,
+                error        TEXT NOT NULL DEFAULT '',
+                created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_fingerprint ON candidates(project, fingerprint, batch);
+            -- 一人多项目：users.project 是当前（默认）项目，这里是另外加入的项目（权限规则见 access.projects_of）。
+            CREATE TABLE IF NOT EXISTS user_projects (
+                open_id    TEXT NOT NULL,
+                project    TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (open_id, project)
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_projects_project ON user_projects(project);
+            CREATE INDEX IF NOT EXISTS idx_candidates_status ON candidates(project, status);
+            CREATE INDEX IF NOT EXISTS idx_candidates_batch  ON candidates(batch);
         """)
         selection_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_selections)")}
         if "context" not in selection_columns:
@@ -633,9 +666,9 @@ def get_chat_ids_for_user(open_id: str) -> list[str]:
 
 def add_fact(type_: str, title: str, body: str, status: str = "active",
              priority: str = "", owner: str = "", due_date: str = "",
-             project: str = "默认", source: str = "manual") -> int:
+             project: str = "默认", source: str = "manual", *, conn=None) -> int:
     dimension = TYPE_TO_DIMENSION.get(type_, "scope")
-    with get_conn() as conn:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         cur = conn.execute(
             "INSERT INTO facts(type,dimension,title,body,status,priority,owner,due_date,project,source)"
             " VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -644,13 +677,13 @@ def add_fact(type_: str, title: str, body: str, status: str = "active",
         return cur.lastrowid
 
 
-def get_fact(fact_id: int) -> dict | None:
-    with get_conn() as conn:
+def get_fact(fact_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
     return dict(row) if row else None
 
 
-def update_fact(fact_id: int, **kwargs):
+def update_fact(fact_id: int, *, conn=None, **kwargs):
     allowed = {"type", "dimension", "title", "body", "status", "priority", "owner", "due_date"}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if "type" in fields and "dimension" not in fields:
@@ -659,7 +692,7 @@ def update_fact(fact_id: int, **kwargs):
         return
     sets = ", ".join(f"{k}=?" for k in fields)
     vals = list(fields.values())
-    with get_conn() as conn:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         conn.execute(
             f"UPDATE facts SET {sets}, updated_at=datetime('now','localtime') WHERE id=?",
             (*vals, fact_id),
@@ -867,20 +900,20 @@ def _write_connection():
         yield conn
 
 
-def get_todo(todo_id: int) -> dict | None:
-    with get_conn() as conn:
+def get_todo(todo_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone()
     return dict(row) if row else None
 
 
-def update_todo(todo_id: int, **kwargs):
+def update_todo(todo_id: int, *, conn=None, **kwargs):
     allowed = {"title", "body", "status", "priority", "owner", "due_date"}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if not fields:
         return
     sets = ", ".join(f"{k}=?" for k in fields)
     vals = list(fields.values())
-    with get_conn() as conn:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         conn.execute(
             f"UPDATE todos SET {sets}, updated_at=datetime('now','localtime') WHERE id=?",
             (*vals, todo_id),
@@ -1749,13 +1782,43 @@ def list_users(role: str | None = None, status: str | None = None, *, project: s
         clauses.append("status=?")
         params.append(status)
     if project is not None:
-        clauses.append("project=?")
-        params.append(project)
+        # Members of a project: it is their current project or one they also joined (user_projects).
+        clauses.append("(project=? OR open_id IN (SELECT open_id FROM user_projects WHERE project=?))")
+        params.extend((project, project))
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with closing(get_conn()) as conn:
         return [dict(r) for r in conn.execute(
             f"SELECT * FROM users {where} ORDER BY role, name", params
         ).fetchall()]
+
+
+def get_user_projects(open_id: str, *, conn=None) -> list[str]:
+    """Projects a user joined besides the current one (users.project), oldest first."""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [row["project"] for row in conn.execute(
+            "SELECT project FROM user_projects WHERE open_id=? ORDER BY created_at, project", (open_id,))]
+
+
+def add_user_project(open_id: str, project: str) -> None:
+    with _write_connection() as conn:
+        conn.execute("INSERT OR IGNORE INTO user_projects(open_id, project) VALUES(?,?)", (open_id, project))
+
+
+def remove_user_project(open_id: str, project: str) -> None:
+    with _write_connection() as conn:
+        conn.execute("DELETE FROM user_projects WHERE open_id=? AND project=?", (open_id, project))
+
+
+def switch_user_project(open_id: str, project: str) -> None:
+    """Make `project` the current one; the previous current project stays joined."""
+    with _write_connection() as conn:
+        row = conn.execute("SELECT project FROM users WHERE open_id=?", (open_id,)).fetchone()
+        previous = (row["project"] if row else "") or ""
+        if previous and previous != project:
+            conn.execute("INSERT OR IGNORE INTO user_projects(open_id, project) VALUES(?,?)", (open_id, previous))
+        conn.execute("DELETE FROM user_projects WHERE open_id=? AND project=?", (open_id, project))
+        conn.execute("UPDATE users SET project=?, updated_at=datetime('now','localtime') WHERE open_id=?",
+                     (project, open_id))
 
 
 def get_user_conv_stats() -> dict[str, dict]:
@@ -1775,6 +1838,7 @@ def get_user_conv_stats() -> dict[str, dict]:
 def delete_user(open_id: str):
     with get_conn() as conn:
         conn.execute("DELETE FROM users WHERE open_id=?", (open_id,))
+        conn.execute("DELETE FROM user_projects WHERE open_id=?", (open_id,))
 
 
 # ── 项目管理 CRUD ─────────────────────────────────────────
@@ -1918,10 +1982,14 @@ def _select_meeting(conn, meeting_id: int, visible_to: dict | None, *, indexed: 
 
 
 @contextmanager
-def meeting_transaction(*, write: bool = False):
+def transaction(*, write: bool = False):
+    """A connection with an explicit transaction; write=True takes the write lock up front."""
     with closing(get_conn()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield conn
+
+
+meeting_transaction = transaction
 
 
 def get_meeting_details(meeting_id: int, *, visible_to: dict | None = None,
@@ -2256,3 +2324,173 @@ def pop_pending_item(chat_id: str, index: int) -> tuple[dict | None, list[dict]]
         else:
             conn.execute("DELETE FROM pending_notes WHERE chat_id=?", (chat_id,))
         return saved, items
+
+
+# ── 温故知新：待审队列 candidates ──────────────────────────────
+# 业务规则在 candidates.py；这里只放 SQL。时间列为 UTC（CURRENT_TIMESTAMP 格式）。
+
+def _candidate_row(row) -> dict | None:
+    if not row:
+        return None
+    item = dict(row)
+    item["payload"] = _json.loads(item.get("payload") or "{}")
+    return item
+
+
+def insert_candidate(conn, *, project: str, origin: str, origin_ref: str, op: str, target_type: str,
+                     payload: dict, reason: str, fingerprint: str, requested_by: str = "",
+                     batch: str = "", target_id: int | None = None) -> int | None:
+    """Returns the new id, or None when the same (project, fingerprint, batch) already exists."""
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO candidates(project,origin,origin_ref,op,target_type,target_id,payload,reason,"
+        "fingerprint,requested_by,batch) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (project, origin, origin_ref, op, target_type, target_id, _json.dumps(payload, ensure_ascii=False),
+         reason, fingerprint, requested_by, batch),
+    )
+    return cur.lastrowid if cur.rowcount else None
+
+
+def find_candidate(conn, project: str, fingerprint: str, *, statuses: tuple[str, ...] = ()) -> dict | None:
+    """The newest candidate with this fingerprint in any batch, optionally limited to some statuses."""
+    sql = "SELECT * FROM candidates WHERE project=? AND fingerprint=?"
+    params: list = [project, fingerprint]
+    if statuses:
+        sql += f" AND status IN ({','.join('?' * len(statuses))})"
+        params.extend(statuses)
+    return _candidate_row(conn.execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone())
+
+
+def get_candidate(candidate_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return _candidate_row(conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone())
+
+
+def get_candidates(ids: list[int], *, conn=None) -> list[dict]:
+    """Candidates in the order of ids; unknown ids are skipped."""
+    if not ids:
+        return []
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        rows = conn.execute(f"SELECT * FROM candidates WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+    found = {row["id"]: _candidate_row(row) for row in rows}
+    return [found[i] for i in ids if i in found]
+
+
+def list_candidates(*, projects: list[str] | None = None, status: str | None = "pending",
+                    batch: str | None = None, origin_ref: str | None = None, background: bool = False,
+                    unpushed: bool = False, reviewed_since: str | None = None, limit: int | None = None,
+                    conn=None) -> list[dict]:
+    """projects=None means every project; background=True means not tied to a chat card (batch='')."""
+    clauses, params = [], []
+    if projects is not None:
+        if not projects:
+            return []
+        clauses.append(f"project IN ({','.join('?' * len(projects))})")
+        params.extend(projects)
+    if status:
+        clauses.append("status=?")
+        params.append(status)
+    if batch is not None:
+        clauses.append("batch=?")
+        params.append(batch)
+    if origin_ref is not None:
+        clauses.append("origin_ref=?")
+        params.append(origin_ref)
+    if background:
+        clauses.append("batch=''")
+    if unpushed:
+        clauses.append("pushed_at IS NULL")
+    if reviewed_since:
+        clauses.append("reviewed_at>=?")
+        params.append(reviewed_since)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = f"SELECT * FROM candidates {where} ORDER BY id"
+    if limit:
+        sql += f" LIMIT {int(limit)}"
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [_candidate_row(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def latest_candidate_batch(origin_ref: str) -> str:
+    with closing(get_conn()) as conn:
+        row = conn.execute(
+            "SELECT batch FROM candidates WHERE origin_ref=? AND batch!='' ORDER BY id DESC LIMIT 1", (origin_ref,),
+        ).fetchone()
+    return row["batch"] if row else ""
+
+
+def finish_candidate(conn, candidate_id: int, status: str, *, reviewer: str,
+                     target_id: int | None = None, error: str = "") -> None:
+    conn.execute(
+        "UPDATE candidates SET status=?, reviewer=?, reviewed_at=CURRENT_TIMESTAMP,"
+        " target_id=COALESCE(?, target_id), error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (status, reviewer, target_id, error[:500], candidate_id),
+    )
+
+
+def mark_candidates_pushed(ids: list[int], at: str) -> None:
+    if not ids:
+        return
+    with _write_connection() as conn:
+        conn.execute(
+            f"UPDATE candidates SET pushed_at=?, updated_at=CURRENT_TIMESTAMP"
+            f" WHERE id IN ({','.join('?' * len(ids))}) AND pushed_at IS NULL", [at, *ids],
+        )
+
+
+def last_candidate_push(project: str) -> str | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT MAX(pushed_at) AS at FROM candidates WHERE project=?", (project,)).fetchone()
+    return row["at"] if row else None
+
+
+def projects_with_unpushed_candidates() -> list[str]:
+    with closing(get_conn()) as conn:
+        return [row["project"] for row in conn.execute(
+            "SELECT DISTINCT project FROM candidates WHERE status='pending' AND batch='' AND pushed_at IS NULL"
+            " ORDER BY project")]
+
+
+def expire_candidates(before: str) -> int:
+    """Pending candidates created before `before` (UTC) become expired."""
+    with _write_connection() as conn:
+        return conn.execute(
+            "UPDATE candidates SET status='expired', updated_at=CURRENT_TIMESTAMP"
+            " WHERE status='pending' AND created_at<?", (before,),
+        ).rowcount
+
+
+def list_unlinked_meeting_actions(project: str, *, conn=None) -> list[dict]:
+    """Open action items of a project's shared meetings that have no todo yet."""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT i.id, i.meeting_id, i.owner, i.due, i.text, m.title, m.day FROM meeting_items i"
+            " JOIN meetings m ON m.id=i.meeting_id"
+            " WHERE m.project=? AND m.status='active' AND m.visibility='project'"
+            " AND i.kind='action' AND i.done=0 AND i.todo_id IS NULL ORDER BY m.day, i.id", (project,))]
+
+
+def find_meeting_actions(conn, meeting_id: int, *, owner: str, due: str, text: str) -> list[dict]:
+    """Current action items of a meeting with these fields (item ids change when the index is rebuilt)."""
+    return [dict(row) for row in conn.execute(
+        "SELECT * FROM meeting_items WHERE meeting_id=? AND kind='action' AND owner=? AND due=? AND text=?"
+        " ORDER BY (todo_id IS NULL) DESC, id", (meeting_id, owner, due, text))]
+
+
+def get_meeting_item(item_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM meeting_items WHERE id=?", (item_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def find_open_todo_by_title(project: str, title: str) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM todos WHERE project=? AND status='open' AND title=? ORDER BY id LIMIT 1",
+                           (project, title)).fetchone()
+    return dict(row) if row else None
+
+
+def find_active_fact_by_title(project: str, type_: str, title: str) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM facts WHERE project=? AND status='active' AND type=? AND title=?"
+                           " ORDER BY id LIMIT 1", (project, type_, title)).fetchone()
+    return dict(row) if row else None

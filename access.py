@@ -38,16 +38,34 @@ def fact_dimensions(user: dict) -> tuple[str, ...] | None:
     return MEMBER_DIMENSIONS if user.get("role") == "member" else None
 
 
+def projects_of(user: dict | None) -> list[str]:
+    """Projects a user belongs to: the current one (users.project) first, then others they joined.
+
+    The current project is the default for commands, menus and the model loop; every listed project may be
+    used when named explicitly. The reserved unbound project is never one of them.
+    """
+    if not user:
+        return []
+    if "projects" in user:
+        extra = user["projects"]
+    else:
+        import db
+        extra = db.get_user_projects(user["open_id"]) if user.get("open_id") else []
+    names = [user.get("project") or "", *extra]
+    return [name for name in dict.fromkeys(names) if name and not is_unbound(name)]
+
+
 def people_project(user: dict, project: str | None) -> str | None:
     """Scope of registered users and ledger entries. None means all projects."""
     if not is_active_user(user):
         raise ProjectAccessError("no_permission")
     if is_active_admin(user):
         return project or None
-    own = user.get("project") or ""
-    if project and project != own:
-        raise ProjectAccessError("no_permission")
-    return own
+    if project:
+        if project not in projects_of(user):
+            raise ProjectAccessError("no_permission")
+        return project
+    return user.get("project") or ""
 
 
 def offers_meeting_tools(user: dict, chat_type: str) -> bool:
@@ -59,7 +77,7 @@ def check_project(user: dict | None, name: str, *, conn=None, scope_first: bool 
 
     if not name:
         raise ProjectAccessError("invalid_argument")
-    in_scope = is_active_staff(user) and (is_active_admin(user) or user.get("project") == name)
+    in_scope = is_active_staff(user) and (is_active_admin(user) or name in projects_of(user))
     if scope_first and not in_scope:
         raise ProjectAccessError("no_permission")
     project = db.get_project_by_name(name, conn=conn) if conn is not None else db.get_project_by_name(name)
@@ -85,7 +103,8 @@ def continuation_scope(user: dict, chat_id: str, chat_type: str) -> dict:
 
     bound = db.get_chat_binding(chat_id) if chat_type == "group" else None
     project = user.get("project") or ""
-    active = [p for p in db.list_projects() if is_active_admin(user) or p["name"] in (project, bound)]
+    own = projects_of(user)
+    active = [p for p in db.list_projects() if is_active_admin(user) or p["name"] in (*own, bound)]
     saved = workspace.bindings() if offers_meeting_tools(user, chat_type) else {}
     files = {p["name"]: saved[p["id"]] for p in active if p["id"] in saved and can_use_project(user, p["name"])}
     return {"role": user.get("role"), "project": project, "binding": bound,
@@ -108,7 +127,7 @@ def is_unbound(project: str | None) -> bool:
 def intake_projects(uploader: dict | None, *, conn=None) -> list[str]:
     """Projects an uploader's materials may be sorted into by rules, the model or a sorting card.
 
-    Only the uploader's own bound project, so nothing lands in another PM's project unless
+    Only the uploader's own projects, so nothing lands in another PM's project unless
     someone moves it deliberately (/meeting move). An admin without a bound project may use
     every active project, matching main._resolve_project.
     """
@@ -117,10 +136,10 @@ def intake_projects(uploader: dict | None, *, conn=None) -> list[str]:
     if not is_active_staff(uploader):
         return []
     active = [project["name"] for project in db.list_projects(conn=conn)]
-    own = uploader.get("project") or ""
-    if not own and is_active_admin(uploader):
+    if not uploader.get("project") and is_active_admin(uploader):
         return active
-    return [name for name in active if name == own]
+    own = projects_of(uploader)
+    return [name for name in active if name in own]
 
 
 def visible_items_sql(user: dict, alias: str) -> tuple[str, list]:
@@ -130,9 +149,50 @@ def visible_items_sql(user: dict, alias: str) -> tuple[str, list]:
     open_id = user.get("open_id", "")
     if is_active_admin(user):
         return f"({item}visibility!='personal' OR {item}uploader=?)", [open_id]
+    own = projects_of(user) or [""]
+    marks = ",".join("?" * len(own))
     return (
-        f"(({item}status='active' AND {item}visibility='project' AND {item}project=?)"
+        f"(({item}status='active' AND {item}visibility='project' AND {item}project IN ({marks}))"
         f" OR ({item}status='active' AND {item}visibility='personal' AND {item}uploader=?)"
         f" OR ({item}status='unassigned' AND {item}uploader=?))",
-        [user.get("project", ""), open_id, open_id],
+        [*own, open_id, open_id],
     )
+
+
+def review_projects(user: dict | None) -> list[str]:
+    """Projects whose review queue (candidates) a user may act on.
+
+    A PM: their projects. An admin: their projects when bound (as in the model loop), otherwise every
+    active project. Nobody reviews the reserved unbound project.
+    """
+    import db
+
+    if not is_active_staff(user):
+        return []
+    if not user.get("project") and is_active_admin(user):
+        return [p["name"] for p in db.list_projects() if not is_unbound(p["name"])]
+    return [name for name in projects_of(user) if can_use_project(user, name)]
+
+
+def project_staff(project: str) -> list[dict]:
+    """Active PMs of a project and admins who joined it (current or additional project)."""
+    import db
+
+    if not project or is_unbound(project):
+        return []
+    return [user for user in db.list_users(status="active", project=project) if is_active_staff(user)]
+
+
+def project_reviewers(project: str) -> list[dict]:
+    """Who receives a project's background review cards: for now the project's staff (later the workspace owner)."""
+    return project_staff(project)
+
+
+def can_review(user: dict | None, project: str, target_type: str = "", payload: dict | None = None) -> bool:
+    """May this user approve or ignore one queued change? Checked again at every click, with current rights.
+
+    A scheduled task belongs to the person who asked for it; ledger changes need the right to use the project.
+    """
+    if target_type == "schedule":
+        return is_active_staff(user) and (payload or {}).get("open_id") == user.get("open_id")
+    return bool(project) and not is_unbound(project) and can_use_project(user, project)

@@ -75,7 +75,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.8.2`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -103,6 +103,8 @@ pm-assist/
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
+├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
+├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
 ├── skills/          # 按需加载的工作方法（Markdown）
@@ -213,6 +215,13 @@ created_at / updated_at
 ```
 open_id / name / role(super_admin|pm|member) / project / status(pending|active|rejected|inactive)
 ```
+`project` 是当前项目（命令、菜单、私聊对话的默认项目）。
+
+**user_projects**（一人多项目）
+```
+open_id / project / created_at，主键 (open_id, project)
+```
+除当前项目外另外加入的项目，角色与 `users.role` 相同。`access.projects_of(user)` 返回「当前项目 + 另外加入的项目」，所有项目权限都从这里取；`db.list_users(project=X)` 同时包含另外加入 X 的人。`/project 项目名` 在已加入的项目间切换当前项目（原当前项目保留为另外加入的项目）。
 
 **projects**
 ```
@@ -253,6 +262,8 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 **system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。
 
 v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8`、`agent_seconds=540`、`agent_result_chars=450000`。`model_context_tokens` 仍按模型窗口配置，缺省 128000。显式设置优先。飞书入口的外层超时取实际 `agent_seconds + 30`，每次同意继续时重新读取预算。
+
+**candidates**（温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(C 编号) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -332,6 +343,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **AI 分解函数**：`decompose_risk(fact)` → 调用 AI 将 risk 条目拆解为 2-6 条可执行 todo（JSON 格式）
 
+**待审队列**：`ledger.from_proposal(item, project)` 校验并返回 `Change`，`ledger.apply(change, project, actor, conn)` 在调用方事务里写入；新增目标类型只 `ledger.register(Target(...))`。`candidates.submit` 把一轮对话的建议作为一个批次入队并返回卡片；`candidates.register_collector(origin, fn)` 注册后台来源（目前 `meetings.action_candidates`），`collect_and_push` 每 10 分钟运行；`candidates.review` 在一个写事务内重新校验、写入并记录结果，重复点击只写一次；`expire` 每天 03:10 运行。
+
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 
 ## 角色与权限系统
@@ -340,7 +353,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 | 角色 | 来源 | 权限概述 |
 |------|------|---------|
 | `super_admin` | .env `ADMIN_OPEN_IDS` 自动注册，或管理员手动提升 | 全部命令 + /admin 系列 + Web 后台；AI 对话按本人项目的 PM 取数 |
-| `pm` | 用户申请，管理员审批 | 完整 PM 工作模式（风险/待办/知识库/AI 提取卡片） |
+| `pm` | 用户申请，管理员审批 | 完整 PM 工作模式（风险/待办/知识库/AI 提取卡片）；可负责多个项目（`user_projects`），权限覆盖所有已加入的项目 |
 | `member` | 用户申请，管理员审批 | 轻量 AI 对话（可查里程碑和组织信息；不注入 todos/risks，不触发提取卡片） |
 | `pending` / `unknown` | 已申请未审批 / 从未发消息 | 仅 /start /join /help /version |
 
@@ -368,6 +381,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - `项目经理PM-杜莹芳（719项目，也是系统管理员，管理操作用 /admin 命令或 Web 后台）`（管理员按 PM 身份对话）
 - `项目经理PM-佟海鹏（雅迪项目）`
 - `项目成员-李浩（雅迪项目）`
+- `项目经理PM-杜莹芳（719、雅迪项目，默认 719）`（一人多项目：私聊台账概况只注入默认项目，问其他项目时模型在工具的 project 参数写明；一轮入库建议只属于一个项目）
 
 ## 命令速查
 
@@ -383,7 +397,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 ```
 @Bot [消息]    AI 对话（深度按角色不同）
 /clear         清除当前会话历史
-/leave         退出当前项目绑定（角色降为 member，账号保留）
+/leave         退出当前项目（还负责其他项目时切到下一个、角色不变；否则角色降为 member，账号保留）
+/project [项目名]  查看自己加入的项目，或切换当前项目（一人多项目）
 
 # 里程碑查看（member/pm/super_admin 均可）
 /schedule list           查看进行中的里程碑
@@ -427,6 +442,10 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 # 定时任务（私聊说“每周五 17:00 提醒我…”生成建议卡，确认后生效）
 /remind list  /remind cancel [ID]
 
+# 待审建议（私聊）
+/inbox             本人可审项目的待审 AI 建议（审核卡）
+/inbox all         另列最近 7 天已处理的
+
 # 项目工作区（私聊）
 /workspace ls|find|read|status|fields|todo 项目 ...
 /workspace task 项目 文件 | 问题   /workspace compare 项目 文件一 | 文件二 | 问题
@@ -453,6 +472,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /admin user list  /admin user show [姓名/open_id]
 /admin user role [open_id] [pm|member|super_admin]
 /admin user project [open_id] [项目名|-]
+/admin user addproject [open_id] [项目名]  /admin user dropproject [open_id] [项目名]   一人多项目
 /admin user approve [open_id]  /admin user reject [open_id]  /admin user remove [open_id]
 
 # 项目管理
@@ -531,7 +551,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 **通用规范**：
 - 卡片发送：`send_reply(chat_id, card_dict)` / `send_reply_to_user(open_id, card_dict)` 统一出口
 - 卡片原地更新：`update_message_card(message_id, card)` → `PATCH /im/v1/messages/{id}`（须含 `update_multi:true`，勿用 `/body` 子路径）
-- pending 存储：AI建议→`pending_commands`；洗盘合并→`pending_merges`；洗盘清洗→`pending_actions`；TTL=30分钟
+- pending 存储：对话 AI 建议和分解建议→`candidates` 表（30 天有效，见卡片 20）；洗盘建议→`pending_commands`；洗盘合并→`pending_merges`；洗盘清洗→`pending_actions`；TTL=30分钟
 
 **卡片一览**：
 
@@ -555,6 +575,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
 | 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型分好附 `move_hint` 改正命令，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
 | 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目和忽略（模型判断不属于该项目或与工作无关的资料也转到这里）；上传人不可用时发全部管理员 |
+| 20 | 温故知新待审建议 | `build_candidates_card(items, remaining)` | 对话建议（答复后立即发到原会话）、会议行动项（按节奏私聊推送给项目 PM 和绑定该项目的管理员）、`/inbox`；按钮 `candidate_approve` / `candidate_ignore` / `candidate_approve_all` / `candidate_ignore_all` / `candidate_more`，只带候选编号，状态从 `candidates` 表读，点击时按当前权限校验 |
 | 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
 
 **卡片交互 action 汇总**：
@@ -637,7 +658,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
-- [ ] 资料完整度感知（A 完整度检查与会议候选 → B 工作区增量提取 → C 人员与一致性 → D 成稿与附件），需求见 `docs/项目自动化/资料完整度感知.md`
+- [ ] 温故知新（1 待审队列与统一审核卡 → 2 知新：带着记忆读材料 → 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
+- [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`
 - [ ] 聊天记录接入（采集端给每条消息编位置索引，按 `pm-chat/1` 上传到历史对话库；微信先由 PC 小上传器直接上传（2026-12-03 确定）：A pm-assist 历史对话库 → B PC 小上传器 → C 事项进候选池；飞书群上传等出现项目群再做），需求见 `docs/项目自动化/聊天记录接入.md`
 - [ ] fact 正文重写：低质量描述生成结构化改写建议，建议走确认卡片，不直接自动覆盖

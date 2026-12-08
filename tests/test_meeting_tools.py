@@ -7,6 +7,7 @@ from intake_support import IntakeTestCase, meeting_doc
 from support import ai_client, db, main, reply
 import agent
 import agent_tools
+import candidates
 import meetings
 
 
@@ -229,21 +230,23 @@ class MeetingToolTests(IntakeTestCase):
         self.assertEqual(1, len(out["rejected"]))
         self.assertEqual(0, db.query_todos("719")["total"])
         for chat in ("chat", "retry-chat"):
-            db.save_pending_commands(chat, main._enrich_suggestions(context.proposals, "719"))
-        with patch.object(main.feishu, "send_reply", AsyncMock()):
-            self.assertTrue(await main._handle_text_confirmation("chat", "确认"))
-        self.assertEqual(0, db.query_todos("719")["total"])
+            candidates.submit(chat, "719", "pm", context.proposals)
+        # The same meeting action asked about in two chats is one queued change, shown on both cards.
+        first, second = candidates.chat_batch("chat"), candidates.chat_batch("retry-chat")
+        self.assertEqual(1, len(first))
+        self.assertEqual([], second)
+        queued = first[0]["id"]
         with patch.object(db, "set_meeting_action_todo", side_effect=RuntimeError("rollback")):
             click = await main._handle_card_trigger({"operator": {"open_id": "pm"}, "action": {"value": {
-                "action": "suggestion_save_one", "chat_id": "chat", "index": 0}}})
+                "action": "candidate_approve", "id": queued, "ids": [queued]}}})
         self.assertEqual("error", click["toast"]["type"])
         self.assertEqual(0, db.query_todos("719")["total"])
-        self.assertEqual("pending", db.get_pending_commands("chat")[0]["status"])
-        for who, chat, action, expected in (("other-pm", "chat", "suggestion_save_one", "error"),
-                                            ("pm", "chat", "suggestion_save_one", "success"),
-                                            ("pm", "retry-chat", "suggestion_save_all", "success")):
+        self.assertEqual("pending", db.get_candidate(queued)["status"])
+        for who, action, expected in (("other-pm", "candidate_approve", "error"),
+                                      ("pm", "candidate_approve", "success"),
+                                      ("pm", "candidate_approve_all", "success")):
             card = await main._handle_card_trigger(
-                {"operator": {"open_id": who}, "action": {"value": {"action": action, "chat_id": chat, "index": 0}}})
+                {"operator": {"open_id": who}, "action": {"value": {"action": action, "id": queued, "ids": [queued]}}})
             self.assertEqual(expected, card["toast"]["type"])
         self.assertEqual(1, db.query_todos("719")["total"])
         detail = meetings.card(int(meeting_id[1:]))

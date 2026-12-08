@@ -998,6 +998,85 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
     return _card(elements, header=_header(title_text, header_color), forward=False)
 
 
+_CANDIDATE_DONE = {"approved": "saved", "ignored": "skipped"}
+
+
+def _candidate_row_text(candidate: dict) -> str:
+    """One queued change: the proposal as the suggestion card renders it, plus where it came from and its result."""
+    payload = {**candidate["payload"], "status": _CANDIDATE_DONE.get(candidate["status"], "pending")}
+    lines = [_suggestion_row_text(payload)]
+    origin = candidate.get("origin_ref", "") if candidate.get("origin") != "chat" else "对话"
+    meta = [f"C{candidate['id']}", origin, candidate.get("project", "")]
+    if candidate["payload"].get("reason") and candidate.get("origin") != "chat":
+        meta.append(candidate["payload"]["reason"][:60])
+    lines.append(" · ".join(filter(None, meta)))
+    similar = candidate["payload"].get("similar")
+    if similar and candidate["status"] == "pending":
+        lines.append(f"⚠️ {similar.get('note', '可能重复')}：{similar.get('ref', '')}")
+    status = candidate["status"]
+    if status == "approved":
+        prefix = {"todo": "#T", "fact": "#", "schedule": "定时任务 "}.get(candidate["target_type"], "#")
+        lines.append(f"✅ 已入库 {prefix}{candidate.get('target_id') or ''}".rstrip())
+    elif status == "ignored":
+        lines.append("⏭ 已忽略")
+    elif status == "expired":
+        lines.append("⌛ 已过期，未入库")
+    elif status == "failed":
+        lines.append(f"⚠️ 未入库：{candidate.get('error', '')[:80]}")
+    return "\n".join(lines)
+
+
+def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
+    """温故知新统一审核卡：所有来源的待审变更共用。按钮只带候选编号，状态每次从数据库读出后重建。"""
+    ids = [c["id"] for c in items]
+    groups: dict[str, list[dict]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
+    for candidate in items:
+        groups[_suggestion_group(candidate["payload"])].append(candidate)
+
+    elements: list[dict] = []
+    for key, title in _SUGGESTION_SECTIONS:
+        if not groups[key]:
+            continue
+        elements.append(_md(f"**{title}**"))
+        for candidate in groups[key]:
+            columns = [{"tag": "column", "width": "weighted", "weight": 4,
+                        "elements": [_lark_div(_candidate_row_text(candidate))]}]
+            if candidate["status"] == "pending":
+                for label, action, kind in (("入库", "candidate_approve", "primary"),
+                                            ("忽略", "candidate_ignore", "default")):
+                    columns.append({"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
+                                    "elements": [{"tag": "button", "text": {"tag": "plain_text", "content": label},
+                                                  "type": kind,
+                                                  "value": {"action": action, "id": candidate["id"], "ids": ids}}]})
+            elements.append({"tag": "column_set", "flex_mode": "none", "columns": columns})
+        elements.append({"tag": "hr"})
+    if elements and elements[-1]["tag"] == "hr":
+        elements.pop()
+
+    pending = sum(1 for c in items if c["status"] == "pending")
+    projects = "、".join(sorted({c["project"] for c in items if c.get("project")}))
+    label = f"待审建议 · {projects}" if projects else "待审建议"
+    if items and not pending:
+        header = _header(f"✅ {label}（已处理 {len(items)} 项）", "green")
+    else:
+        header = _header(f"💡 {label}（{pending} 项待确认）", "blue")
+    buttons = []
+    if pending:
+        buttons += [
+            {"tag": "button", "text": {"tag": "plain_text", "content": "本页全部入库"}, "type": "primary",
+             "value": {"action": "candidate_approve_all", "ids": ids}},
+            {"tag": "button", "text": {"tag": "plain_text", "content": "本页全部忽略"}, "type": "danger",
+             "value": {"action": "candidate_ignore_all", "ids": ids}},
+        ]
+    if remaining > 0:
+        elements.extend([{"tag": "hr"}, _md(f"还有 {remaining} 条待审。也可随时私聊发送 /inbox 查看。")])
+        buttons.append({"tag": "button", "text": {"tag": "plain_text", "content": "下一批"}, "type": "default",
+                        "value": {"action": "candidate_more", "ids": ids}})
+    if buttons:
+        elements.extend([{"tag": "hr"}, _button_row(buttons)])
+    return _card(elements, header=header, forward=False)
+
+
 def build_suggestion_detail_card(item: dict, chat_id: str, index: int) -> dict:
     """AI建议详情卡片：显示完整信息，提供保存/跳过/返回操作。"""
     kind = item.get("kind", "")
@@ -1538,7 +1617,7 @@ def build_user_info_card(user: dict,
 
     role = user.get("role", "member")
     name = user.get("name") or "(未知)"
-    project = user.get("project") or "—"
+    project = "、".join(access.projects_of(user)) or "—"
     role_zh = _ROLE_ZH.get(role, role)
     joined = (user.get("created_at") or "")[:10]
 

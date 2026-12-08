@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
 import main  # noqa: E402  (loads .env through config)
+import candidates  # noqa: E402
 import agent  # noqa: E402
 import config  # noqa: E402
 import db  # noqa: E402
@@ -145,9 +146,11 @@ def seed(tmp: Path) -> dict[str, str]:
             if report.errors or not data.get("meeting_id"):
                 raise ValueError(f"会议样本 {path.name} 未登记：{report.errors}")
             indexed[path.stem] = data["meeting_id"]
-        card = meetings.card(meetings.parse_card_id(indexed["01-delivery-summary"]))
-        action = next(item for item in card["items"] if item["text"] == "发出周会纪要")
-        linked_todo = meetings.save_action_todo(ACTOR["open_id"], action["id"], title=action["text"],
+        meeting_id = meetings.parse_card_id(indexed["01-delivery-summary"])
+        action = next(item for item in meetings.card(meeting_id)["items"] if item["text"] == "发出周会纪要")
+        ref = {"meeting_id": meeting_id, "owner": action["owner"], "due": action["due"], "text": action["text"],
+               "item_id": action["id"]}
+        linked_todo = meetings.save_action_todo(ACTOR["open_id"], ref, title=action["text"],
                                                owner=action["owner"], due_date=action["due"], project="719")
         db.update_todo(linked_todo, status="done")
     return indexed
@@ -173,6 +176,7 @@ async def run_turn(chat: str, text: str, captured: list) -> dict:
     user = db.get_user(ACTOR["open_id"])
     question = db.add_message(chat, "user", text, project="719")
     before = db.ledger_counts()
+    batch_before = db.latest_candidate_batch(chat)
     started = time.monotonic()
     captured.clear()
     await main._agent_turn(chat, "p2p", user, "719", text, question)
@@ -188,7 +192,8 @@ async def run_turn(chat: str, text: str, captured: list) -> dict:
         "meta": json.loads(turn.get("args") or "{}"), "seconds": round(time.monotonic() - started, 1),
         "cards": [c["kind"] for c in captured if c["kind"] != "answer"],
         "writes": [after[key] - before[key] for key in ("todos", "facts")],
-        "pending": db.get_pending_commands(chat)}
+        "pending": [c["payload"] for c in candidates.chat_batch(chat)
+                    if c["status"] == "pending" and c["batch"] != batch_before]}
 
 
 def efficiency(expect: dict, turn: dict) -> dict:

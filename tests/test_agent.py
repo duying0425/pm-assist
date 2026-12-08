@@ -15,6 +15,7 @@ from support import NAS, ai_client, bind, main, reply, setup_world, tool_message
 import agent
 import agent_tools
 import agent_work
+import candidates
 import db
 import workspace
 
@@ -312,8 +313,11 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertEqual(result.proposals[0]["due_date"], "2026-12-05")
         self.assertEqual(result.proposal_project, "719")
         self.assertEqual(len(db.list_todos(status=None)), before)
-        enriched = main._enrich_suggestions(result.proposals, result.proposal_project)
-        self.assertEqual([i["kind"] for i in enriched], ["new_todo", "update_todo"])
+        candidates.submit("chat", result.proposal_project, "pm", result.proposals)
+        queued = candidates.chat_batch("chat")
+        self.assertEqual([(c["target_type"], c["op"], c["status"]) for c in queued],
+                         [("todo", "add", "pending"), ("todo", "update", "pending")])
+        self.assertEqual(len(db.list_todos(status=None)), before)
 
     def test_ask_user_ends_tool_use(self):
         result, api = self.ask([reply(calls=[("ask_user", {"question": "哪个项目？", "options": ["719", "other"]})]),
@@ -512,8 +516,9 @@ class ConversationFlowTests(unittest.TestCase):
             reply(calls=[("propose_ledger_changes", {"items": [{"kind": "new_todo", "title": "整理纪要"}]})]),
             reply("已生成确认卡片，请确认。")])
         self.assertEqual(len(db.list_todos(status=None)), count)
-        pending = db.get_pending_commands("chat")
-        self.assertEqual([(i["kind"], i["title"], i["project"]) for i in pending], [("new_todo", "整理纪要", "719")])
+        pending = candidates.chat_batch("chat")
+        self.assertEqual([(c["payload"]["kind"], c["payload"]["title"], c["project"]) for c in pending],
+                         [("new_todo", "整理纪要", "719")])
         self.assertTrue(any(isinstance(c, dict) for c in self.sent))
 
     def test_schedule_is_proposed_confirmed_and_fired_as_a_turn(self):
@@ -532,9 +537,11 @@ class ConversationFlowTests(unittest.TestCase):
             reply("已生成定时任务建议，请在卡片上确认。")], who="admin")
         with db.get_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_schedules").fetchone()[0], 0)
-        pending = db.get_pending_commands("chat")
-        self.assertEqual(pending[0]["kind"], "new_schedule")
-        main._card_suggestion_save_one({"index": 0}, "chat")
+        pending = candidates.chat_batch("chat")
+        self.assertEqual(pending[0]["payload"]["kind"], "new_schedule")
+        refused = candidates.handle_card({"action": "candidate_approve", "id": pending[0]["id"]}, "pm")
+        self.assertEqual("error", refused["toast"]["type"])  # a scheduled task belongs to who asked for it
+        candidates.handle_card({"action": "candidate_approve", "id": pending[0]["id"]}, "admin")
         self.assertIn("每周五 17:00", agent_work.remind_command("admin", "/remind list"))
         with db.get_conn() as conn:
             conn.execute("UPDATE agent_schedules SET next_run='2026-01-01 00:00'")

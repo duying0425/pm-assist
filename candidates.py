@@ -1,0 +1,325 @@
+"""温故知新：待审队列（docs/项目自动化/温故知新.md 第 4 节）。
+
+AI-proposed ledger changes wait here until a person approves or ignores them. The queue exists only because
+people review slowly: a card may be clicked days later, long after the 30-minute `pending_notes` would have
+expired. After review only the row (with its fingerprint) stays, so an ignored change is not proposed again.
+
+Two ways in, one way out:
+- `submit`: proposals from a conversation turn become one batch and one card in that chat, right away.
+- collectors (`register_collector`): background sources such as meeting action items return proposals for a
+  project; `collect` queues new ones and `push` sends them to the project's reviewers on a schedule.
+- `review`: approve or ignore one change. Approving re-checks it through `ledger` and writes it in the same
+  transaction that records the decision, so repeated or concurrent clicks write once.
+
+Nothing here knows about a specific source or target type: sources only add a collector, targets only
+register with `ledger`. Permissions come from `access`, SQL from `db`.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+
+import access
+import db
+import ledger
+import workspace
+
+log = logging.getLogger(__name__)
+
+PAGE = 10
+CHAT = "chat"
+_STAMP = "%Y-%m-%d %H:%M:%S"  # same text form as SQLite CURRENT_TIMESTAMP (UTC)
+
+_collectors: dict[str, Callable[[str], list[dict]]] = {}
+
+
+def register_collector(origin: str, collect_fn: Callable[[str], list[dict]]) -> None:
+    """collect_fn(project) returns proposals (ledger shape) plus optional `origin_ref` and `reason`."""
+    _collectors[origin] = collect_fn
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime(_STAMP)
+
+
+def _parse(stamp: str) -> datetime:
+    return datetime.strptime(stamp[:19], _STAMP).replace(tzinfo=timezone.utc)
+
+
+def _ttl() -> timedelta:
+    return timedelta(days=float(db.get_setting("candidate_ttl_days", "30")))
+
+
+def _stale(candidate: dict, now: datetime | None = None) -> bool:
+    return candidate["status"] == "pending" and (now or _now()) - _parse(candidate["created_at"]) > _ttl()
+
+
+# ── 入队 ─────────────────────────────────────────────────────
+
+def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = "", batch: str = "",
+            origin_ref: str = "") -> tuple[int | None, dict | None]:
+    """Returns (new id, None) or (None, the existing candidate it repeats)."""
+    change = ledger.from_proposal(item, project)
+    fingerprint = ledger.fingerprint(change)
+    # A chat card may repeat a change someone ignored before (the person is asking again); a background
+    # source may not. Either way a change already waiting for review is not queued twice.
+    existing = db.find_candidate(conn, project, fingerprint, statuses=("pending",) if batch else ())
+    if existing:
+        return None, existing
+    payload = dict(change.payload)
+    similar = ledger.similar(change, project)
+    if similar:
+        payload["similar"] = similar
+    candidate_id = db.insert_candidate(
+        conn, project=project, origin=origin, origin_ref=item.get("origin_ref") or origin_ref, op=change.op,
+        target_type=change.target_type, payload=payload, reason=payload.get("reason", ""),
+        fingerprint=fingerprint, requested_by=requested_by, batch=batch,
+        target_id=payload.get("id") if change.op != "add" else None,
+    )
+    return candidate_id, None
+
+
+def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict], *, origin: str = CHAT) -> dict | None:
+    """Queue one turn's proposals as a batch for this chat; returns the review card, or None if none was valid."""
+    batch = uuid.uuid4().hex[:12]
+    ids: list[int] = []
+    with db.transaction(write=True) as conn:
+        for item in proposals[:PAGE]:
+            try:
+                candidate_id, existing = _insert(conn, project or "", origin, item, requested_by=requested_by,
+                                                 batch=batch, origin_ref=chat_id)
+            except ValueError as exc:
+                log.info("proposal dropped chat=%s kind=%s reason=%s", chat_id, item.get("kind"), exc)
+                continue
+            chosen = candidate_id or (existing or {}).get("id")
+            if chosen and chosen not in ids:
+                ids.append(chosen)
+    if not ids:
+        return None
+    import feishu
+    return feishu.build_candidates_card(db.get_candidates(ids))
+
+
+def collect() -> int:
+    """Run every collector for every active project; returns how many new changes were queued."""
+    added = 0
+    for project in db.list_projects(active_only=True):
+        name = project["name"]
+        if access.is_unbound(name):
+            continue
+        for origin, collect_fn in _collectors.items():
+            try:
+                proposals = collect_fn(name)
+            except Exception:
+                log.exception("candidate collector failed origin=%s project=%s", origin, name)
+                continue
+            for item in proposals:
+                try:
+                    with db.transaction(write=True) as conn:
+                        candidate_id, _ = _insert(conn, name, origin, item)
+                except ValueError as exc:
+                    log.warning("candidate skipped origin=%s project=%s ref=%s reason=%s",
+                                origin, name, item.get("origin_ref", ""), exc)
+                    continue
+                added += candidate_id is not None
+    if added:
+        log.info("candidates collected: %d new", added)
+    return added
+
+
+# ── 审核 ─────────────────────────────────────────────────────
+
+def _done_text(candidate: dict) -> str:
+    return {"approved": "已入库", "ignored": "已忽略", "expired": "已过期，未入库",
+            "failed": f"未入库：{candidate.get('error', '')}"}.get(candidate["status"], "已处理")
+
+
+def review(candidate_id: int, actor: str, *, approve: bool) -> dict:
+    """Approve or ignore one change. Returns {"ok", "message", "status"}; repeated clicks are harmless."""
+    user = db.get_user(actor) if actor else None
+    try:
+        with db.transaction(write=True) as conn:
+            candidate = db.get_candidate(candidate_id, conn=conn)
+            if not candidate:
+                return {"ok": False, "status": "", "message": f"找不到建议 C{candidate_id}"}
+            if not access.can_review(user, candidate["project"], candidate["target_type"], candidate["payload"]):
+                return {"ok": False, "status": candidate["status"],
+                        "message": f"无权限：你不能处理项目「{candidate['project'] or '本会话'}」的这条建议"}
+            if _stale(candidate):
+                db.finish_candidate(conn, candidate_id, "expired", reviewer="")
+                return {"ok": False, "status": "expired", "message": f"C{candidate_id} 已过期，未入库"}
+            if candidate["status"] != "pending":
+                return {"ok": True, "status": candidate["status"], "already": True,
+                        "message": f"C{candidate_id} {_done_text(candidate)}"}
+            if not approve:
+                db.finish_candidate(conn, candidate_id, "ignored", reviewer=actor)
+                return {"ok": True, "status": "ignored", "message": f"已忽略 C{candidate_id}"}
+            conn.execute("SAVEPOINT candidate_apply")
+            try:
+                change = ledger.from_proposal(candidate["payload"], candidate["project"])
+                target_id = ledger.apply(change, project=candidate["project"], actor=actor, conn=conn)
+            except (ValueError, workspace.WorkspaceError) as exc:
+                conn.execute("ROLLBACK TO candidate_apply")
+                conn.execute("RELEASE candidate_apply")
+                db.finish_candidate(conn, candidate_id, "failed", reviewer=actor, error=str(exc))
+                return {"ok": False, "status": "failed", "message": f"C{candidate_id} 未入库：{exc}"}
+            conn.execute("RELEASE candidate_apply")
+            db.finish_candidate(conn, candidate_id, "approved", reviewer=actor, target_id=target_id)
+            return {"ok": True, "status": "approved", "target_id": target_id, "message": f"已入库 C{candidate_id}"}
+    except Exception:
+        # Nothing was written: the whole transaction rolled back and the change is still pending.
+        log.exception("candidate review failed id=%s", candidate_id)
+        return {"ok": False, "status": "pending", "message": "保存失败，请稍后重试。"}
+
+
+def handle_card(value: dict, actor: str) -> dict:
+    """Feishu callback for the review card. The card carries candidate ids only; state comes from the DB."""
+    action = value.get("action", "")
+    ids = [int(i) for i in value.get("ids") or [] if str(i).isdecimal()][:PAGE]
+    if action == "candidate_more":
+        card = inbox_card(db.get_user(actor) if actor else None, exclude=ids)
+        if not card:
+            return {"toast": {"type": "info", "content": "没有更多待审建议"}}
+        return {"toast": {"type": "info", "content": "已加载下一批"}, "card": {"type": "raw", "data": card}}
+    if action in ("candidate_approve", "candidate_ignore"):
+        targets = [int(value.get("id", 0))]
+    elif action in ("candidate_approve_all", "candidate_ignore_all"):
+        targets = [c["id"] for c in db.get_candidates(ids) if c["status"] == "pending"]
+    else:
+        return {"toast": {"type": "info", "content": "该按钮已失效"}}
+    approve = action.startswith("candidate_approve")
+    results = [review(candidate_id, actor, approve=approve) for candidate_id in targets]
+    failed = [r for r in results if not r["ok"]]
+    if len(results) == 1:
+        toast = {"type": "success" if results[0]["ok"] else "error", "content": results[0]["message"][:60]}
+    else:
+        done = len(results) - len(failed)
+        verb = "入库" if approve else "忽略"
+        content = f"已{verb} {done} 项" + (f"，{len(failed)} 项未处理：{failed[0]['message'][:30]}" if failed else "")
+        toast = {"type": "error" if failed else "success", "content": content}
+    import feishu
+    shown = ids or targets
+    return {"toast": toast, "card": {"type": "raw", "data": feishu.build_candidates_card(db.get_candidates(shown))}}
+
+
+def chat_batch(chat_id: str) -> list[dict]:
+    """The candidates of the newest card sent in this chat."""
+    batch = db.latest_candidate_batch(chat_id)
+    return db.list_candidates(batch=batch, status=None) if batch else []
+
+
+def confirm_text(chat_id: str, actor: str, *, approve: bool) -> tuple[int, int] | None:
+    """Typed 「保存」/「跳过」: act on the pending changes of the chat's newest card. None if there are none."""
+    pending = [c for c in chat_batch(chat_id) if c["status"] == "pending"]
+    if not pending:
+        return None
+    results = [review(c["id"], actor, approve=approve) for c in pending]
+    done = sum(1 for r in results if r["ok"])
+    return done, len(results) - done
+
+
+# ── 推送、查看与过期 ─────────────────────────────────────────
+
+def _quiet(hour: int) -> bool:
+    start, _, end = db.get_setting("candidate_quiet_hours", "21-8").partition("-")
+    try:
+        start_hour, end_hour = int(start), int(end)
+    except ValueError:
+        return False
+    if start_hour == end_hour:
+        return False
+    return start_hour <= hour or hour < end_hour if start_hour > end_hour else start_hour <= hour < end_hour
+
+
+async def push(now: datetime | None = None) -> int:
+    """Send background changes nobody has seen yet to each project's reviewers; returns cards sent.
+
+    A project gets at most one push per `candidate_push_gap_hours` (default 4), none in quiet hours
+    (`candidate_quiet_hours`, default 21-8 Beijing time); what arrives meanwhile goes into the next card.
+    """
+    import config
+    import feishu
+
+    now = now or _now()
+    if _quiet(now.astimezone(db.SHANGHAI).hour):
+        return 0
+    gap = timedelta(hours=float(db.get_setting("candidate_push_gap_hours", "4")))
+    sent = 0
+    for project in db.projects_with_unpushed_candidates():
+        last = db.last_candidate_push(project)
+        if last and now - _parse(last) < gap:
+            continue
+        fresh = [c for c in db.list_candidates(projects=[project], background=True, unpushed=True)
+                 if not _stale(c, now)]
+        reviewers = access.project_reviewers(project)
+        if not fresh or not reviewers:
+            if fresh:
+                log.warning("candidates waiting but project has no reviewer project=%s", project)
+            continue
+        waiting = len(db.list_candidates(projects=[project]))
+        shown = fresh[:PAGE]
+        card = feishu.build_candidates_card(shown, remaining=max(waiting - len(shown), 0))
+        delivered = 0
+        for user in reviewers:
+            try:
+                await feishu.send_reply_to_user(user["open_id"], card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+                delivered += 1
+            except Exception:
+                log.exception("candidate card failed project=%s recipient=%s", project, user["open_id"])
+        if delivered:
+            db.mark_candidates_pushed([c["id"] for c in fresh], _stamp(now))
+            sent += 1
+    return sent
+
+
+async def collect_and_push() -> None:
+    """Scheduled every few minutes: collectors are cheap SQL, so new meeting items reach reviewers promptly."""
+    try:
+        await asyncio.to_thread(collect)
+        await push()
+    except Exception:
+        log.exception("collect_and_push failed")
+
+
+def expire(now: datetime | None = None) -> int:
+    count = db.expire_candidates(_stamp((now or _now()) - _ttl()))
+    if count:
+        log.info("candidates expired: %d", count)
+    return count
+
+
+def inbox_card(user: dict | None, *, exclude: list[int] | None = None) -> dict | None:
+    """The user's reviewable pending changes, first page; None when there are none."""
+    import feishu
+
+    pending = [c for c in db.list_candidates(projects=access.review_projects(user))
+               if c["id"] not in set(exclude or ()) and not _stale(c)]
+    if not pending:
+        return None
+    return feishu.build_candidates_card(pending[:PAGE], remaining=len(pending) - PAGE)
+
+
+def command(user: dict, text: str) -> dict | str:
+    """/inbox [all]: pending changes as a review card; `all` also lists what was handled in the last 7 days."""
+    if not access.is_active_staff(user):
+        return "此命令仅限项目经理PM和管理员使用。"
+    projects = access.review_projects(user)
+    if not projects:
+        return "你还没有绑定项目，没有可审的建议。发 /start 查看项目并申请加入。"
+    if text.split()[1:2] == ["all"]:
+        since = _stamp(_now() - timedelta(days=7))
+        done = db.list_candidates(projects=projects, status=None, reviewed_since=since)
+        lines = [f"待审 {len(db.list_candidates(projects=projects))} 条。最近 7 天处理 {len(done)} 条："]
+        for c in done[-20:]:
+            title = c["payload"].get("title") or c["payload"].get("entity_title") or ""
+            target = f"（#{'T' if c['target_type'] == 'todo' else ''}{c['target_id']}）" if c.get("target_id") else ""
+            lines.append(f"- C{c['id']} {c['project']} {title[:30]}：{_done_text(c)}{target}")
+        return "\n".join(lines)
+    return inbox_card(user) or "没有待审建议。"

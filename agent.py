@@ -666,7 +666,12 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
                         "公司组织结构仍可用 query_people 查询。需要项目信息时请用户发 /start 申请加入项目。")
     elif projects:
         default = ctx.project or ""
-        sections.append("## 可访问的项目\n" + "\n".join(f"- {p}" for p in projects) + f"\n默认项目：{default}")
+        text = "## 可访问的项目\n" + "\n".join(f"- {p}" for p in projects) + f"\n默认项目：{default}"
+        if len(projects) > 1 and ctx.chat_type == "p2p":
+            text += ("\n用户负责多个项目。问到默认项目以外的项目时，在工具的 project 参数里写明；"
+                     "下面的台账概况只是默认项目的。入库建议一轮只能属于一个项目，"
+                     "从对话中判断不出属于哪个项目时先用 ask_user 问清楚。")
+        sections.append(text)
     skills = [s for s in load_skills().values() if ctx.role in s["roles"]]
     if skills and "load_skill" in {t.name for t in offered_tools(ctx)}:
         sections.append("## 可用方法（需要时用 load_skill 加载全文）\n" +
@@ -697,7 +702,7 @@ def can_see(user: dict, project: str, uses_files: bool) -> bool:
         record = db.get_project_by_name(name)
         if not record or not record["active"]:
             return False
-        if name != user.get("project"):
+        if name not in access.projects_of(user):
             return False
         if uses_files and not (saved.get(record["id"]) or {}).get("model_read"):
             return False

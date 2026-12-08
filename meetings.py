@@ -15,6 +15,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 import access
+import candidates
 import db
 import intake
 import people
@@ -962,17 +963,48 @@ def action_for_todo(user: dict, item_id: int, project: str, *, conn=None) -> dic
         return item
 
 
-def save_action_todo(open_id: str, item_id: int, *, project: str, **fields) -> int:
-    with db.meeting_transaction(write=True) as conn:
+def _current_action(conn, user: dict, action: dict, project: str) -> dict:
+    """The action item a queued todo refers to. Re-indexing a meeting renumbers its items, so it is found again
+    by meeting, owner, due date and text; the item id recorded at proposal time is preferred when it still fits."""
+    rows = db.find_meeting_actions(conn, action["meeting_id"], owner=action["owner"], due=action["due"],
+                                   text=action["text"])
+    rows.sort(key=lambda row: row["id"] != action.get("item_id"))
+    if not rows:
+        raise ValueError(f"会议 M{action['meeting_id']} 中已找不到这条行动项（会议可能已更新），请重新查询会议。")
+    return action_for_todo(user, rows[0]["id"], project, conn=conn)
+
+
+def save_action_todo(open_id: str, action: dict, *, project: str, conn=None, **fields) -> int:
+    """Create the todo for a meeting action item and link them, unless it is linked already."""
+    with nullcontext(conn) if conn is not None else db.meeting_transaction(write=True) as conn:
         user = db.get_user(open_id, conn=conn) or {}
         if not access.can_use_project(user, project, conn=conn):
             raise ValueError("当前用户无权保存到该项目，请重新查询会议并生成建议。")
-        item = action_for_todo(user, item_id, project, conn=conn)
+        item = _current_action(conn, user, action, project)
         if item["todo_id"]:
             return item["todo_id"]
         todo_id = db.add_todo(project=project, conn=conn, **fields)
-        db.set_meeting_action_todo(conn, item_id, todo_id)
+        db.set_meeting_action_todo(conn, item["id"], todo_id)
         return todo_id
+
+
+def action_candidates(project: str) -> list[dict]:
+    """温故知新 collector: open action items of the project's shared meetings that are not in the ledger yet.
+
+    Returns proposals for the review queue; private and unsorted meetings are left out
+    (docs/项目自动化/温故知新.md section 4.4). No model call.
+    """
+    proposals = []
+    for row in db.list_unlinked_meeting_actions(project):
+        label = f"M{row['meeting_id']}《{row['title'] or '未命名会议'}》（{row['day'] or '日期未明'}）"
+        proposals.append({
+            "kind": "new_todo", "title": row["text"], "owner": row["owner"], "due_date": row["due"],
+            "body": f"来自会议 {label} 的行动项：{row['text']}",
+            "meeting_action": {"meeting_id": row["meeting_id"], "owner": row["owner"], "due": row["due"],
+                               "text": row["text"], "item_id": row["id"]},
+            "origin_ref": f"M{row['meeting_id']}", "reason": f"会议 {label} 的行动项尚未入库",
+        })
+    return proposals
 
 
 def _save_route(meeting_id: int, decision: routing.Route, actor: str, *, conn,
@@ -1271,3 +1303,6 @@ def reindex_message(result: dict) -> str:
 
 
 intake.register(schema_prefix, sys.modules[__name__])
+
+
+candidates.register_collector("meeting", action_candidates)

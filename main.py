@@ -17,9 +17,11 @@ import access
 import agent
 import ai_client
 import agent_work
+import candidates
 import db
 import feishu
 import intake
+import ledger
 import people
 import routing
 import workspace
@@ -372,11 +374,12 @@ async def _build_and_save_review(mode: str | None = None, project: str = "") -> 
 
 
 def _get_project_pm_ids(project: str) -> set[str]:
-    ids: set[str] = set()
-    for user in db.list_users(role="pm", status="active"):
-        if user["open_id"] and user.get("project") == project:
-            ids.add(user["open_id"])
-    return ids
+    """Active PMs of a project, including PMs for whom it is an additional project."""
+    return {user["open_id"] for user in access.project_staff(project) if user["role"] == "pm" and user["open_id"]}
+
+
+def _pm_ids_by_project(projects: list[dict]) -> dict[str, set[str]]:
+    return {p["name"]: ids for p in projects if (ids := _get_project_pm_ids(p["name"]))}
 
 
 async def _send_review_to_recipients(recipients: set[str], report: str):
@@ -444,9 +447,15 @@ async def _broadcast_suggestion_items(open_ids: set[str], items: list[dict]):
     log.info("broadcast %d suggestion items to %d users", len(items), len(open_ids))
 
 
-async def _broadcast_review_suggestions(open_ids: set[str], report: str, project: str = ""):
-    items = _collect_review_suggestion_items(report, project)
-    await _broadcast_suggestion_items(open_ids, items)
+async def _send_review_items_to_pms(items_by_project: dict[str, list[dict]], pm_by_project: dict[str, set[str]]):
+    """One review suggestion card per PM. The old card keeps a single pending list per chat
+    (pending_commands), so a PM of several projects gets their projects' items on one card."""
+    per_pm: dict[str, list[dict]] = {}
+    for project, items in items_by_project.items():
+        for uid in pm_by_project.get(project, set()):
+            per_pm.setdefault(uid, []).extend(items)
+    for uid, items in per_pm.items():
+        await _broadcast_suggestion_items({uid}, items)
 
 
 async def _morning_review_and_report():
@@ -457,12 +466,7 @@ async def _morning_review_and_report():
     try:
         effective_mode = _get_review_mode()
 
-        pm_by_project: dict[str, set[str]] = {}
-        for user in db.list_users(role="pm", status="active"):
-            uid = user["open_id"] or ""
-            proj = user["project"] or ""
-            if uid and proj:
-                pm_by_project.setdefault(proj, set()).add(uid)
+        pm_by_project = _pm_ids_by_project(db.list_projects(active_only=True))
 
         # 按项目逐一生成状态汇报 + 洗盘，并保存
         status_by_project: dict[str, str | None] = {}   # AI 状态汇报文本
@@ -515,13 +519,11 @@ async def _morning_review_and_report():
                  project_count, len(base_recipients), len(pm_open_ids))
 
         if effective_mode != _REVIEW_MODE_DIRECT:
-            # PM 各收自己项目的建议卡片
-            for proj_name, full_report in full_reports.items():
-                if not full_report:
-                    continue
-                proj_pm_ids = pm_by_project.get(proj_name, set())
-                if proj_pm_ids:
-                    await _broadcast_review_suggestions(proj_pm_ids, full_report, proj_name)
+            # PM 各收自己项目的建议卡片（负责多个项目的 PM 合并成一张）
+            await _send_review_items_to_pms({
+                proj_name: _collect_review_suggestion_items(full_report, proj_name)
+                for proj_name, full_report in full_reports.items() if full_report
+            }, pm_by_project)
             # 管理员收所有项目建议合并为一张卡片
             all_items: list[dict] = []
             for proj_name, full_report in full_reports.items():
@@ -642,6 +644,9 @@ async def lifespan(app: FastAPI):
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_run_due_schedules, "interval", seconds=60, id="agent_schedules",
                        max_instances=1, coalesce=True)
+    _scheduler.add_job(candidates.collect_and_push, "interval", minutes=10, id="candidates",
+                       max_instances=1, coalesce=True)
+    _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
     startup_notice = None
@@ -850,6 +855,8 @@ async def _handle_card_callback(body: dict) -> dict:
     actor = feishu.card_operator(body)
     if action == "intake_assign":
         return routing.handle_assign(value, actor)
+    if str(action).startswith("candidate_"):
+        return candidates.handle_card(value, actor)
     refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
@@ -1314,111 +1321,18 @@ def _strip_suggestions(text: str) -> str:
     return text
 
 
-def _enrich_suggestions(items: list[dict], project: str | None) -> list[dict]:
-    """为建议条目补充 DB 查询信息（update 类型补充现有值和实体标题）。"""
-    _ALLOWED_UPDATE_FIELDS = {"owner", "priority", "due_date", "status"}
-    _VALID_STATUS = {"update_fact": {"resolved", "active", "archived"}, "update_todo": {"open", "done", "cancelled"}}
-    _VALID_PRIO   = {"high", "medium", "low"}
-    _VALID_KINDS  = {"new_fact", "new_todo", "update_fact", "update_todo", "new_schedule"}
-    _VALID_TYPES  = {"risk", "issue", "blocker", "dependency", "milestone",
-                     "decision", "knowledge", "team", "client", "process", "org"}
-
-    enriched = []
-    for raw in items:
-        item = dict(raw)
-        kind = item.get("kind", "")
-        if kind not in _VALID_KINDS:
-            continue
-
-        item["project"] = project or ""
-        item.setdefault("status", "pending")
-
-        if kind == "new_fact":
-            if item.get("type") not in _VALID_TYPES:
-                item["type"] = "knowledge"
-            if item.get("priority") not in _VALID_PRIO:
-                item["priority"] = ""
-
-        elif kind == "new_todo":
-            if item.get("priority") not in _VALID_PRIO:
-                item["priority"] = "medium"
-
-        elif kind in ("update_fact", "update_todo"):
-            field = item.get("field", "")
-            if field not in _ALLOWED_UPDATE_FIELDS:
-                continue
-            value = str(item.get("value", ""))
-            if field == "status" and value not in _VALID_STATUS[kind]:
-                continue
-            if field == "priority" and value not in _VALID_PRIO:
-                continue
-            # Enrich with current entity info
-            eid = item.get("id")
-            if eid:
-                if kind == "update_fact":
-                    fact = db.get_fact(int(eid))
-                    if fact:
-                        item["entity_title"] = fact.get("title", "")
-                        item["old_value"] = fact.get(field) or "—"
-                    else:
-                        continue  # skip non-existent entity
-                else:
-                    todo = db.get_todo(int(eid))
-                    if todo:
-                        item["entity_title"] = todo.get("title", "")
-                        item["old_value"] = todo.get(field) or "—"
-                    else:
-                        continue
-
-        enriched.append(item)
-    return enriched[:10]
-
-
 def _save_suggestion_item(item: dict, actor: str = "") -> bool:
-    """将一条 AI 建议写入数据库，返回是否成功。"""
+    """将旧建议卡（pending_commands：洗盘合并与清洗，及上线前已发出的卡片）中的一条写入数据库。
+
+    台账条目和定时任务交给 ledger，与待审队列共用同一条校验和写入路径。
+    """
     kind    = item.get("kind", "")
     project = item.get("project") or ""
     try:
-        if kind == "new_fact":
-            ftype = item.get("type", "knowledge")
-            title = item.get("title", "") or item.get("body", "")[:20] or "未命名"
-            db.add_fact(
-                ftype, title, item.get("body", ""),
-                priority=item.get("priority", ""),
-                owner=item.get("owner", ""),
-                due_date=item.get("due_date", ""),
-                source="ai",
-                project=project,
-            )
-        elif kind == "new_todo":
-            fields = dict(
-                title=item.get("title", ""),
-                body=item.get("body", ""),
-                priority=item.get("priority", "medium"),
-                owner=item.get("owner", ""),
-                due_date=item.get("due_date", ""),
-                source_fact_id=item.get("source_fact_id"),
-                plan_id=item.get("plan_id"),
-                source="ai",
-            )
-            if meeting_item_id := item.get("meeting_item_id"):
-                meetings.save_action_todo(actor, meeting_item_id, project=project, **fields)
-            else:
-                db.add_todo(project=project, **fields)
-        elif kind == "new_schedule":
-            agent_work.add_schedule(item)
-        elif kind == "update_fact":
-            fid   = int(item.get("id", 0))
-            field = item.get("field", "")
-            value = item.get("value", "")
-            if fid and field:
-                db.update_fact(fid, **{field: value})
-        elif kind == "update_todo":
-            tid   = int(item.get("id", 0))
-            field = item.get("field", "")
-            value = item.get("value", "")
-            if tid and field:
-                db.update_todo(tid, **{field: value})
+        if kind in ledger.kinds():
+            change = ledger.from_proposal(item, project)
+            with db.transaction(write=True) as conn:
+                ledger.apply(change, project=project, actor=actor, conn=conn)
         elif kind == "merge_fact":
             _apply_merge_item({
                 "keep_id":     item.get("keep_id"),
@@ -1522,14 +1436,6 @@ def _card_suggestion_skip_all(value: dict, chat_id: str) -> dict:
     }
 
 
-async def _send_ai_suggestions_card(chat_id: str, suggestions: list[dict]):
-    """发送 AI 建议确认卡片（使用 pending_commands 存储）。"""
-    db.save_pending_commands(chat_id, suggestions)
-    card = feishu.build_ai_suggestions_card(suggestions, chat_id)
-    await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-    log.info("sent %d AI suggestions to chat_id=%s", len(suggestions), chat_id)
-
-
 async def _handle_card_trigger(event: dict) -> dict:
     try:
         value = event.get("action", {}).get("value", {})
@@ -1540,6 +1446,8 @@ async def _handle_card_trigger(event: dict) -> dict:
         actor = feishu.card_operator(event)
         if action == "intake_assign":
             return routing.handle_assign(value, actor)
+        if str(action).startswith("candidate_"):
+            return candidates.handle_card(value, actor)
         refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal
@@ -1882,12 +1790,12 @@ async def _handle_bot_menu(event: dict):
                 all_users = [dict(u) for u in db.list_users()]
                 card = feishu.build_user_info_card(my_user or {}, all_users=all_users)
             elif user_role == "pm":
-                my_project = (my_user or {}).get("project", "")
-                if my_project:
-                    members = [dict(u) for u in db.list_users()
-                               if u["project"] == my_project and u["open_id"] != open_id]
-                else:
-                    members = []
+                members = {}
+                for name in access.projects_of(my_user):
+                    for u in db.list_users(project=name):
+                        if u["open_id"] != open_id:
+                            members[u["open_id"]] = dict(u)
+                members = list(members.values())
                 card = feishu.build_user_info_card(my_user or {}, members=members)
             else:
                 card = feishu.build_user_info_card(my_user or {})
@@ -1948,7 +1856,11 @@ def _sender_info(user: dict) -> str:
     role = user.get("role", "unknown")
     name = user.get("name", "未知用户")
     project = user.get("project", "")
-    proj_tag = f"（{project}项目）" if project else ""
+    joined = access.projects_of(user)
+    if len(joined) > 1:
+        proj_tag = f"（{'、'.join(joined)}项目，默认 {project}）"
+    else:
+        proj_tag = f"（{project}项目）" if project else ""
     if role == "super_admin":
         label = f"{project}项目" if project else "未绑定项目"
         return f"项目经理PM-{name}（{label}，也是系统管理员，管理操作用 /admin 命令或 Web 后台）"
@@ -1988,13 +1900,17 @@ def _clear_all_pending_confirmations(chat_id: str):
     db.clear_pending_actions(chat_id)
 
 
-async def _handle_text_confirmation(chat_id: str, text: str) -> bool:
+async def _handle_text_confirmation(chat_id: str, text: str, actor: str = "") -> bool:
     normalized = _normalized_confirm_text(text)
     if normalized not in _CONFIRM_SAVE_TEXTS and normalized not in _CONFIRM_SKIP_TEXTS:
         return False
 
+    # 待审队列中本会话最新一张卡（对话建议）；旧的 pending_notes 只剩洗盘和旧提取
+    queued = await asyncio.to_thread(
+        candidates.confirm_text, chat_id, actor, approve=normalized in _CONFIRM_SAVE_TEXTS)
+
     if normalized in _CONFIRM_SKIP_TEXTS:
-        if _has_pending_confirmation(chat_id):
+        if _has_pending_confirmation(chat_id) or queued:
             _clear_all_pending_confirmations(chat_id)
             await feishu.send_reply(chat_id, "已跳过当前待确认项。", FEISHU_APP_ID, FEISHU_APP_SECRET)
         else:
@@ -2007,11 +1923,12 @@ async def _handle_text_confirmation(chat_id: str, text: str) -> bool:
     merge_items = db.get_pending_merges(chat_id)
     action_items = db.get_pending_actions(chat_id)
 
-    if not any((fact_items, todo_items, command_items, merge_items, action_items)):
+    if not any((fact_items, todo_items, command_items, merge_items, action_items, queued)):
         await feishu.send_reply(chat_id, "当前没有待确认项；需要保存时请点击确认卡片，或先发具体内容。", FEISHU_APP_ID, FEISHU_APP_SECRET)
         return True
 
     saved_parts: list[str] = []
+    n_saved, unsaved = queued or (0, 0)
     for item in fact_items:
         _save_fact_item(item)
     if fact_items:
@@ -2025,12 +1942,12 @@ async def _handle_text_confirmation(chat_id: str, text: str) -> bool:
         saved_parts.append(f"待办 {len(todo_items)} 条")
 
     pending = [item for item in command_items if item.get("status") not in ("saved", "skipped")]
-    n_saved = 0
     for item in pending:
-        if not item.get("meeting_item_id") and _save_suggestion_item(item):
+        if not item.get("meeting_item_id") and _save_suggestion_item(item, actor):
             item["status"] = "saved"
             n_saved += 1
     remaining = [item for item in pending if item.get("status") != "saved"]
+    unsaved += len(remaining)
     if remaining:
         db.save_pending_commands(chat_id, command_items)
     elif pending:
@@ -2051,7 +1968,7 @@ async def _handle_text_confirmation(chat_id: str, text: str) -> bool:
         saved_parts.append(f"处理建议 {len(action_items)} 项")
 
     message = "已确认：" + "、".join(saved_parts) if saved_parts else ""
-    if remaining:
+    if unsaved:
         message = "\n".join(filter(None, [message, "剩余建议请在确认卡片上操作。"]))
     message = message or "当前没有待确认项。"
     await feishu.send_reply(chat_id, message, FEISHU_APP_ID, FEISHU_APP_SECRET)
@@ -2346,6 +2263,19 @@ async def _handle_message(event: dict):
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
+    if text.split(maxsplit=1)[:1] == ["/project"]:
+        reply = _handle_project_switch(text, sender_open_id, user)
+        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return
+
+    if text.split(maxsplit=1)[:1] == ["/inbox"]:
+        if chat_type != "p2p":
+            reply = "请在私聊中使用 /inbox。"
+        else:
+            reply = await asyncio.to_thread(candidates.command, user, text)
+        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return
+
     # 确定本次对话所属项目
     project = _resolve_project(chat_id, user, chat_type)
 
@@ -2365,7 +2295,7 @@ async def _handle_message(event: dict):
         )
 
     # ── 管理员专用命令 ──
-    if user_role in ("pm", "super_admin") and await _handle_text_confirmation(chat_id, text):
+    if user_role in ("pm", "super_admin") and await _handle_text_confirmation(chat_id, text, sender_open_id):
         return
 
     if text.startswith("/admin"):
@@ -2374,7 +2304,7 @@ async def _handle_message(event: dict):
                                    FEISHU_APP_ID, FEISHU_APP_SECRET)
             return
         if text.startswith("/admin fact decompose"):
-            reply = await _handle_admin_fact_decompose(text, chat_id=chat_id)
+            reply = await _handle_admin_fact_decompose(text, chat_id=chat_id, requested_by=sender_open_id)
         elif text.startswith("/admin review run"):
             await feishu.send_reply(chat_id, "开始 AI 洗盘，完成后会发送报告。", FEISHU_APP_ID, FEISHU_APP_SECRET)
             reply = await _handle_admin_review_run(text, chat_id=chat_id)
@@ -2605,10 +2535,11 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
         await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
     if suggestions and staff:
-        enriched = _enrich_suggestions(suggestions, suggestion_project)
-        log.info("enriched suggestions count=%d raw=%d", len(enriched), len(suggestions))
-        if enriched:
-            await _send_ai_suggestions_card(chat_id, enriched)
+        card = await asyncio.to_thread(
+            candidates.submit, chat_id, suggestion_project or "", user.get("open_id", ""), suggestions)
+        log.info("queued suggestions chat_id=%s raw=%d card=%s", chat_id, len(suggestions), bool(card))
+        if card:
+            await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
     if clarify_data and staff:
         question = clarify_data.get("q", "")
@@ -2698,8 +2629,8 @@ async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
     # 已经是 active 用户
     if user.get("status") == "active" and user.get("project"):
         role_zh = _ROLE_ZH.get(user.get("role", ""), user.get("role", ""))
-        return (f"你已注册为「{role_zh}」，绑定项目「{user.get('project', '')}」。\n"
-                "如需变更角色或项目，请联系管理员。")
+        return (f"你已注册为「{role_zh}」，项目：{'、'.join(access.projects_of(user))}。\n"
+                "如需变更角色或再加入一个项目，请联系管理员（/admin user addproject）；在已加入的项目间切换用 /project。")
 
     # 已有 pending 申请
     if user.get("status") == "pending":
@@ -2744,6 +2675,25 @@ async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
             "等待管理员审批，批准后会收到通知。")
 
 
+def _handle_project_switch(text: str, sender_open_id: str, user: dict) -> str:
+    """/project [项目名]：查看自己加入的项目，或在其间切换当前项目（命令、菜单和对话的默认项目）。"""
+    joined = access.projects_of(user)
+    current = user.get("project") or ""
+    target = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
+    if not target:
+        if not joined:
+            return _UNBOUND_REPLY
+        return (f"你的项目：{'、'.join(joined)}\n当前项目：{current or '无'}\n"
+                "切换当前项目：/project 项目名。对话中也可以直接说明要查哪个项目。")
+    if target == current:
+        return f"当前项目已是「{target}」。"
+    if target not in joined:
+        return (f"你没有加入项目「{target}」。你的项目：{'、'.join(joined) or '无'}。"
+                "需要加入新项目请联系管理员。")
+    db.switch_user_project(sender_open_id, target)
+    return f"✓ 当前项目已切换为「{target}」，之后的命令、菜单和对话默认使用该项目。"
+
+
 def _handle_leave(sender_open_id: str, user: dict) -> str:
     """处理 /leave：用户退出当前项目绑定。"""
     role = user.get("role", "unknown")
@@ -2754,6 +2704,12 @@ def _handle_leave(sender_open_id: str, user: dict) -> str:
     project = user.get("project", "")
     if not project:
         return "你当前没有绑定任何项目。"
+    others = [p for p in access.projects_of(user) if p != project]
+    if others:
+        # 还负责其他项目：退出当前项目，切到下一个，角色不变
+        db.switch_user_project(sender_open_id, others[0])
+        db.remove_user_project(sender_open_id, project)
+        return f"✅ 已退出项目「{project}」，当前项目切换为「{others[0]}」。你仍在：{'、'.join(others)}。"
     db.update_user(sender_open_id, project="", role="member")
     name = user.get("name", sender_open_id[:8])
     return (f"✅ 已退出项目「{project}」。\n"
@@ -2948,7 +2904,7 @@ def _handle_todo(text: str, project: str | None = "默认") -> str:
 
 # ── 管理员 async 命令（需要 AI 调用）────────────────────────
 
-async def _handle_admin_fact_decompose(text: str, chat_id: str = "") -> str:
+async def _handle_admin_fact_decompose(text: str, chat_id: str = "", requested_by: str = "") -> str:
     parts = text.split(None, 4)
     if len(parts) < 4 or not parts[3].isdigit():
         return "用法：/admin fact decompose [ID]"
@@ -2967,11 +2923,11 @@ async def _handle_admin_fact_decompose(text: str, chat_id: str = "") -> str:
         t["source_fact_id"] = fact_id
         t["project"] = project
     if chat_id:
-        suggestion_items = [
-            {"kind": "new_todo", "status": "pending", "project": project, **t}
-            for t in todos
-        ]
-        await _send_ai_suggestions_card(chat_id, suggestion_items)
+        card = await asyncio.to_thread(
+            candidates.submit, chat_id, project, requested_by, [{**t, "kind": "new_todo"} for t in todos])
+        if not card:
+            return "分解出的待办都不完整，未生成建议。"
+        await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return f"已为 #{fact_id}《{fact['title'][:20]}》生成 {len(todos)} 条待办建议，请在卡片中确认。"
     # 无 chat_id 时直接入库（兜底，正常不会走到这里）
     saved: list[tuple[int, str]] = []
@@ -3034,15 +2990,11 @@ async def _run_review_all_projects(mode: str | None = None) -> list[tuple[str, s
     effective_mode = mode or _get_review_mode()
     projects = db.list_projects(active_only=True)
 
-    pm_by_project: dict[str, set[str]] = {}
-    for user in db.list_users(role="pm", status="active"):
-        uid = user["open_id"] or ""
-        proj = user["project"] or ""
-        if uid and proj:
-            pm_by_project.setdefault(proj, set()).add(uid)
+    pm_by_project = _pm_ids_by_project(projects)
 
     results: list[tuple[str, str | None, int, int]] = []
     all_admin_items: list[dict] = []
+    items_by_project: dict[str, list[dict]] = {}
 
     for proj in projects:
         name = proj["name"]
@@ -3061,11 +3013,12 @@ async def _run_review_all_projects(mode: str | None = None) -> list[tuple[str, s
         results.append((name, report, merge_count, action_count))
 
         if effective_mode != _REVIEW_MODE_DIRECT and items:
-            # PM 收自己项目的建议（admin 不在 pm_by_project 中）
-            if proj_pm_ids:
-                await _broadcast_suggestion_items(proj_pm_ids, items)
+            items_by_project[name] = items
             all_admin_items.extend(items)
 
+    # PM 收自己项目的建议（admin 不在 pm_by_project 中；负责多个项目的 PM 合并成一张）
+    if effective_mode != _REVIEW_MODE_DIRECT:
+        await _send_review_items_to_pms(items_by_project, pm_by_project)
     # 管理员收所有项目建议合并成一张卡片
     if effective_mode != _REVIEW_MODE_DIRECT and all_admin_items:
         await _broadcast_suggestion_items(set(ADMIN_OPEN_IDS), all_admin_items)
@@ -3693,6 +3646,9 @@ def _handle_admin_user(args: list[str]) -> str:
         db.delete_user(open_id)
         return f"✓ 已删除用户 {user.get('name', open_id[:16])}"
 
+    if sub in ("addproject", "dropproject") and len(args) >= 3:
+        return _admin_user_extra_project(sub, args[1], args[2])
+
     if sub == "project" and len(args) >= 3:
         open_id = args[1]
         new_project = args[2]
@@ -3712,6 +3668,34 @@ def _handle_admin_user(args: list[str]) -> str:
         return f"✓ 已将 {name} 的项目绑定改为「{new_project}」"
 
     return _ADMIN_USER_HELP
+
+
+def _admin_user_extra_project(sub: str, open_id: str, project_name: str) -> str:
+    """/admin user addproject|dropproject：一人负责多个项目。当前项目仍由 /admin user project 设置。"""
+    user = db.get_user(open_id)
+    if not user:
+        return f"找不到用户 {open_id[:16]}…"
+    name = user.get("name", open_id[:16])
+    if sub == "addproject":
+        proj = db.get_project_by_name(project_name)
+        if not proj or not proj.get("active") or access.is_unbound(project_name):
+            names = "、".join(p["name"] for p in db.list_projects(active_only=True)
+                             if not access.is_unbound(p["name"])) or "（暂无）"
+            return f"找不到项目「{project_name}」，当前可用：{names}"
+        if not user.get("project"):
+            db.update_user(open_id, project=project_name)
+        elif project_name != user.get("project"):
+            db.add_user_project(open_id, project_name)
+    else:
+        if project_name == user.get("project"):
+            others = [p for p in access.projects_of(user) if p != project_name]
+            if others:
+                db.switch_user_project(open_id, others[0])
+            else:
+                db.update_user(open_id, project="")
+        db.remove_user_project(open_id, project_name)
+    joined = access.projects_of(db.get_user(open_id))
+    return f"✓ {name} 现在的项目：{'、'.join(joined) or '无'}（当前：{(db.get_user(open_id) or {}).get('project') or '无'}）"
 
 
 def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: str = "") -> str:
@@ -3910,7 +3894,9 @@ _ADMIN_USER_HELP = (
     "- `/admin user list` 列出所有用户\n"
     "- `/admin user show [姓名或open_id]` 查看用户详情\n"
     "- `/admin user role [open_id] [pm|member|super_admin]` 修改角色\n"
-    "- `/admin user project [open_id] [项目名|-]` 修改项目绑定，`-` 清除绑定\n"
+    "- `/admin user project [open_id] [项目名|-]` 修改当前项目绑定，`-` 清除绑定\n"
+    "- `/admin user addproject [open_id] [项目名]` 让此人再负责一个项目（一人多项目）\n"
+    "- `/admin user dropproject [open_id] [项目名]` 移出一个项目\n"
     "- `/admin user approve [open_id]` 批准申请并通知用户\n"
     "- `/admin user reject [open_id]` 拒绝申请并通知用户\n"
     "- `/admin user remove [open_id]` 删除用户"
@@ -4002,12 +3988,13 @@ def _help_text(role: str, status: str) -> str:
     if role == "super_admin":
         common += "\n- `/join [项目名] pm` 直接切换管理员账号的项目绑定"
     else:
-        common += "\n- `/leave` 退出当前项目，角色变为普通成员"
+        common += "\n- `/leave` 退出当前项目（还负责其他项目时切到下一个，否则角色变为普通成员）"
+    common += "\n- `/project [项目名]` 查看自己加入的项目，或切换当前项目"
 
     conversation = (
         "**会话**\n\n"
         "- 私聊可直接发消息与 AI 对话\n"
-        "- `/clear` 清除当前会话历史、待确认项和后台文件任务"
+        "- `/clear` 清除当前会话历史、待确认项和后台文件任务（AI 建议卡仍可在 `/inbox` 中确认）"
     )
     sections = [common, conversation, _SCHEDULE_HELP]
     if role in ("pm", "super_admin"):
@@ -4018,8 +4005,14 @@ def _help_text(role: str, status: str) -> str:
             "- `/remind cancel [ID]` 取消定时任务\n\n"
             "创建定时任务可在私聊说「每周五下午五点提醒我检查到期待办」，然后确认卡片。"
         )
+        inbox = (
+            "**待审建议**\n\n"
+            "- `/inbox` 查看待确认的 AI 建议（对话建议、会议行动项等），在卡片上逐条入库或忽略\n"
+            "- `/inbox all` 同时列出最近 7 天已处理的建议\n\n"
+            "建议卡在 30 天内都可以确认；会议归入项目后，未入库的行动项会自动送来审核。"
+        )
         sections.extend((_RISK_HELP, _TODO_HELP, _REVIEW_HELP, _STATUS_HELP, meetings.HELP,
-                         notes_and_reminders, workspace.command_help(role)))
+                         notes_and_reminders, inbox, workspace.command_help(role)))
     if role == "super_admin":
         sections.append(_admin_help())
     return "\n\n".join(sections)

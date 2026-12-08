@@ -374,7 +374,7 @@ def overview(user):
     saved = bindings()
     projects = []
     for project in db.list_projects():
-        if user["role"] != "super_admin" and project["name"] != user.get("project"):
+        if user["role"] != "super_admin" and project["name"] not in access.projects_of(user):
             continue
         binding = saved.get(project["id"], {})
         directory = binding.get("path")
