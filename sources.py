@@ -1,0 +1,381 @@
+"""温故知新第 2 阶段（2a）：资料登记、每日扫描和读取器注册表（docs/项目自动化/温故知新.md 第 2、5、6 节）。
+
+不调模型。每天扫一遍已绑定且允许模型读取的项目工作区，把 Markdown 和 txt 登记进 `source_items`：
+每份资料按读取器切成章节或段落，记下每段的指纹和字数。指纹忽略空白、标点和符号，所以只改排版
+不算改动。2b 吸收后把当时的指纹写进 `absorbed_segments`；当前指纹不在其中的段落就是待吸收的新增
+或改动内容，长期追加的文件只读新增部分。
+
+读到哪些文件仍由 workspace 决定（路径校验、系统目录、敏感排除）；`absorb_skips` 只把资料留在吸收
+之外，对话里照样能读。扫描在线程里运行，写库按批提交。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import logging
+from pathlib import PurePosixPath
+import posixpath
+import re
+from typing import Callable
+import unicodedata
+
+import access
+import db
+import people
+import workspace
+
+log = logging.getLogger(__name__)
+
+FILE = "file"
+FIRST_BUILD_DAYS = 30           # 首次建档只吸收资料日期在最近 30 天内的
+SEGMENT_CHARS = 3000            # 一段的上限；长章节和 txt 按内容切分，局部改动只影响附近一两段
+_SEGMENT_MIN = 500
+_BATCH = 200                    # 每个写事务登记的文件数（NAS 上每次提交都要落盘）
+_STAMP = "%Y-%m-%d %H:%M:%S"    # 与 SQLite CURRENT_TIMESTAMP 相同（UTC）
+
+
+# ── 读取器注册表 ───────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Segment:
+    locator: str  # 标题路径和行号，2b 引用出处用
+    text: str
+
+
+_readers: dict[str, Callable[[str], list[Segment]]] = {}
+
+
+def register_reader(suffixes: tuple[str, ...], read: Callable[[str], list[Segment]]) -> None:
+    """A material type adds one reader (text → segments with locators); the scan and absorption stay the same."""
+    for suffix in suffixes:
+        _readers[suffix.casefold()] = read
+
+
+def reader_for(relative: str) -> Callable[[str], list[Segment]] | None:
+    return _readers.get(PurePosixPath(relative).suffix.casefold())
+
+
+def _chunks(lines: list[tuple[int, str]], label: str) -> list[Segment]:
+    """Content-defined cuts: a segment ends after a line whose hash picks it (once past the minimum) or at the
+    size limit, so inserting text only changes the segments around it, not every later one."""
+    out, current, size = [], [], 0
+
+    def flush():
+        if current:
+            body = "\n".join(text for _, text in current).strip()
+            if body:
+                where = f"L{current[0][0]}-{current[-1][0]}"
+                out.append(Segment(f"{label} · {where}" if label else where, body))
+            current.clear()
+
+    for number, text in lines:
+        current.append((number, text))
+        size += len(text) + 1
+        picked = size >= _SEGMENT_MIN and hashlib.sha1(text.encode()).digest()[0] % 8 == 0
+        if picked or size >= SEGMENT_CHARS:
+            flush()
+            size = 0
+    flush()
+    return out
+
+
+_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE = re.compile(r"^\s*(```|~~~)")
+
+
+def markdown_segments(text: str) -> list[Segment]:
+    """One segment per heading section (the heading line included); long sections are cut by content."""
+    sections, path, lines, fenced = [], [], [], False
+    for number, line in enumerate(text.splitlines(), 1):
+        if _FENCE.match(line):
+            fenced = not fenced
+        heading = None if fenced else _HEADING.match(line)
+        if heading:
+            sections.append((path, lines))
+            level = len(heading[1])
+            path = [(lv, title) for lv, title in path if lv < level] + [(level, heading[2])]
+            lines = []
+        lines.append((number, line))
+    sections.append((path, lines))
+    out = []
+    for path, lines in sections:
+        out.extend(_chunks(lines, " / ".join(title for _, title in path) or "开头"))
+    return out
+
+
+def text_segments(text: str) -> list[Segment]:
+    return _chunks(list(enumerate(text.splitlines(), 1)), "")
+
+
+register_reader((".md", ".markdown"), markdown_segments)
+register_reader((".txt",), text_segments)
+
+
+def fingerprint(text: str) -> tuple[str, int]:
+    """(指纹, 有效字数)。忽略空白、标点、符号和大小写：只改排版不算改动。"""
+    kept = "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold()
+                   if unicodedata.category(ch)[0] not in "PSZC")
+    return (hashlib.sha1(kept.encode()).hexdigest()[:12], len(kept)) if kept else ("", 0)
+
+
+# ── 资料日期 ───────────────────────────────────────────────────
+
+_TEXT_DATE = re.compile(r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
+
+
+def material_date(relative: str, text: str, mtime: float, today: date) -> date:
+    """路径里写的日期优先，其次正文开头的日期，最后才用修改时间。"""
+    found = workspace.path_date(posixpath.splitext(relative)[0], today)  # 「周报/1126.md」也认得出 11-26
+    if found:
+        return found
+    for match in _TEXT_DATE.finditer(text[:500]):
+        try:
+            found = date(int(match[1]), int(match[2]), int(match[3]))
+        except ValueError:
+            continue
+        if found <= today + timedelta(days=31):
+            return found
+    return datetime.fromtimestamp(mtime, db.SHANGHAI).date()
+
+
+# ── 扫描 ───────────────────────────────────────────────────────
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime(_STAMP)
+
+
+def _default_owner(project: str) -> str:
+    """未指定资料作者时：项目只有一位 PM 或管理员，就算这个人写的；否则不认定（资料里的「我」留空）。"""
+    staff = access.project_staff(project)
+    return staff[0]["open_id"] if len(staff) == 1 else ""
+
+
+def _read(scope, relative: str, info, today: date) -> dict:
+    fields = {"size": info.st_size, "mtime": info.st_mtime, "error": "", "status": "active"}
+    try:
+        data = workspace.read_bytes(scope, relative)
+        text = workspace.decode_text(data)
+    except workspace.WorkspaceError as exc:
+        return {**fields, "status": "error", "error": str(exc)[:200], "hash": "", "segments": []}
+    pieces = [fingerprint(piece.text) for piece in reader_for(relative)(text)]
+    return {**fields, "hash": hashlib.sha256(data).hexdigest(), "segments": [[sha, n] for sha, n in pieces if sha],
+            "source_date": material_date(relative, text, info.st_mtime, today).isoformat()}
+
+
+def scan(project_name: str, *, triggered_by: str = "schedule") -> dict:
+    """Register the project's materials; returns this scan's counts. Raises WorkspaceError when the project
+    has no readable workspace or the model may not read it."""
+    started = _now()
+    scope = workspace.service_scope(project_name)
+    files, complete, reason = workspace.walk_files(
+        scope, seconds=float(db.get_setting("source_scan_seconds", "120")),
+        entries=int(db.get_setting("source_scan_entries", "200000")))
+    known = {item["ref"]: item for item in db.list_source_items(project_name)}
+    owner = scope.owner or _default_owner(project_name)
+    today = started.astimezone(db.SHANGHAI).date()
+    stamp = _stamp(started)
+    counts = {"seen": 0, "added": 0, "changed": 0, "removed": 0, "changed_chars": 0}
+    seen: set[str] = set()
+    pending: list[tuple[str, dict]] = []
+
+    def flush():
+        with db.transaction(write=True) as conn:
+            for ref, fields in pending:
+                db.save_source_item(conn, project_name, FILE, ref, **fields)
+        pending.clear()
+
+    for relative, info in files:
+        if not reader_for(relative):
+            continue
+        seen.add(relative)
+        counts["seen"] += 1
+        item = known.get(relative)
+        if workspace.is_excluded(relative, scope.absorb_skips):
+            if not item or item["status"] != "skipped":
+                pending.append((relative, {"status": "skipped", "scanned_at": stamp, "author": owner}))
+        elif item and item["status"] in ("active", "error") and (item["size"], item["mtime"]) == (
+                info.st_size, info.st_mtime):
+            continue  # 大小和修改时间都没变：不读
+        else:
+            fields = _read(scope, relative, info, today)
+            fields.update(scanned_at=stamp, author=owner)
+            before = {sha for sha, _ in item["segments"]} if item and item["status"] == "active" else set()
+            delta = sum(n for sha, n in fields["segments"] if sha not in before)
+            if not item:
+                counts["added"] += 1
+                fields["first_seen_at"] = stamp
+            elif delta or item["status"] != fields["status"]:
+                counts["changed"] += 1
+            if not item or delta or item["status"] != fields["status"]:
+                fields["changed_at"] = stamp
+                counts["changed_chars"] += delta
+            pending.append((relative, fields))
+        if len(pending) >= _BATCH:
+            flush()
+    if pending:
+        flush()
+
+    gone = [item for ref, item in known.items() if ref not in seen and item["status"] not in ("deleted", "excluded")]
+    excluded = [item["id"] for item in gone if workspace.is_excluded(item["ref"], scope.excludes)]
+    deleted = [item["id"] for item in gone if item["id"] not in excluded] if complete else []
+    if excluded or deleted:
+        with db.transaction(write=True) as conn:
+            db.set_source_status(conn, excluded, "excluded", at=stamp)  # 新加的排除规则：以后不再读
+            db.set_source_status(conn, deleted, "deleted", at=stamp)    # 只有完整扫完才认定删除
+    counts["removed"] = len(deleted)
+    db.add_source_scan(project_name, started_at=stamp, finished_at=_stamp(_now()), complete=int(complete),
+                       note="" if complete else reason, triggered_by=triggered_by, **counts)
+    log.info("source scan project=%s %s complete=%s", project_name, counts, complete)
+    return {**counts, "project": project_name, "complete": complete, "reason": reason}
+
+
+def scan_all() -> list[dict]:
+    """每日定时：扫描每个绑定了工作区且允许模型读取的项目。"""
+    results = []
+    for project in db.list_projects(active_only=True):
+        if access.is_unbound(project["name"]) or project["id"] not in workspace.bindings():
+            continue
+        try:
+            results.append(scan(project["name"]))
+        except workspace.WorkspaceError as exc:
+            log.info("source scan skipped project=%s reason=%s", project["name"], exc)
+        except Exception:
+            log.exception("source scan failed project=%s", project["name"])
+    return results
+
+
+# ── 查看与命令 ─────────────────────────────────────────────────
+
+def pending_chars(item: dict) -> int:
+    """当前版本里还没吸收过的段落字数。"""
+    absorbed = {sha for sha, _ in item["absorbed_segments"]}
+    return sum(n for sha, n in item["segments"] if sha not in absorbed)
+
+
+def _wan(chars: int) -> str:
+    return f"{chars / 10000:.1f} 万字" if chars >= 10000 else f"{chars} 字"
+
+
+def _local(stamp: str) -> str:
+    moment = datetime.strptime(stamp, _STAMP).replace(tzinfo=timezone.utc).astimezone(db.SHANGHAI)
+    return moment.strftime("%m-%d %H:%M")
+
+
+def project_status(project: str, *, today: date | None = None, limit: int = 10) -> str:
+    today = today or _now().astimezone(db.SHANGHAI).date()
+    items = db.list_source_items(project)
+    by_status: dict[str, list[dict]] = {}
+    for item in items:
+        by_status.setdefault(item["status"], []).append(item)
+    waiting = [(item, chars) for item in by_status.get("active", []) if (chars := pending_chars(item))]
+    cutoff = (today - timedelta(days=FIRST_BUILD_DAYS)).isoformat()
+    old, recent = [], []
+    for item, chars in waiting:
+        historic = not item["absorbed_hash"] and item["source_date"] and item["source_date"] < cutoff
+        (old if historic else recent).append((item, chars))
+    scans = db.list_source_scans(project, _stamp(_now() - timedelta(days=7)))
+    owner_id = project_owner(project)
+    owner = db.get_user(owner_id) if owner_id else None
+    last = db.last_source_scan(project)
+    head = f"**{project}** · 资料作者：{(owner or {}).get('name') or '未指定'}"
+    head += (f" · 上次扫描 {_local(last['finished_at'])}" + ("" if last["complete"] else f"（未扫完：{last['note']}）")
+             if last else " · 还没有扫描过")
+    new = sum(1 for i, _ in recent if not i["absorbed_hash"])
+    lines = [head, f"登记 {len(items)} 份 md/txt；待吸收 {len(recent)} 份，约 {_wan(sum(n for _, n in recent))}"
+                   f"（新增 {new}、改过 {len(recent) - new}）"]
+    if old:
+        lines.append(f"另有 {len(old)} 份资料日期在 {FIRST_BUILD_DAYS} 天前（约 {_wan(sum(n for _, n in old))}），"
+                     "首次建档不吸收，需要时可点名吸收。")
+    extra = [f"{label} {len(by_status[key])}" for key, label in (
+        ("deleted", "已删除"), ("skipped", "不吸收"), ("excluded", "已排除"), ("error", "读取失败")) if by_status.get(key)]
+    if extra:
+        lines.append("，".join(extra))
+    days: dict[str, list[int]] = {}
+    for record in scans:
+        day = _local(record["started_at"])[:5]
+        files, chars = days.get(day, [0, 0])
+        days[day] = [files + record["added"] + record["changed"], chars + record["changed_chars"]]
+    if days:
+        lines.append("最近 7 天新增或改动：" + "；".join(
+            f"{day} {files} 份 {_wan(chars)}" for day, (files, chars) in sorted(days.items(), reverse=True)))
+    if recent:
+        lines.append(f"待吸收（最近 {min(limit, len(recent))} 份）：")
+        recent.sort(key=lambda pair: (pair[0]["source_date"], pair[0]["changed_at"]), reverse=True)
+        for item, chars in recent[:limit]:
+            state = "新增" if not item["absorbed_hash"] else "改过"
+            lines.append(f"- {item['ref']} · {item['source_date'][5:]} · 约 {_wan(chars)} · {state}")
+    return "\n".join(lines)
+
+
+def project_owner(project: str) -> str:
+    record = db.get_project_by_name(project)
+    binding = workspace.bindings().get(record["id"]) if record else None
+    return (binding or {}).get("owner") or _default_owner(project)
+
+
+HELP = (
+    "**资料吸收（温故知新）**\n\n"
+    "- `/absorb` 查看本人项目工作区里待吸收的资料（新增或改过的 md/txt）\n"
+    "- `/absorb scan [项目]` 立即扫描一次（每天 06:30 自动扫描）\n"
+    "- `/absorb skip|unskip 项目 模式` 让某些目录或文件不被吸收（对话里仍可读），只发 `/absorb skip 项目` 查看清单\n"
+    "- `/absorb owner 项目 姓名|-` 管理员设置资料作者（资料里的「我」按此人理解）"
+)
+
+
+def command(user: dict, text: str) -> str:
+    """/absorb 系列。同步执行（扫描会读 NAS），调用方放在线程里。"""
+    if not access.is_active_staff(user):
+        return "此命令仅限项目经理PM和管理员使用。"
+    parts = text.split(maxsplit=3)
+    sub = parts[1].lower() if len(parts) > 1 else ""
+    try:
+        if sub == "":
+            return _status(user)
+        if sub == "scan":
+            return _scan_command(user, parts[2] if len(parts) > 2 else user.get("project") or "")
+        if sub in ("skip", "unskip") and len(parts) >= 3:
+            return workspace.set_absorb_skips(user, parts[2], sub if len(parts) > 3 else "show",
+                                              parts[3] if len(parts) > 3 else "")
+        if sub == "owner" and len(parts) == 4:
+            if not access.is_active_admin(user):
+                return "仅管理员可以设置资料作者。"
+            if parts[3].strip() == "-":
+                return workspace.set_owner(user, parts[2], None)
+            owner, hint = people.find_user(parts[3])
+            return workspace.set_owner(user, parts[2], owner) if owner else hint
+    except workspace.WorkspaceError as exc:
+        return str(exc) + (f"\n{exc.hint}" if exc.hint else "")
+    return HELP
+
+
+def _status(user: dict) -> str:
+    projects = access.review_projects(user)  # 与审核卡相同：本人项目；未绑定项目的管理员看全部
+    if not projects:
+        return "你还没有绑定项目。发 /start 查看项目并申请加入。"
+    bindings = workspace.bindings()
+    blocks = []
+    for name in projects:
+        record = db.get_project_by_name(name)
+        binding = bindings.get(record["id"]) if record else None
+        if not binding:
+            blocks.append(f"**{name}** · 未绑定工作区，不扫描")
+        elif not binding["model_read"]:
+            blocks.append(f"**{name}** · 未开启模型读取，不扫描")
+        else:
+            blocks.append(project_status(name))
+    return "\n\n".join(blocks)
+
+
+def _scan_command(user: dict, project: str) -> str:
+    if not project or not access.can_manage_absorb(user, project):
+        return "只能扫描你负责的项目：/absorb scan 项目名"
+    result = scan(project, triggered_by=user.get("open_id", ""))
+    note = "" if result["complete"] else f"\n本次未扫完（{result['reason']}），未发现的文件暂不认定为删除，下次继续。"
+    return (f"✓ {project} 扫描完成：共 {result['seen']} 份 md/txt，新增 {result['added']}、改过 {result['changed']}、"
+            f"删除 {result['removed']}，新增或改动约 {_wan(result['changed_chars'])}。{note}\n\n"
+            + project_status(project))

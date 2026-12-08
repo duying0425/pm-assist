@@ -114,6 +114,8 @@ class Scope:
     model_read: bool
     excludes: tuple
     updated_at: str
+    owner: str = ""          # open_id of the materials' author (温故知新 2), "" = not set
+    absorb_skips: tuple = ()  # patterns kept out of absorption; still readable in conversations
 
 
 def safe_relative(value, *, directory=False):
@@ -301,9 +303,14 @@ def bindings():
             excludes = [p for p in json.loads(row["excludes"] or "[]") if isinstance(p, str)]
         except ValueError:
             excludes = []
+        try:
+            skips = [p for p in json.loads(row["absorb_skips"] or "[]") if isinstance(p, str)]
+        except ValueError:
+            skips = []
         result[row["project_id"]] = {
             "path": row["root_alias"] if row["root_alias"].startswith("/") else aliases.get(row["root_alias"]),
-            "updated_at": row["updated_at"], "model_read": bool(row["model_read"]), "excludes": excludes}
+            "updated_at": row["updated_at"], "model_read": bool(row["model_read"]), "excludes": excludes,
+            "owner": row["owner"] or "", "absorb_skips": skips}
     return result
 
 
@@ -350,7 +357,19 @@ def check_relative(scope, value, *, directory=False):
 
 
 def scope_for(user, project_name, *, for_model=False):
-    project = project_for(user, project_name)
+    return _binding_scope(project_for(user, project_name), for_model=for_model)
+
+
+def service_scope(project_name):
+    """The project's workspace for background absorption (温故知新 2): no user, so only projects whose
+    binding allows the model to read are scanned. Viewers are checked separately with scope_for."""
+    project = db.get_project_by_name(project_name)
+    if not project or not project.get("active") or access.is_unbound(project_name):
+        raise WorkspaceError(f"项目「{project_name}」不存在或已停用。", code="not_found")
+    return _binding_scope(project, for_model=True)
+
+
+def _binding_scope(project, *, for_model):
     binding = bindings().get(project["id"])
     if not binding:
         raise WorkspaceError(f"{project['name']} 尚未绑定 NAS 工作区。", code="unbound",
@@ -366,7 +385,7 @@ def scope_for(user, project_name, *, for_model=False):
     if state != "可读":
         raise WorkspaceError(f"项目目录当前{state}。", code="unavailable", hint="NAS 挂载异常，稍后再试或联系管理员。")
     return Scope(project, directory, NAS_FILESYSTEM / directory[1:], binding["model_read"],
-                 tuple(binding["excludes"]), binding["updated_at"])
+                 tuple(binding["excludes"]), binding["updated_at"], binding["owner"], tuple(binding["absorb_skips"]))
 
 
 def overview(user):
@@ -440,9 +459,7 @@ def set_excludes(user, project_name, op, pattern):
     project = _binding_row(user, project_name)
     current = bindings()[project["id"]]["excludes"]
     if op in ("add", "remove"):
-        pattern = (pattern or "").strip().strip("/")
-        if not pattern or len(pattern) > 200 or any(ord(c) < 32 for c in pattern) or ".." in pattern.split("/"):
-            raise WorkspaceError("请提供有效的排除模式，例如 财务 或 02每日草稿与沟通/私密/*。")
+        pattern = _clean_pattern(pattern)
         if op == "add" and pattern not in current:
             current = [*current, pattern][:50]
         if op == "remove":
@@ -454,6 +471,43 @@ def set_excludes(user, project_name, op, pattern):
     lines.append("项目：" + ("、".join(current) if current else "（无）"))
     lines.append("不含 / 的模式匹配任一级目录或文件名，含 / 的模式从项目根目录匹配，可用 *。")
     return "\n".join(lines)
+
+
+def _clean_pattern(pattern):
+    pattern = (pattern or "").strip().strip("/")
+    if not pattern or len(pattern) > 200 or any(ord(c) < 32 for c in pattern) or ".." in pattern.split("/"):
+        raise WorkspaceError("请提供有效的模式，例如 财务 或 02每日草稿与沟通/私密/*。")
+    return pattern
+
+
+def set_absorb_skips(user, project_name, op, pattern):
+    """温故知新 2：不吸收清单。与敏感排除分开：命中的资料不送去提取，对话里仍可读。"""
+    project = project_for(user, project_name)
+    if not access.can_manage_absorb(user, project["name"]):
+        raise WorkspaceError("仅该项目的 PM 和管理员可以修改不吸收清单。", code="no_permission")
+    if project["id"] not in bindings():
+        raise WorkspaceError(f"{project['name']} 尚未绑定 NAS 工作区。", code="unbound")
+    current = bindings()[project["id"]]["absorb_skips"]
+    if op in ("skip", "unskip"):
+        pattern = _clean_pattern(pattern)
+        if op == "skip" and pattern not in current:
+            current = [*current, pattern][:50]
+        if op == "unskip":
+            current = [p for p in current if p != pattern]
+        with db.get_conn() as conn:
+            conn.execute("UPDATE project_workspaces SET absorb_skips=? WHERE project_id=? AND node=?",
+                         (json.dumps(current, ensure_ascii=False), project["id"], NODE))
+    return (f"{project['name']} 不吸收清单：" + ("、".join(current) if current else "（无）") +
+            "\n命中的资料不会被吸收，对话里仍可读取；模式写法与敏感排除相同。")
+
+
+def set_owner(user, project_name, owner):
+    """温故知新 2：资料作者。资料里的「我」按此人理解；open_id 为空表示未指定。"""
+    project = _binding_row(user, project_name)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE project_workspaces SET owner=? WHERE project_id=? AND node=?",
+                     (owner.get("open_id", "") if owner else "", project["id"], NODE))
+    return f"{project['name']} 的资料作者：{owner.get('name') or owner['open_id'] if owner else '未指定'}"
 
 
 # ── 文件读取 ────────────────────────────────────────────────────
@@ -560,6 +614,38 @@ def file_identity(scope, relative):
     relative = check_relative(scope, relative)
     with _open_checked(scope.root, relative) as (_, info):
         return _identity(info)
+
+
+def read_bytes(scope, relative):
+    """Whole file through the same boundary as read_text, for fingerprinting (温故知新 2)."""
+    relative = check_relative(scope, relative)
+    with _open_checked(scope.root, relative) as (fd, _):
+        try:
+            return _read_all(fd, TEXT_BYTES)
+        except OSError as exc:
+            raise WorkspaceError("读取文件失败。", code="unavailable") from exc
+
+
+def decode_text(data):
+    return _decode(data)
+
+
+def walk_files(scope, *, seconds, entries):
+    """Every visible, non-excluded file of the workspace as (relative path, os.stat_result).
+
+    Returns (files, complete, reason): `complete` is False when the time or entry limit cut the walk,
+    so callers must not treat missing files as deleted.
+    """
+    scan = _Scan(seconds, entries)
+    files = []
+    for relative, entry, is_dir in _walk(scope, "", scan):
+        if is_dir:
+            continue
+        try:
+            files.append((relative, entry.stat(follow_symlinks=False)))
+        except OSError:
+            continue
+    return files, scan.complete, _STOP_LABELS.get(scan.reason, scan.reason)
 
 
 # ── 目录遍历、查找和内容检索 ─────────────────────────────────────

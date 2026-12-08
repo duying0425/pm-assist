@@ -329,6 +329,46 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_user_projects_project ON user_projects(project);
             CREATE INDEX IF NOT EXISTS idx_candidates_status ON candidates(project, status);
             CREATE INDEX IF NOT EXISTS idx_candidates_batch  ON candidates(batch);
+            -- 温故知新第 2 阶段：资料登记。segments 是当前版本各章节/段落的 [指纹, 字数]，
+            -- absorbed_segments 是上次吸收时的；指纹不在后者里的章节就是待吸收的新增或改动。
+            CREATE TABLE IF NOT EXISTS source_items (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                project           TEXT NOT NULL,
+                kind              TEXT NOT NULL,
+                ref               TEXT NOT NULL,
+                author            TEXT NOT NULL DEFAULT '',
+                size              INTEGER NOT NULL DEFAULT 0,
+                mtime             REAL NOT NULL DEFAULT 0,
+                hash              TEXT NOT NULL DEFAULT '',
+                segments          TEXT NOT NULL DEFAULT '[]',
+                source_date       TEXT NOT NULL DEFAULT '',
+                status            TEXT NOT NULL DEFAULT 'active',
+                error             TEXT NOT NULL DEFAULT '',
+                absorbed_hash     TEXT NOT NULL DEFAULT '',
+                absorbed_segments TEXT NOT NULL DEFAULT '[]',
+                absorbed_at       TEXT,
+                extractor_version TEXT NOT NULL DEFAULT '',
+                first_seen_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                changed_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                scanned_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (project, kind, ref)
+            );
+            CREATE INDEX IF NOT EXISTS idx_source_items_status ON source_items(project, status);
+            CREATE TABLE IF NOT EXISTS source_scans (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                project       TEXT NOT NULL,
+                started_at    TEXT NOT NULL,
+                finished_at   TEXT NOT NULL,
+                seen          INTEGER NOT NULL DEFAULT 0,
+                added         INTEGER NOT NULL DEFAULT 0,
+                changed       INTEGER NOT NULL DEFAULT 0,
+                removed       INTEGER NOT NULL DEFAULT 0,
+                changed_chars INTEGER NOT NULL DEFAULT 0,
+                complete      INTEGER NOT NULL DEFAULT 1,
+                note          TEXT NOT NULL DEFAULT '',
+                triggered_by  TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_source_scans_project ON source_scans(project, started_at);
         """)
         selection_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_selections)")}
         if "context" not in selection_columns:
@@ -339,6 +379,11 @@ def init_db():
             conn.execute("ALTER TABLE project_workspaces ADD COLUMN model_read INTEGER")
         if "excludes" not in workspace_columns:
             conn.execute("ALTER TABLE project_workspaces ADD COLUMN excludes TEXT NOT NULL DEFAULT '[]'")
+        # 温故知新 2: who wrote the materials, and what is kept out of absorption.
+        if "owner" not in workspace_columns:
+            conn.execute("ALTER TABLE project_workspaces ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
+        if "absorb_skips" not in workspace_columns:
+            conn.execute("ALTER TABLE project_workspaces ADD COLUMN absorb_skips TEXT NOT NULL DEFAULT '[]'")
         # v1.8.0: conversation history records which project data a reply used, and a short tool trace.
         conversation_columns = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)")}
         for column, ddl in (("project", "TEXT NOT NULL DEFAULT ''"), ("uses_files", "INTEGER NOT NULL DEFAULT 0"),
@@ -2487,4 +2532,63 @@ def find_active_fact_by_title(project: str, type_: str, title: str) -> dict | No
     with closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM facts WHERE project=? AND status='active' AND type=? AND title=?"
                            " ORDER BY id LIMIT 1", (project, type_, title)).fetchone()
+    return dict(row) if row else None
+
+
+# ── 温故知新第 2 阶段：资料登记 ─────────────────────────────────────
+
+_SOURCE_JSON = ("segments", "absorbed_segments")
+
+
+def _source_row(row) -> dict:
+    item = dict(row)
+    for key in _SOURCE_JSON:
+        try:
+            item[key] = _json.loads(item[key] or "[]")
+        except ValueError:
+            item[key] = []
+    return item
+
+
+def list_source_items(project: str, kind: str = "file", *, conn=None) -> list[dict]:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [_source_row(r) for r in conn.execute(
+            "SELECT * FROM source_items WHERE project=? AND kind=? ORDER BY ref", (project, kind))]
+
+
+def save_source_item(conn, project: str, kind: str, ref: str, **fields) -> None:
+    """Insert or update one registered material; JSON columns take lists."""
+    values = {k: _json.dumps(v, ensure_ascii=False) if k in _SOURCE_JSON else v for k, v in fields.items()}
+    columns = ", ".join(values)
+    marks = ", ".join("?" * len(values))
+    updates = ", ".join(f"{k}=excluded.{k}" for k in values)
+    conn.execute(
+        f"INSERT INTO source_items(project, kind, ref, {columns}) VALUES(?, ?, ?, {marks})"
+        f" ON CONFLICT(project, kind, ref) DO UPDATE SET {updates}",
+        (project, kind, ref, *values.values()))
+
+
+def set_source_status(conn, ids: list[int], status: str, *, at: str) -> None:
+    if ids:
+        marks = ",".join("?" * len(ids))
+        conn.execute(f"UPDATE source_items SET status=?, changed_at=?, scanned_at=? WHERE id IN ({marks})",
+                     (status, at, at, *ids))
+
+
+def add_source_scan(project: str, **fields) -> None:
+    with closing(get_conn()) as conn, conn:
+        columns = ", ".join(fields)
+        conn.execute(f"INSERT INTO source_scans(project, {columns}) VALUES(?, {', '.join('?' * len(fields))})",
+                     (project, *fields.values()))
+
+
+def list_source_scans(project: str, since: str) -> list[dict]:
+    with closing(get_conn()) as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM source_scans WHERE project=? AND started_at>=? ORDER BY started_at", (project, since))]
+
+
+def last_source_scan(project: str) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM source_scans WHERE project=? ORDER BY id DESC LIMIT 1", (project,)).fetchone()
     return dict(row) if row else None

@@ -105,6 +105,7 @@ pm-assist/
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
+├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
 ├── skills/          # 按需加载的工作方法（Markdown）
@@ -251,7 +252,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
 
-**project_workspaces**：`project_id / node / root_alias / model_read / excludes / updated_at`，每个项目唯一生效的工作区配置。
+**project_workspaces**：`project_id / node / root_alias / model_read / excludes / owner / absorb_skips / updated_at`，每个项目唯一生效的工作区配置。`owner` 为资料作者 open_id（资料里的「我」按此人理解，空则取项目唯一的 PM 或管理员，否则不认定），`absorb_skips` 为不吸收清单（JSON 模式列表，规则同 `excludes`，对话里仍可读）。
 
 **workspace_jobs**：后台任务（含父子依赖、租约、`notified` 推送标记）。`workspace_selections` 自 v1.8.0 起不再读写，保留供回退。
 
@@ -264,6 +265,10 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8`、`agent_seconds=540`、`agent_result_chars=450000`。`model_context_tokens` 仍按模型窗口配置，缺省 128000。显式设置优先。飞书入口的外层超时取实际 `agent_seconds + 30`，每次同意继续时重新读取预算。
 
 **candidates**（温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(内部 C 编号，卡片不显示) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）。
+
+**source_items**（温故知新资料登记，规格见 `docs/项目自动化/温故知新.md` 第 10 节）：`id / project / kind(file，以后 meeting|intake|chat 共用) / ref(工作区相对路径) / author(open_id) / size / mtime / hash(sha256) / segments(JSON [[指纹12位, 有效字数], …]) / source_date(资料日期) / status(active|deleted|excluded|skipped|error) / error / absorbed_hash / absorbed_segments / absorbed_at / extractor_version / first_seen_at / changed_at / scanned_at`，时间列 UTC。`(project, kind, ref)` 唯一。待吸收 = `status=active` 且有段落指纹不在 `absorbed_segments` 中，没有单独状态；`absorbed_*` 由 2b 吸收后写入。
+
+**source_scans**：`id / project / started_at / finished_at / seen / added / changed / removed / changed_chars / complete / note / triggered_by(schedule 或 open_id)`，每次扫描一行，`/absorb` 用它统计最近 7 天每天的改动量。设置项：`source_scan_seconds`（默认 120）、`source_scan_entries`（默认 200000），超出时本次不完整，不标删除。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -344,6 +349,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **AI 分解函数**：`decompose_risk(fact)` → 调用 AI 将 risk 条目拆解为 2-6 条可执行 todo（JSON 格式）
 
 **待审队列**：`ledger.from_proposal(item, project)` 校验并返回 `Change`，`ledger.apply(change, project, actor, conn)` 在调用方事务里写入；新增目标类型只 `ledger.register(Target(...))`。`candidates.submit` 把一轮对话的建议作为一个批次入队并返回卡片；`candidates.register_collector(origin, fn)` 注册后台来源（目前 `meetings.action_candidates`），`collect_and_push` 每 10 分钟运行；`candidates.review` 在一个写事务内重新校验、写入并记录结果，重复点击只写一次；`expire` 每天 03:10 运行。
+
+**资料登记（温故知新 2a）**：`sources.scan(project)` 走 `workspace.service_scope`（已绑定且开启模型读取）和 `workspace.walk_files`，只登记有读取器的文件（`sources.register_reader(扩展名, fn)`，目前 `.md`/`.markdown` 按标题切节、`.txt` 按内容切段，每段不超过 3000 字）。大小和修改时间都没变就不读；读了以后按段落指纹比对，指纹忽略空白、标点、符号和大小写，只改排版不算改动；新增或改动字数只算指纹变了的段落。扫描不完整（超时或条目上限）时不标删除；新加的排除规则命中已登记的文件标为 `excluded`；`absorb_skips` 命中标为 `skipped`；读不了（超过 `TEXT_BYTES`、解码失败）标为 `error`，文件再变才重读。写库每 200 个文件一个事务。`scan_all` 每天北京时间 06:30 在线程里运行（`main._scan_sources`），`/absorb` 命令也在线程里执行。资料日期 `material_date`：路径中的日期（含文件名，如 `周报/1126.md`）优先，其次正文前 500 字中的日期，最后用修改时间。
 
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 
@@ -448,6 +455,12 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /inbox             本人可审项目的待审 AI 建议（审核卡）
 /inbox all         另列最近 7 天已处理的
 
+# 资料吸收（私聊，温故知新 2a：只登记和统计，不调模型）
+/absorb                          本人项目待吸收的资料（新增或改过的 md/txt）、30 天前的历史资料、最近 7 天改动量
+/absorb scan [项目]               立即扫描（默认当前项目；每天 06:30 自动扫描）
+/absorb skip|unskip 项目 [模式]   不吸收清单（只写项目名时查看）；管理员或该项目的 PM
+/absorb owner 项目 姓名|-         管理员设置资料作者（- 恢复默认）
+
 # 项目工作区（私聊）
 /workspace ls|find|read|status|fields|todo 项目 ...
 /workspace task 项目 文件 | 问题   /workspace compare 项目 文件一 | 文件二 | 问题
@@ -476,7 +489,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /admin user project [姓名/open_id] [项目名|-]
 /admin user addproject [姓名/open_id] [项目名]  /admin user dropproject [姓名/open_id] [项目名]   一人多项目
 /admin user approve [姓名/open_id]  /admin user reject [姓名/open_id]  /admin user remove [姓名/open_id]
-  （姓名须完整且唯一；同名多人或只部分匹配时列出候选，改用 open_id。解析在 main._find_admin_user）
+  （姓名须完整且唯一；同名多人或只部分匹配时列出候选，改用 open_id。解析在 people.find_user，/absorb owner 共用）
 
 # 项目管理
 /admin project list  /admin project add [名称] | [描述]
@@ -665,7 +678,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
-- [ ] 温故知新（1 待审队列与统一审核卡 → 2 知新：带着记忆读材料 → 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
+- [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料 → 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`
 - [ ] 聊天记录接入（采集端给每条消息编位置索引，按 `pm-chat/1` 上传到历史对话库；微信先由 PC 小上传器直接上传（2026-12-03 确定）：A pm-assist 历史对话库 → B PC 小上传器 → C 事项进候选池；飞书群上传等出现项目群再做），需求见 `docs/项目自动化/聊天记录接入.md`

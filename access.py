@@ -188,6 +188,11 @@ def project_reviewers(project: str) -> list[dict]:
     return project_staff(project)
 
 
+def can_manage_absorb(user: dict | None, project: str) -> bool:
+    """温故知新 2：手动扫描资料、修改不吸收清单。项目的 PM 和管理员。"""
+    return is_active_admin(user) or (is_active_staff(user) and project in projects_of(user))
+
+
 def can_review(user: dict | None, project: str, target_type: str = "", payload: dict | None = None) -> bool:
     """May this user approve or ignore one queued change? Checked again at every click, with current rights.
 

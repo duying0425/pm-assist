@@ -25,6 +25,7 @@ import intake
 import ledger
 import people
 import routing
+import sources
 import workspace
 from intake_handlers import meetings
 from web_admin import router as admin_router
@@ -574,6 +575,14 @@ async def _backup_db():
         log.exception("agent trace pruning error")
 
 
+async def _scan_sources():
+    """温故知新 2a：每天登记各项目工作区里新增或改过的资料（不调模型）。"""
+    try:
+        await asyncio.to_thread(sources.scan_all)
+    except Exception:
+        log.exception("source scan error")
+
+
 async def _notify_job_result(chat_id: str, text: str):
     """Background task results are pushed to the private chat that started them (s11)."""
     await feishu.send_reply(chat_id, feishu.build_md_card(text, forward=False), FEISHU_APP_ID, FEISHU_APP_SECRET)
@@ -648,6 +657,7 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(candidates.collect_and_push, "interval", minutes=10, id="candidates",
                        max_instances=1, coalesce=True)
     _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
+    _scheduler.add_job(_scan_sources, "cron", hour=6, minute=30, id="source_scan")
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
     startup_notice = None
@@ -2338,6 +2348,12 @@ async def _handle_message(event: dict):
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
+    if text.split(maxsplit=1)[:1] == ["/absorb"]:
+        # 列出资料路径，只在私聊；扫描读 NAS，放在线程里
+        reply = "请在私聊中使用 /absorb。" if chat_type != "p2p" else await asyncio.to_thread(sources.command, user, text)
+        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return
+
     # 确定本次对话所属项目
     project = _resolve_project(chat_id, user, chat_type)
 
@@ -3231,7 +3247,7 @@ async def _handle_admin_user_approve_reject(text: str) -> str:
     if len(parts) < 4:
         return "用法：/admin user approve [姓名或open_id] 或 /admin user reject [姓名或open_id]"
     sub = parts[2]  # approve or reject
-    user, err = _find_admin_user(" ".join(parts[3:]))
+    user, err = people.find_user(" ".join(parts[3:]))
     if not user:
         return err
     open_id = user["open_id"]
@@ -3682,33 +3698,6 @@ def _handle_admin_assumption(args: list[str]) -> str:
     return _ADMIN_ASSUMPTION_HELP
 
 
-def _find_admin_user(key: str) -> tuple[dict | None, str]:
-    """按 open_id 或姓名找一个用户，给 /admin user 的各子命令用。
-
-    先认 open_id，再认完整姓名；同名多人或只部分匹配时不替管理员猜，返回提示让其改用 open_id。
-    """
-    key = key.strip()
-    if not key:
-        return None, "请提供姓名或 open_id"
-    user = db.get_user(key)
-    if user:
-        return user, ""
-    rows = db.list_users()
-    exact = [r for r in rows if (r["name"] or "").strip() == key]
-    if len(exact) == 1:
-        return exact[0], ""
-
-    def _listing(found: list) -> str:
-        return "\n".join(f"- {r['name'] or '(未知)'}  {r['open_id']}" for r in found[:10])
-
-    if exact:
-        return None, f"有 {len(exact)} 个叫「{key}」的用户，请改用 open_id：\n{_listing(exact)}"
-    partial = [r for r in rows if key in (r["name"] or "")]
-    if partial:
-        return None, f"没有叫「{key}」的用户，你要找的是不是：\n{_listing(partial)}"
-    return None, f"找不到用户：{key}"
-
-
 def _handle_admin_user(args: list[str]) -> str:
     sub = args[0].lower() if args else ""
 
@@ -3751,14 +3740,14 @@ def _handle_admin_user(args: list[str]) -> str:
         new_role = args[2].lower()
         if new_role not in ("pm", "member", "super_admin"):
             return "角色只能是 pm | member | super_admin"
-        user, err = _find_admin_user(args[1])
+        user, err = people.find_user(args[1])
         if not user:
             return err
         db.update_user(user["open_id"], role=new_role)
         return f"✓ 已将 {user.get('name') or user['open_id'][:16]} 的角色改为 {new_role}"
 
     if sub == "remove" and len(args) >= 2:
-        user, err = _find_admin_user(" ".join(args[1:]))
+        user, err = people.find_user(" ".join(args[1:]))
         if not user:
             return err
         db.delete_user(user["open_id"])
@@ -3769,7 +3758,7 @@ def _handle_admin_user(args: list[str]) -> str:
 
     if sub == "project" and len(args) >= 3:
         new_project = args[2]
-        user, err = _find_admin_user(args[1])
+        user, err = people.find_user(args[1])
         if not user:
             return err
         open_id = user["open_id"]
@@ -3790,7 +3779,7 @@ def _handle_admin_user(args: list[str]) -> str:
 
 def _admin_user_extra_project(sub: str, who: str, project_name: str) -> str:
     """/admin user addproject|dropproject：一人负责多个项目。当前项目仍由 /admin user project 设置。"""
-    user, err = _find_admin_user(who)
+    user, err = people.find_user(who)
     if not user:
         return err
     open_id = user["open_id"]
@@ -4131,7 +4120,7 @@ def _help_text(role: str, status: str) -> str:
             "建议卡在 30 天内都可以确认；会议归入项目后，未入库的行动项会自动送来审核。"
         )
         sections.extend((_RISK_HELP, _TODO_HELP, _REVIEW_HELP, _STATUS_HELP, meetings.HELP,
-                         notes_and_reminders, inbox, workspace.command_help(role)))
+                         notes_and_reminders, inbox, sources.HELP, workspace.command_help(role)))
     if role == "super_admin":
         sections.append(_admin_help())
     return "\n\n".join(sections)

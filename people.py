@@ -192,3 +192,30 @@ def command(args: list[str]) -> str:
             return f"组织结构中没有人员「{name}」，请先用 /admin org add person {name} 创建。"
         return f"✓ {name} 的别名已更新为 {'、'.join(aliases)}" if aliases else f"✓ 已清空 {name} 的别名"
     return ORG_HELP
+
+
+def find_user(key: str) -> tuple[dict | None, str]:
+    """按 open_id 或姓名找一个用户（/admin user 各子命令、/absorb owner 共用）。
+
+    先认 open_id，再认完整姓名；同名多人或只部分匹配时不替管理员猜，返回提示让其改用 open_id。
+    """
+    key = key.strip()
+    if not key:
+        return None, "请提供姓名或 open_id"
+    user = db.get_user(key)
+    if user:
+        return user, ""
+    rows = db.list_users()
+    exact = [r for r in rows if (r["name"] or "").strip() == key]
+    if len(exact) == 1:
+        return exact[0], ""
+
+    def _listing(found: list) -> str:
+        return "\n".join(f"- {r['name'] or '(未知)'}  {r['open_id']}" for r in found[:10])
+
+    if exact:
+        return None, f"有 {len(exact)} 个叫「{key}」的用户，请改用 open_id：\n{_listing(exact)}"
+    partial = [r for r in rows if key in (r["name"] or "")]
+    if partial:
+        return None, f"没有叫「{key}」的用户，你要找的是不是：\n{_listing(partial)}"
+    return None, f"找不到用户：{key}"
