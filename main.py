@@ -819,7 +819,7 @@ def _save_fact_item(item: dict):
         )
 
 
-_ADMIN_CARD_ACTIONS = {"approve_user", "reject_user"}
+_ADMIN_CARD_ACTIONS = {"approve_user", "reject_user", "approve_project", "reject_project"}
 _LEDGER_CARD_ACTIONS = {
     "merge_one", "merge_all", "skip_merges", "review_action_one", "review_action_all", "skip_review_actions",
     "suggestion_save_one", "suggestion_skip_one", "suggestion_save_all", "suggestion_skip_all", "clarify_option",
@@ -1459,6 +1459,19 @@ async def _handle_card_trigger(event: dict) -> dict:
             role    = value.get("role", "member")
             project = value.get("project", "")
             existing = db.get_user(open_id)
+            if existing and access.is_active_user(existing) and existing.get("project"):
+                # 已注册的人再加入一个项目（或新用户一次申请了多个项目，后批准的那个）：
+                # 加为另一个项目，当前项目和角色不变
+                if project and project not in access.projects_of(existing):
+                    db.add_user_project(open_id, project)
+                    await feishu.send_reply_to_user(
+                        open_id,
+                        f"🎉 你加入项目「{project}」的申请已通过！\n"
+                        f"当前项目仍是「{existing['project']}」，发 /project {project} 切换。",
+                        FEISHU_APP_ID, FEISHU_APP_SECRET,
+                    )
+                    log.info("approved %s joining project %s", open_id, project)
+                    return feishu.card_approved_response(name, existing.get("role", role), project)
             if existing and existing.get("status") == "active":
                 return {
                     "toast": {"type": "info", "content": "已由其他管理员审批通过"},
@@ -1483,7 +1496,17 @@ async def _handle_card_trigger(event: dict) -> dict:
         if action == "reject_user":
             open_id = value.get("open_id", "")
             name    = value.get("name", "")
+            project = value.get("project", "")
             existing = db.get_user(open_id)
+            if (existing and existing.get("status") == "active"
+                    and project and project not in access.projects_of(existing)):
+                # 已注册的人加入另一个项目被拒：账号和已有项目不受影响
+                await feishu.send_reply_to_user(
+                    open_id, f"很抱歉，你加入项目「{project}」的申请未通过。如有疑问请联系管理员。",
+                    FEISHU_APP_ID, FEISHU_APP_SECRET,
+                )
+                log.info("rejected %s joining project %s", open_id, project)
+                return feishu.card_rejected_response(name)
             if existing and existing.get("status") in ("rejected", "active"):
                 return {
                     "toast": {"type": "info", "content": "该申请已处理"},
@@ -1497,7 +1520,7 @@ async def _handle_card_trigger(event: dict) -> dict:
             db.update_user(open_id, status="rejected")
             await feishu.send_reply_to_user(
                 open_id,
-                "很抱歉，你的注册申请已被拒绝。如有疑问请联系管理员。",
+                f"很抱歉，你{f'加入「{project}」' if project else ''}的注册申请已被拒绝。如有疑问请联系管理员。",
                 FEISHU_APP_ID, FEISHU_APP_SECRET,
             )
             log.info("rejected user %s name=%s", open_id, name)
@@ -1521,11 +1544,16 @@ async def _handle_card_trigger(event: dict) -> dict:
                     }},
                 }
             db.add_project(proj_name, description, created_by=open_id)
-            db.upsert_user(open_id, name=name, role="pm", project=proj_name, status="active")
+            requester = db.get_user(open_id)
+            if requester and access.is_active_user(requester) and requester.get("project"):
+                db.add_user_project(open_id, proj_name)  # 已注册的人：新项目加为另一个项目，当前项目不变
+                joined = f"已加入该项目，当前项目仍是「{requester['project']}」，发 /project {proj_name} 切换。"
+            else:
+                db.upsert_user(open_id, name=name, role="pm", project=proj_name, status="active")
+                joined = "你已绑定到该项目，发 /help 查看可用命令。"
             await feishu.send_reply_to_user(
                 open_id,
-                f"🎉 你的项目创建申请已通过！\n项目：{proj_name}\n\n"
-                f"你已绑定到该项目，发 /help 查看可用命令。",
+                f"🎉 你的项目创建申请已通过！\n项目：{proj_name}\n\n{joined}",
                 FEISHU_APP_ID, FEISHU_APP_SECRET,
             )
             log.info("approved project %s by %s name=%s", proj_name, open_id, name)
@@ -2578,101 +2606,129 @@ def _register_text() -> str:
         f"可加入的项目：\n{proj_lines}\n\n"
         "注册步骤：\n"
         "1. 发送 /join [项目名] [pm|member] 申请加入\n"
-        "   例：/join 雅迪 pm\n"
+        "   例：/join 雅迪 pm；同时负责多个项目：/join 雅迪 719 pm\n"
         "2. 等待管理员审批（审批后会收到通知）\n"
         "3. 批准后即可使用完整功能\n\n"
         "角色说明：\n"
         "- pm：项目经理，可使用完整PM工作功能（风险管理、待办、AI辅助等）\n"
         "- member：普通成员，可与AI对话咨询团队/项目问题\n\n"
-        "💡 如果需要的项目不在列表中，可直接发送 /join [新项目名] pm 申请创建，管理员审批后自动创建并绑定。"
+        "💡 如果需要的项目不在列表中，可直接发送 /join [新项目名] pm 申请创建，管理员审批后自动创建并绑定。\n"
+        "💡 已注册的人再加入项目：/join 项目名（可写多个），原项目保留，角色不变；用 /project 切换当前项目。"
     )
 
 
-async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
-    """处理 /join [项目] [pm|member] 申请注册。"""
-    parts = text.split()
-    if len(parts) < 3:
-        return "用法：/join [项目名] [pm|member]\n例：/join 雅迪 pm\n\n发 /start 查看可用项目列表。"
+_JOIN_USAGE = (
+    "用法：/join 项目名 [项目名…] [pm|member]\n"
+    "例：/join 雅迪 pm；一次加入多个：/join 雅迪 719 pm\n"
+    "已注册的人再加入项目只需 /join 项目名（可写多个），原项目保留，角色不变。\n\n"
+    "发 /start 查看可用项目列表。"
+)
 
-    project_name = parts[1]
-    role_req = parts[2].lower()
-    if role_req not in ("pm", "member"):
-        return "角色只能是 pm 或 member\n例：/join 雅迪 pm"
-    if access.is_unbound(project_name):
-        return f"「{project_name}」是系统保留名，不能加入或创建。发 /start 查看可用项目。"
 
-    # 验证项目是否存在
-    project = db.get_project_by_name(project_name)
-    project_exists = bool(project and project.get("active"))
-
-    if not project_exists:
-        # member 角色：不允许申请创建项目
-        if role_req == "member":
-            projects = db.list_projects(active_only=True)
-            names = "、".join(p["name"] for p in projects) if projects else "（暂无）"
-            return (f"找不到项目「{project_name}」。\n当前可用项目：{names}\n\n"
-                    "发 /start 查看详情；如需创建新项目请以 pm 角色申请：\n"
-                    f"/join {project_name} pm")
-
-    # 已是 super_admin：直接绑定项目（或创建后绑定），无需审批
-    if user.get("role") == "super_admin":
-        if not project_exists:
-            try:
-                db.add_project(project_name, created_by=sender_open_id)
-            except Exception:
-                return f"创建项目「{project_name}」失败（可能已存在），请检查后重试。"
-        db.update_user(sender_open_id, project=project_name)
-        hint = "（项目不存在，已自动创建）" if not project_exists else ""
-        return (f"✓ 已将你的项目绑定改为「{project_name}」{hint}，之后的 AI 对话将使用该项目上下文。\n"
-                "（管理员可随时用 /join [项目名] 切换项目，或 /admin user project [open_id] - 清除绑定）")
-
-    # 已经是 active 用户
-    if user.get("status") == "active" and user.get("project"):
-        role_zh = _ROLE_ZH.get(user.get("role", ""), user.get("role", ""))
-        return (f"你已注册为「{role_zh}」，项目：{'、'.join(access.projects_of(user))}。\n"
-                "如需变更角色或再加入一个项目，请联系管理员（/admin user addproject）；在已加入的项目间切换用 /project。")
-
-    # 已有 pending 申请
-    if user.get("status") == "pending":
-        return "你已有一条待审批的申请，请等待管理员处理。"
-
-    # 获取发送者姓名（从 org_units 缓存，或调飞书 API 查询，最后 fallback 到 open_id 前缀）
-    name = user.get("name", "")
-    if not name:
-        name = await feishu.get_user_name(sender_open_id, FEISHU_APP_ID, FEISHU_APP_SECRET)
-    if not name:
-        name = sender_open_id[:8]
-
-    if not project_exists:
-        # pm 角色申请创建新项目：发创建审批卡片，暂不写 pending 用户状态
-        try:
-            card = feishu.build_project_request_card(sender_open_id, name, project_name, "")
-            for admin_id in ADMIN_OPEN_IDS:
-                await feishu.send_card_to_user(admin_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-            log.info("project request sent to %d admins: proj=%s by %s",
-                     len(ADMIN_OPEN_IDS), project_name, sender_open_id)
-        except Exception:
-            log.exception("failed to send project approval card")
-        return (f"✅ 项目「{project_name}」尚不存在，已提交创建申请！\n\n"
-                "管理员审批后，项目将自动创建并绑定到你的账号，届时会收到通知。")
-
-    # 写入 pending 状态（加入已有项目的普通审批流程）
-    db.upsert_user(sender_open_id, name=name, role=role_req,
-                   project=project_name, status="pending")
-
-    # 发审批卡片给所有管理员
+async def _send_to_admins(card: dict, what: str):
     try:
-        card = feishu.build_approval_card(sender_open_id, name, role_req, project_name)
         for admin_id in ADMIN_OPEN_IDS:
             await feishu.send_card_to_user(admin_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        log.info("approval card sent to %d admins for %s role=%s project=%s",
-                 len(ADMIN_OPEN_IDS), sender_open_id, role_req, project_name)
+        log.info("%s sent to %d admins", what, len(ADMIN_OPEN_IDS))
     except Exception:
-        log.exception("failed to send approval card")
+        log.exception("failed to send %s", what)
 
+
+async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
+    """/join 项目名 [项目名…] [pm|member]：加入一个或多个项目。
+
+    管理员直接加入（项目不存在时创建），第一个设为当前项目；已注册的人每个项目各发一张审批卡，
+    批准后加为另一个项目，当前项目和角色不变；新用户按所选角色申请注册。原来的项目始终保留。
+    """
+    args = text.split()[1:]
+    role_req = args.pop().lower() if args and args[-1].lower() in ("pm", "member") else ""
+    names = list(dict.fromkeys(args))
+    if not names:
+        return _JOIN_USAGE
+    reserved = [n for n in names if access.is_unbound(n)]
+    if reserved:
+        return f"「{reserved[0]}」是系统保留名，不能加入或创建。发 /start 查看可用项目。"
+
+    current = user.get("project") or ""
+    joined = access.projects_of(user) if access.is_active_user(user) else []
+    todo = [n for n in names if n not in joined]
+    if not todo:
+        return f"你已在项目「{'、'.join(names)}」。切换当前项目：/project 项目名"
+    records = {n: db.get_project_by_name(n) for n in todo}
+    closed = [n for n, r in records.items() if r and not r.get("active")]
+    if closed:
+        return f"项目「{'、'.join(closed)}」已关闭，请管理员先用 /admin project open 重新启用。"
+    missing = [n for n, r in records.items() if not r]
+    existing = [n for n in todo if n not in missing]
+    already = f"（已在：{'、'.join(n for n in names if n in joined)}）" if len(todo) < len(names) else ""
+
+    # 管理员：直接加入，第一个设为当前项目
+    if access.is_active_admin(user):
+        for n in missing:
+            try:
+                db.add_project(n, created_by=sender_open_id)
+            except Exception:
+                return f"创建项目「{n}」失败（可能已存在），请检查后重试。"
+        db.switch_user_project(sender_open_id, todo[0])
+        for n in todo[1:]:
+            db.add_user_project(sender_open_id, n)
+        created = f"（新建：{'、'.join(missing)}）" if missing else ""
+        kept = f"原项目「{current}」仍保留。" if current else ""
+        return (f"✓ 已加入「{'、'.join(todo)}」{created}{already}，当前项目：{todo[0]}。{kept}"
+                "用 /project 查看和切换。")
+
+    async def applicant_name() -> str:
+        return (user.get("name") or await feishu.get_user_name(sender_open_id, FEISHU_APP_ID, FEISHU_APP_SECRET)
+                or sender_open_id[:8])
+
+    # 已注册的人再加入项目：每个项目一张审批卡，角色不变
+    if access.is_active_user(user) and current:
+        role = user.get("role", "member")
+        if missing and role != "pm":
+            return f"找不到项目「{'、'.join(missing)}」。发 /start 查看可用项目。"
+        name = await applicant_name()
+        for n in existing:
+            await _send_to_admins(feishu.build_approval_card(sender_open_id, name, role, n, joining=True),
+                                  f"join request {sender_open_id} -> {n}")
+        for n in missing:
+            await _send_to_admins(feishu.build_project_request_card(sender_open_id, name, n, ""),
+                                  f"project request {sender_open_id} -> {n}")
+        asked = "、".join(f"加入「{n}」" for n in existing) + ("、" if existing and missing else "") + \
+            "、".join(f"创建「{n}」" for n in missing)
+        role_note = (f"角色仍是{_ROLE_ZH.get(role, role)}，变更角色请联系管理员。"
+                     if role_req and role_req != role else "")
+        return (f"✅ 已申请{asked}{already}，管理员批准后会通知你。"
+                f"你现在的项目（{'、'.join(joined)}）保留不变。{role_note}")
+
+    # 新用户注册
+    if not role_req:
+        return _JOIN_USAGE
+    if user.get("status") == "pending":
+        return "你已有一条待审批的申请，请等待管理员处理。"
+    if missing and role_req == "member":
+        projects = db.list_projects(active_only=True)
+        options = "、".join(p["name"] for p in projects if not access.is_unbound(p["name"])) or "（暂无）"
+        return (f"找不到项目「{'、'.join(missing)}」。\n当前可用项目：{options}\n\n"
+                "发 /start 查看详情；如需创建新项目请以 pm 角色申请：\n"
+                f"/join {missing[0]} pm")
+    name = await applicant_name()
+    for n in missing:
+        # pm 申请创建新项目：发创建审批卡片，批准时建项目并绑定
+        await _send_to_admins(feishu.build_project_request_card(sender_open_id, name, n, ""),
+                              f"project request {sender_open_id} -> {n}")
+    if existing:
+        # 写入 pending；每个项目一张审批卡，先批的成为当前项目，后批的加为另一个项目
+        db.upsert_user(sender_open_id, name=name, role=role_req, project=existing[0], status="pending")
+        for n in existing:
+            await _send_to_admins(feishu.build_approval_card(sender_open_id, name, role_req, n),
+                                  f"approval card {sender_open_id} role={role_req} project={n}")
     role_zh = _ROLE_ZH.get(role_req, role_req)
-    return (f"✅ 申请已提交！\n角色：{role_zh}\n项目：{project_name}\n\n"
-            "等待管理员审批，批准后会收到通知。")
+    lines = [f"✅ 申请已提交！\n角色：{role_zh}"]
+    if existing:
+        lines.append(f"申请加入：{'、'.join(existing)}")
+    if missing:
+        lines.append(f"申请创建：{'、'.join(missing)}（项目尚不存在，批准后自动创建并绑定）")
+    return "\n".join(lines) + "\n\n等待管理员审批，批准后会收到通知。"
 
 
 def _handle_project_switch(text: str, sender_open_id: str, user: dict) -> str:
@@ -3978,7 +4034,7 @@ def _help_text(role: str, status: str) -> str:
         "群聊请先 @机器人，再输入命令。\n\n"
         "**账号和帮助**\n\n"
         "- `/start` 查看可加入的项目\n"
-        "- `/join [项目名] [pm|member]` 申请加入项目\n"
+        "- `/join 项目名 [项目名…] [pm|member]` 申请加入一个或多个项目（已注册的人只需 `/join 项目名`，原项目保留）\n"
         "- `/version` 查看当前版本\n"
         "- `/help` 查看当前账号可用的命令"
     )
@@ -3986,7 +4042,7 @@ def _help_text(role: str, status: str) -> str:
         return common + "\n\n注册并通过审批后可使用更多功能。"
 
     if role == "super_admin":
-        common += "\n- `/join [项目名] pm` 直接切换管理员账号的项目绑定"
+        common += "\n- `/join 项目名 [项目名…]` 管理员直接加入，第一个设为当前项目（原项目保留）"
     else:
         common += "\n- `/leave` 退出当前项目（还负责其他项目时切到下一个，否则角色变为普通成员）"
     common += "\n- `/project [项目名]` 查看自己加入的项目，或切换当前项目"

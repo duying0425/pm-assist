@@ -98,3 +98,80 @@ class MultiProjectTests(IntakeTestCase):
                 {"719": {"pm"}, "雅迪2": {"pm", "pm-b"}})
         calls = {next(iter(c.args[0])): [i["title"] for i in c.args[1]] for c in sent.await_args_list}
         self.assertEqual({"pm": ["a", "b"], "pm-b": ["b"]}, calls)
+
+
+def card_click(who, action, **value):
+    return {"operator": {"open_id": who}, "action": {"value": {"action": action, **value}}}
+
+
+class JoinTests(IntakeTestCase):
+    """/join 加入一个或多个项目，原项目保留。"""
+
+    def setUp(self):
+        super().setUp()
+        db.add_project("雅迪2")
+        db.add_project("第三个")
+        self.enterContext(patch.object(main, "ADMIN_OPEN_IDS", {"admin"}))
+        self.cards = self.enterContext(patch.object(main.feishu, "send_card_to_user", AsyncMock()))
+        self.enterContext(patch.object(main.feishu, "get_user_name", AsyncMock(return_value="新人")))
+
+    def card_values(self):
+        """Button values of the cards sent to admins: (action, project) per approve button."""
+        found = []
+        for call in self.cards.await_args_list:
+            text = str(call.args[1])
+            for action in ("approve_user", "approve_project"):
+                if f"'{action}'" in text:
+                    found.append(action)
+        return found
+
+    async def click(self, action, **value):
+        return await main._handle_card_trigger(card_click("admin", action, **value))
+
+    async def test_admin_joins_several_projects_at_once_and_keeps_the_old_one(self):
+        db.update_user("admin", project="719")
+        reply = await main._handle_join("/join 雅迪2 新项目", "admin", db.get_user("admin"))
+        self.assertIn("当前项目：雅迪2", reply)
+        self.assertIn("新建：新项目", reply)
+        admin = db.get_user("admin")
+        self.assertEqual(("雅迪2", ["雅迪2", "719", "新项目"]), (admin["project"], access.projects_of(admin)))
+        self.assertIn("你已在项目", await main._handle_join("/join 719", "admin", admin))
+        self.assertIn("系统保留名", await main._handle_join("/join 默认", "admin", admin))
+
+    async def test_registered_pm_asks_for_more_projects_and_keeps_current_one(self):
+        pm = db.get_user("pm")
+        reply = await main._handle_join("/join 雅迪2 第三个 新项目", "pm", pm)
+        self.assertIn("加入「雅迪2」、加入「第三个」、创建「新项目」", reply)
+        self.assertEqual(["approve_user", "approve_user", "approve_project"], self.card_values())
+        self.assertEqual(("pm", "719", "active"), tuple(db.get_user("pm")[k] for k in ("role", "project", "status")))
+        approved = await self.click("approve_user", open_id="pm", name="杜莹芳", role="pm", project="雅迪2")
+        self.assertEqual("success", approved["toast"]["type"])
+        self.assertEqual("info", (await self.click("approve_user", open_id="pm", name="杜莹芳", role="pm",
+                                                   project="雅迪2"))["toast"]["type"])  # double click
+        await self.click("reject_user", open_id="pm", name="杜莹芳", project="第三个")
+        await self.click("approve_project", open_id="pm", name="杜莹芳", proj_name="新项目")
+        pm = db.get_user("pm")
+        self.assertEqual(("pm", "719", "active"), (pm["role"], pm["project"], pm["status"]))
+        self.assertEqual(["719", "雅迪2", "新项目"], access.projects_of(pm))
+        notices = [c.args[1] for c in self.dm_send.await_args_list]
+        self.assertTrue(any("加入项目「雅迪2」的申请已通过" in n for n in notices))
+        self.assertTrue(any("加入项目「第三个」的申请未通过" in n for n in notices))
+        member = db.get_user("member")
+        self.assertIn("找不到项目", await main._handle_join("/join 不存在", "member", member))
+
+    async def test_new_user_registers_for_two_projects(self):
+        reply = await main._handle_join("/join 719 雅迪2 pm", "newbie", {})
+        self.assertIn("申请加入：719、雅迪2", reply)
+        self.assertEqual(("pending", "719"), tuple(db.get_user("newbie")[k] for k in ("status", "project")))
+        self.assertEqual(2, len(self.card_values()))
+        await self.click("approve_user", open_id="newbie", name="新人", role="pm", project="雅迪2")
+        await self.click("approve_user", open_id="newbie", name="新人", role="pm", project="719")
+        user = db.get_user("newbie")
+        self.assertEqual(("active", "pm", "雅迪2", ["雅迪2", "719"]),
+                         (user["status"], user["role"], user["project"], access.projects_of(user)))
+        self.assertIn("用法", await main._handle_join("/join 719", "nobody", {}))
+
+    async def test_only_admins_approve(self):
+        refused = await main._handle_card_trigger(card_click("pm", "approve_project", open_id="pm", proj_name="x"))
+        self.assertEqual("error", refused["toast"]["type"])
+        self.assertIsNone(db.get_project_by_name("x"))

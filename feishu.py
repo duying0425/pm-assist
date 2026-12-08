@@ -473,8 +473,8 @@ def card_intake_assignment_response(item: dict | None, message: str,
 
 # ── 注册审批卡片 ───────────────────────────────────────────────
 
-def build_approval_card(open_id: str, name: str, role: str, project: str) -> dict:
-    """构建用户注册审批卡片（发给管理员）。"""
+def build_approval_card(open_id: str, name: str, role: str, project: str, *, joining: bool = False) -> dict:
+    """构建审批卡片（发给管理员）：新用户注册，或已注册的人再加入一个项目（joining）。"""
     _ROLE_ZH = {"pm": "项目经理 PM", "member": "普通成员"}
     role_zh = _ROLE_ZH.get(role, role)
     elements = [
@@ -509,11 +509,13 @@ def build_approval_card(open_id: str, name: str, role: str, project: str) -> dic
                     "action": "reject_user",
                     "open_id": open_id,
                     "name": name,
+                    "project": project,
                 },
             },
         ]),
     ]
-    return _card(elements, header=_header("📋 新用户注册申请", "blue"), wide=False, forward=False)
+    title = "📋 加入项目申请（已注册用户，原项目保留）" if joining else "📋 新用户注册申请"
+    return _card(elements, header=_header(title, "blue"), wide=False, forward=False)
 
 
 def card_approved_response(name: str, role: str, project: str) -> dict:

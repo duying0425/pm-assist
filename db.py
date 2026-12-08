@@ -1796,7 +1796,7 @@ def get_user_projects(open_id: str, *, conn=None) -> list[str]:
     """Projects a user joined besides the current one (users.project), oldest first."""
     with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         return [row["project"] for row in conn.execute(
-            "SELECT project FROM user_projects WHERE open_id=? ORDER BY created_at, project", (open_id,))]
+            "SELECT project FROM user_projects WHERE open_id=? ORDER BY created_at, rowid", (open_id,))]
 
 
 def add_user_project(open_id: str, project: str) -> None:
