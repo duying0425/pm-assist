@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from support import ai_client, setup_world, web_admin  # noqa: F401  (imports every module that declares settings)
+import absorb  # noqa: F401
 import agent
 import candidates
 import db
@@ -26,6 +27,8 @@ EXPECTED = {
     "todo_done_days", "pending_ttl",
     "candidate_push_gap_hours", "candidate_quiet_hours", "candidate_ttl_days",
     "intake_receipt", "workspace_model_read_default", "source_scan_seconds", "source_scan_entries",
+    "absorb_mode", "absorb_settle_hours", "absorb_batch_chars", "absorb_daily_calls", "absorb_daily_chars",
+    "absorb_memory_chars", "absorb_max_tokens", "absorb_timeout", "absorb_recent_days",
 }
 
 

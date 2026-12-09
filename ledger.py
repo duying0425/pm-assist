@@ -1,10 +1,11 @@
 """Ledger write targets: the one place that checks and writes AI-proposed ledger changes.
 
-A proposal has the shape the model tools produce: `kind` is new_fact, new_todo, update_fact, update_todo or
-new_schedule. `from_proposal` turns it into a `Change` whose payload is the cleaned proposal (it keeps `kind`,
+A proposal has the shape the model tools produce: `kind` is new_fact, new_todo, update_fact, update_todo,
+supersede_fact, new_person, update_person or new_schedule. `from_proposal` turns it into a `Change` whose payload is the cleaned proposal (it keeps `kind`,
 so cards can render it), and `apply` writes it inside the caller's transaction. Each target type registers
 validate / apply / fingerprint / similar once. The chat tools, the review queue (candidates.py) and the older
-suggestion cards all go through here. See docs/项目自动化/温故知新.md section 4.2.
+suggestion cards all go through here, and so do the changes absorption (absorb.py) finds in project materials.
+See docs/项目自动化/温故知新.md sections 4.2 and 10.
 
 Validation is idempotent: a payload that passed `from_proposal` passes again unchanged, so the queue re-checks
 it against the current ledger right before writing.
@@ -24,7 +25,7 @@ import workspace
 FACT_TYPES = ["risk", "issue", "blocker", "dependency", "milestone", "decision", "process",
               "knowledge", "team", "client", "org"]
 PRIORITIES = ("high", "medium", "low")
-UPDATE_FIELDS = ("owner", "priority", "due_date", "status")
+UPDATE_FIELDS = ("owner", "priority", "due_date", "status", "note")  # note：在正文末尾追加一行带日期的进展
 STATUSES = {"fact": ("active", "resolved", "archived"), "todo": ("open", "done", "cancelled")}
 
 
@@ -128,16 +129,31 @@ def _new_entry(raw: dict, *, default_priority: str) -> dict:
     return clean
 
 
-def _update(target_type: str, raw: dict, project: str) -> dict:
-    if not raw.get("id"):
+def _existing(target_type: str, raw: dict, project: str) -> dict:
+    """The fact or todo a change refers to; it must belong to the project."""
+    value = str(raw.get("id") or "").strip().lstrip("#").upper().removeprefix("T").removeprefix("F")
+    if not value:
         raise ValueError("缺少 id（先用查询工具确认）")
+    if not value.isdecimal() or len(value) > 18:
+        raise ValueError(f"id={raw.get('id')} 不是条目编号")
     getter = db.get_fact if target_type == "fact" else db.get_todo
-    record = getter(int(raw["id"]))
+    record = getter(int(value))
     if not record or (project and record["project"] != project):
         raise ValueError(f"id={raw['id']} 在本项目不存在")
+    return record
+
+
+def _update(target_type: str, raw: dict, project: str) -> dict:
+    record = _existing(target_type, raw, project)
     field = raw.get("field")
     if field not in UPDATE_FIELDS:
         raise ValueError("field 只能是 " + "、".join(UPDATE_FIELDS))
+    if field == "note":
+        note = str(raw.get("value") or "").strip()
+        if not note:
+            raise ValueError("note 需要在 value 里写进展内容")
+        return {"id": record["id"], "field": field, "value": note[:300], "entity_title": record.get("title", ""),
+                "old_value": "—"}
     value = str(raw.get("value") or "")
     if field == "priority" and value not in PRIORITIES:
         raise ValueError("priority 只能是 high、medium、low")
@@ -145,8 +161,17 @@ def _update(target_type: str, raw: dict, project: str) -> dict:
         raise ValueError("status 只能是 " + "、".join(STATUSES[target_type]))
     if field == "due_date":
         value = _day(value, "value")
-    return {"id": int(raw["id"]), "field": field, "value": value,
+    return {"id": record["id"], "field": field, "value": value,
             "entity_title": record.get("title", ""), "old_value": record.get(field) or "—"}
+
+
+def _apply_update(table: str, payload: dict, conn) -> int:
+    if payload["field"] == "note":
+        db.append_note(table, payload["id"], payload["value"], conn=conn)
+    else:
+        (db.update_fact if table == "facts" else db.update_todo)(
+            payload["id"], conn=conn, **{payload["field"]: payload["value"]})
+    return payload["id"]
 
 
 def _update_fingerprint(target_type: str, payload: dict) -> str:
@@ -201,8 +226,7 @@ _TODO_FIELDS = ("title", "body", "priority", "owner", "due_date", "source_fact_i
 
 def _todo_apply(op: str, payload: dict, *, project: str, actor: str, conn) -> int:
     if op == "update":
-        db.update_todo(payload["id"], conn=conn, **{payload["field"]: payload["value"]})
-        return payload["id"]
+        return _apply_update("todos", payload, conn)
     fields = {key: payload[key] for key in _TODO_FIELDS if payload.get(key) not in (None, "")}
     fields["source"] = "ai"
     if payload.get("meeting_action"):
@@ -239,29 +263,153 @@ def _fact_validate(op: str, raw: dict, project: str) -> dict:
     if raw.get("type") not in FACT_TYPES:
         raise ValueError("type 取值：" + "、".join(FACT_TYPES))
     clean["type"] = raw["type"]
+    if op == "supersede":
+        # 替代不覆盖：新条目引用旧编号，旧条目归档（温故知新.md 第 3 节）
+        old = _existing("fact", raw, project)
+        if old["status"] != "active":
+            raise ValueError(f"#{old['id']} 已不在用，不能再被替代")
+        clean.update(id=old["id"], entity_title=old["title"], old_type=old["type"])
     return clean
 
 
 def _fact_apply(op: str, payload: dict, *, project: str, actor: str, conn) -> int:
     if op == "update":
-        db.update_fact(payload["id"], conn=conn, **{payload["field"]: payload["value"]})
-        return payload["id"]
-    return db.add_fact(payload["type"], payload["title"], payload.get("body", ""),
-                       priority=payload.get("priority", ""), owner=payload.get("owner", ""),
-                       due_date=payload.get("due_date", ""), source="ai", project=project, conn=conn)
+        return _apply_update("facts", payload, conn)
+    body = payload.get("body", "")
+    if op == "supersede":
+        body = (body + "\n" if body else "") + f"（替代 #{payload['id']}「{payload['entity_title']}」）"
+    new_id = db.add_fact(payload["type"], payload["title"], body,
+                         priority=payload.get("priority", ""), owner=payload.get("owner", ""),
+                         due_date=payload.get("due_date", ""), source="ai", project=project, conn=conn)
+    if op == "supersede":
+        db.update_fact(payload["id"], status="archived", conn=conn)
+        db.append_note("facts", payload["id"], f"已被 #{new_id}「{payload['title']}」替代", conn=conn)
+    return new_id
 
 
 def _fact_fingerprint(op: str, payload: dict) -> str:
     if op == "update":
         return _update_fingerprint("fact", payload)
+    if op == "supersede":
+        return f"fact:supersede:{payload['id']}:{digest(payload['title'])}"
     return f"fact:add:{payload['type']}:{digest(payload['title'])}"
 
 
 def _fact_similar(op: str, payload: dict, project: str) -> dict | None:
     if op == "update":
         return _unchanged("fact", payload)
+    if op == "supersede":
+        return None
     found = db.find_active_fact_by_title(project, payload["type"], payload["title"])
     return {"ref": f"#{found['id']}", "note": "已有同名的在用事项"} if found else None
+
+
+# ── person（组织结构里的人员；只由管理员确认，见 access.can_review）──────────
+
+PERSON_FIELDS = ("alias", "title", "parent")  # 加一个别名、职务、所属单位或部门
+
+
+def _person_number(value) -> int:
+    text = str(value or "").strip().lstrip("#").upper().removeprefix("P")
+    if not text.isdecimal() or len(text) > 18:
+        raise ValueError(f"id={value} 不是人员编号")
+    return int(text)
+
+
+def _group_node(org, ref: str, node_id=None) -> dict | None:
+    """A 单位 / 部门 / 团队 by its id (a checked payload keeps it), name or #编号; None when unknown,
+    ambiguous or a person."""
+    import people
+    if isinstance(node_id, int) and node_id in org.nodes:
+        node = org.nodes[node_id]
+    else:
+        try:
+            node = people.find_node(org, ref)
+        except ValueError:
+            return None
+    return None if node["type"] == "person" else node
+
+
+def _person_names(org, node: dict) -> set[str]:
+    aliases = db.org_attributes(node).get("aliases")
+    names = {node["name"]} | {a for a in aliases if isinstance(a, str)} if isinstance(aliases, list) else {node["name"]}
+    return {normalize(name) for name in names if name}
+
+
+def _person_validate(op: str, raw: dict, project: str) -> dict:
+    import people
+    org = people.Org()
+    if op == "add":
+        name = str(raw.get("name") or "").strip()[:40]
+        if not name:
+            raise ValueError("缺少 name")
+        for node in org.nodes.values():
+            if node["type"] == "person" and normalize(name) in _person_names(org, node):
+                raise ValueError(f"组织结构里已有人员「{node['name']}」（P{node['id']}），请改用 update_person。")
+        aliases = raw.get("aliases") if isinstance(raw.get("aliases"), list) else []
+        aliases = list(dict.fromkeys(str(a).strip()[:20] for a in aliases
+                                     if str(a).strip() and normalize(a) != normalize(name)))[:5]
+        clean = {"name": name, "aliases": aliases, "title": str(raw.get("title") or "").strip()[:40]}
+        parent = str(raw.get("parent") or "").strip()
+        if parent:
+            node = _group_node(org, parent, raw.get("parent_id"))
+            if node:
+                clean.update(parent_id=node["id"], parent=org.path(node["id"], inclusive=True))
+            else:
+                clean["parent_note"] = f"所属「{parent[:30]}」不在组织结构里，入库后为未归属"
+        return clean
+    person_id = _person_number(raw.get("id"))
+    node = org.nodes.get(person_id)
+    if not node or node["type"] != "person":
+        raise ValueError(f"id={raw.get('id')} 不是组织结构里的人员")
+    field = raw.get("field")
+    if field not in PERSON_FIELDS:
+        raise ValueError("field 只能是 " + "、".join(PERSON_FIELDS))
+    value = str(raw.get("value") or "").strip()[:40]
+    if not value:
+        raise ValueError("缺少 value")
+    attributes = db.org_attributes(node)
+    clean = {"id": person_id, "field": field, "value": value, "entity_title": node["name"]}
+    if field == "alias":
+        if normalize(value) in _person_names(org, node):
+            raise ValueError(f"{node['name']} 已有这个名字或别名")
+        aliases = attributes.get("aliases") if isinstance(attributes.get("aliases"), list) else []
+        clean["old_value"] = "、".join(aliases) or "—"
+    elif field == "title":
+        clean["old_value"] = attributes.get("role") or "—"
+    else:
+        parent = _group_node(org, value, raw.get("parent_id"))
+        if not parent:
+            raise ValueError(f"「{value}」不是组织结构里的单位或部门（同名时写 #编号）")
+        clean.update(parent_id=parent["id"], value=org.path(parent["id"], inclusive=True),
+                     old_value=org.path(person_id) or "未归属")
+    return clean
+
+
+def _person_apply(op: str, payload: dict, *, project: str, actor: str, conn) -> int:
+    if op == "add":
+        attributes = {key: value for key, value in (("aliases", payload.get("aliases")),
+                                                    ("role", payload.get("title"))) if value}
+        return db.add_org_unit("person", payload["name"], parent_id=payload.get("parent_id"),
+                               attributes=attributes, conn=conn)
+    node = db.get_org_unit(payload["id"], conn=conn)
+    if payload["field"] == "parent":
+        db.update_org_unit(payload["id"], parent_id=payload["parent_id"], conn=conn)
+        return payload["id"]
+    attributes = db.org_attributes(node)
+    if payload["field"] == "title":
+        attributes["role"] = payload["value"]
+    else:
+        aliases = attributes.get("aliases") if isinstance(attributes.get("aliases"), list) else []
+        attributes["aliases"] = list(dict.fromkeys([*aliases, payload["value"]]))
+    db.update_org_unit(payload["id"], attributes=attributes, conn=conn)
+    return payload["id"]
+
+
+def _person_fingerprint(op: str, payload: dict) -> str:
+    if op == "add":
+        return f"person:add:{digest(payload['name'])}"
+    return f"person:update:{payload['id']}:{payload['field']}:{normalize(payload['value'])}"
 
 
 # ── schedule（确认后生效的定时任务）──────────────────────────────────
@@ -294,7 +442,9 @@ def _schedule_fingerprint(op: str, payload: dict) -> str:
 
 register(Target("todo", {"new_todo": "add", "update_todo": "update"},
                 _todo_validate, _todo_apply, _todo_fingerprint, _todo_similar))
-register(Target("fact", {"new_fact": "add", "update_fact": "update"},
+register(Target("fact", {"new_fact": "add", "update_fact": "update", "supersede_fact": "supersede"},
                 _fact_validate, _fact_apply, _fact_fingerprint, _fact_similar))
+register(Target("person", {"new_person": "add", "update_person": "update"},
+                _person_validate, _person_apply, _person_fingerprint, needs_project=False))
 register(Target("schedule", {"new_schedule": "add"}, _schedule_validate, _schedule_apply, _schedule_fingerprint,
                 needs_project=False))

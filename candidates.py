@@ -8,6 +8,7 @@ Two ways in, one way out:
 - `submit`: proposals from a conversation turn become one batch and one card in that chat, right away.
 - collectors (`register_collector`): background sources such as meeting action items return proposals for a
   project; `collect` queues new ones and `push` sends them to the project's reviewers on a schedule.
+  Absorption (absorb.py) queues what it finds in project materials with `queue`, the same way.
 - `review`: approve or ignore one change. Approving re-checks it through `ledger` and writes it in the same
   transaction that records the decision, so repeated or concurrent clicks write once.
 
@@ -76,6 +77,24 @@ def _stale(candidate: dict, now: datetime | None = None) -> bool:
 
 # ── 入队 ─────────────────────────────────────────────────────
 
+def _shown(value, limit: int = 200) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _display(item: dict) -> dict:
+    """Where a background change came from, kept for the card only (validation never reads it):
+    `evidence` is the material passage, `conflict` the earlier statement it contradicts."""
+    extra = {}
+    evidence = item.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("ref"):
+        extra["evidence"] = {key: _shown(evidence.get(key), 120 if key == "quote" else 200)
+                             for key in ("ref", "locator", "date", "quote") if evidence.get(key)}
+    conflict = item.get("conflict")
+    if isinstance(conflict, dict):
+        extra["conflict"] = {key: _shown(conflict.get(key)) for key in ("old", "basis", "note") if conflict.get(key)}
+    return extra
+
+
 def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = "", batch: str = "",
             origin_ref: str = "") -> tuple[int | None, dict | None]:
     """Returns (new id, None) or (None, the existing candidate it repeats)."""
@@ -86,7 +105,7 @@ def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = 
     existing = db.find_candidate(conn, project, fingerprint, statuses=("pending",) if batch else ())
     if existing:
         return None, existing
-    payload = dict(change.payload)
+    payload = {**change.payload, **_display(item)}
     similar = ledger.similar(change, project)
     if similar:
         payload["similar"] = similar
@@ -118,6 +137,24 @@ def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict],
         return None
     import feishu
     return feishu.build_candidates_card(db.get_candidates(ids))
+
+
+def queue(project: str, origin: str, proposals: list[dict]) -> tuple[list[int], list[str]]:
+    """Queue a background source's proposals for a project now (absorption calls this after reading).
+
+    Returns (new candidate ids, reasons for the ones not queued). A change seen before in any state is not
+    queued again, so an ignored change stays quiet until the material says something different."""
+    ids, dropped = [], []
+    for item in proposals:
+        try:
+            with db.transaction(write=True) as conn:
+                candidate_id, _ = _insert(conn, project, origin, item)
+        except ValueError as exc:
+            dropped.append(str(exc))
+            continue
+        if candidate_id:
+            ids.append(candidate_id)
+    return ids, dropped
 
 
 def collect() -> int:
@@ -152,7 +189,8 @@ def collect() -> int:
 def _label(candidate: dict) -> str:
     """How a change is named in toasts and lists: its title, not its internal number."""
     payload = candidate["payload"]
-    title = payload.get("title") or payload.get("entity_title") or payload.get("when_text") or "这条建议"
+    title = (payload.get("title") or payload.get("entity_title") or payload.get("name") or payload.get("when_text")
+             or "这条建议")
     return f"「{title[:20]}」"
 
 
@@ -247,6 +285,11 @@ def confirm_text(chat_id: str, actor: str, *, approve: bool) -> tuple[int, int] 
 
 # ── 推送、查看与过期 ─────────────────────────────────────────
 
+def quiet_now(now: datetime | None = None) -> bool:
+    """Inside the do-not-disturb hours (candidate_quiet_hours, Beijing time)? Other pushes use it too."""
+    return _quiet((now or _now()).astimezone(db.SHANGHAI).hour)
+
+
 def _quiet(hour: int) -> bool:
     start, _, end = QUIET_HOURS.get().partition("-")  # 格式已由 settings.hour_range 保证
     start_hour, end_hour = int(start), int(end)
@@ -265,7 +308,7 @@ async def push(now: datetime | None = None) -> int:
     import feishu
 
     now = now or _now()
-    if _quiet(now.astimezone(db.SHANGHAI).hour):
+    if quiet_now(now):
         return 0
     gap = timedelta(hours=PUSH_GAP.get())
     sent = 0
@@ -275,25 +318,56 @@ async def push(now: datetime | None = None) -> int:
             continue
         fresh = [c for c in db.list_candidates(projects=[project], background=True, unpushed=True)
                  if not _stale(c, now)]
-        reviewers = access.project_reviewers(project)
-        if not fresh or not reviewers:
-            if fresh:
-                log.warning("candidates waiting but project has no reviewer project=%s", project)
+        if not fresh:
             continue
-        waiting = len(db.list_candidates(projects=[project]))
-        shown = fresh[:PAGE]
-        card = feishu.build_candidates_card(shown, remaining=max(waiting - len(shown), 0))
-        delivered = 0
-        for user in reviewers:
+        # Each reviewer gets the changes they may approve: project changes go to the project's staff,
+        # organization changes (people) to the admins.
+        recipients: dict[str, tuple[dict, list[dict]]] = {}
+        for candidate in fresh:
+            for user in access.reviewers(project, candidate["target_type"]):
+                if access.can_review(user, project, candidate["target_type"], candidate["payload"]):
+                    recipients.setdefault(user["open_id"], (user, []))[1].append(candidate)
+        if not recipients:
+            log.warning("candidates waiting but project has no reviewer project=%s", project)
+            continue
+        waiting = db.list_candidates(projects=[project])
+        delivered: set[int] = set()
+        for open_id, (user, items) in recipients.items():
+            shown = items[:PAGE]
+            shown_ids = {c["id"] for c in shown}
+            others = sum(1 for c in waiting if c["id"] not in shown_ids
+                         and access.can_review(user, project, c["target_type"], c["payload"]))
+            card = feishu.build_candidates_card(shown, remaining=others)
             try:
-                await feishu.send_reply_to_user(user["open_id"], card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
-                delivered += 1
+                await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+                delivered.update(c["id"] for c in items)
             except Exception:
-                log.exception("candidate card failed project=%s recipient=%s", project, user["open_id"])
+                log.exception("candidate card failed project=%s recipient=%s", project, open_id)
         if delivered:
-            db.mark_candidates_pushed([c["id"] for c in fresh], _stamp(now))
+            db.mark_candidates_pushed(sorted(delivered), _stamp(now))
             sent += 1
     return sent
+
+
+async def send_to(open_id: str, ids: list[int]) -> bool:
+    """Send one person the changes they asked for right away (an absorption they started), outside the push
+    rhythm; marks them pushed so the regular push does not repeat them. Returns whether a card went out."""
+    import config
+    import feishu
+
+    def reviewable() -> list[dict]:
+        user = db.get_user(open_id)
+        return [c for c in db.get_candidates(ids) if c["status"] == "pending"
+                and access.can_review(user, c["project"], c["target_type"], c["payload"])]
+
+    items = await asyncio.to_thread(reviewable)  # 同步读写库放进线程，不卡事件循环
+    if not items:
+        return False
+    shown = items[:PAGE]
+    await feishu.send_reply_to_user(open_id, feishu.build_candidates_card(shown, remaining=len(items) - len(shown)),
+                                    config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+    await asyncio.to_thread(db.mark_candidates_pushed, [c["id"] for c in items], _stamp(_now()))
+    return True
 
 
 async def collect_and_push() -> None:
@@ -312,12 +386,21 @@ def expire(now: datetime | None = None) -> int:
     return count
 
 
+def _reviewable(user: dict | None) -> list[dict]:
+    """Pending changes this user may act on: their projects' changes, and for admins the organization
+    changes from every project."""
+    rows = {c["id"]: c for c in db.list_candidates(projects=access.review_projects(user))}
+    if access.is_active_admin(user):
+        rows.update({c["id"]: c for c in db.list_candidates() if c["target_type"] in access.ADMIN_TARGETS})
+    return [c for _, c in sorted(rows.items())
+            if access.can_review(user, c["project"], c["target_type"], c["payload"])]
+
+
 def inbox_card(user: dict | None, *, exclude: list[int] | None = None) -> dict | None:
     """The user's reviewable pending changes, first page; None when there are none."""
     import feishu
 
-    pending = [c for c in db.list_candidates(projects=access.review_projects(user))
-               if c["id"] not in set(exclude or ()) and not _stale(c)]
+    pending = [c for c in _reviewable(user) if c["id"] not in set(exclude or ()) and not _stale(c)]
     if not pending:
         return None
     return feishu.build_candidates_card(pending[:PAGE], remaining=len(pending) - PAGE)
@@ -333,9 +416,9 @@ def command(user: dict, text: str) -> dict | str:
     if text.split()[1:2] == ["all"]:
         since = _stamp(_now() - timedelta(days=7))
         done = db.list_candidates(projects=projects, status=None, reviewed_since=since)
-        lines = [f"收件箱：待审建议 {len(db.list_candidates(projects=projects))} 条。最近 7 天处理 {len(done)} 条："]
+        lines = [f"收件箱：待审建议 {len(_reviewable(user))} 条。最近 7 天处理 {len(done)} 条："]
         for c in done[-20:]:
-            title = c["payload"].get("title") or c["payload"].get("entity_title") or ""
+            title = c["payload"].get("title") or c["payload"].get("entity_title") or c["payload"].get("name") or ""
             target = f"（#{'T' if c['target_type'] == 'todo' else ''}{c['target_id']}）" if c.get("target_id") else ""
             lines.append(f"- {c['project']} {title[:30]}：{_done_text(c)}{target}")
         return "\n".join(lines)

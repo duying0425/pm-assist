@@ -393,6 +393,38 @@ def init_db():
                 triggered_by  TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_source_scans_project ON source_scans(project, started_at);
+            -- 温故知新 2b：一次资料吸收（读资料提取变更）。先有确认卡（pending），点确认后排队（queued）再执行；
+            -- calls / chars 计入当天（day，北京时间）的用量上限。时间列 UTC。
+            CREATE TABLE IF NOT EXISTS absorb_runs (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                project           TEXT NOT NULL,
+                status            TEXT NOT NULL DEFAULT 'pending',
+                refs              TEXT NOT NULL DEFAULT '[]',
+                planned_files     INTEGER NOT NULL DEFAULT 0,
+                planned_chars     INTEGER NOT NULL DEFAULT 0,
+                include_history   INTEGER NOT NULL DEFAULT 0,
+                requested_by      TEXT NOT NULL DEFAULT '',
+                decided_by        TEXT NOT NULL DEFAULT '',
+                message_id        TEXT NOT NULL DEFAULT '',
+                day               TEXT NOT NULL DEFAULT '',
+                pushed_at         TEXT,
+                decided_at        TEXT,
+                started_at        TEXT,
+                finished_at       TEXT,
+                calls             INTEGER NOT NULL DEFAULT 0,
+                chars             INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                files_done        INTEGER NOT NULL DEFAULT 0,
+                deferred          INTEGER NOT NULL DEFAULT 0,
+                proposed          INTEGER NOT NULL DEFAULT 0,
+                confirmed         INTEGER NOT NULL DEFAULT 0,
+                conflicts         INTEGER NOT NULL DEFAULT 0,
+                dropped           INTEGER NOT NULL DEFAULT 0,
+                error             TEXT NOT NULL DEFAULT '',
+                created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_absorb_runs_project ON absorb_runs(project, status);
         """)
         selection_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_selections)")}
         if "context" not in selection_columns:
@@ -434,6 +466,10 @@ def init_db():
         if "manager_id" not in org_columns:
             conn.execute("ALTER TABLE org_units ADD COLUMN manager_id INTEGER DEFAULT NULL")
         conn.execute("UPDATE org_units SET type='company' WHERE type='client_org'")  # 客户单位并入「单位」
+        # 温故知新 2b：条目被新资料印证（说法一致）的时间。印证只刷新它，不发卡、不改 updated_at。
+        for table in ("facts", "todos"):
+            if "last_verified_at" not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN last_verified_at TEXT NOT NULL DEFAULT ''")
         meeting_columns = {r["name"] for r in conn.execute("PRAGMA table_info(meetings)")}
         if "transcript_source_id" not in meeting_columns:
             conn.execute("ALTER TABLE meetings ADD COLUMN transcript_source_id INTEGER DEFAULT NULL")
@@ -897,8 +933,8 @@ def add_org_unit(type_: str, name: str, parent_id: int | None = None,
         return cur.lastrowid
 
 
-def get_org_unit(unit_id: int) -> dict | None:
-    with closing(get_conn()) as conn:
+def get_org_unit(unit_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM org_units WHERE id=?", (unit_id,)).fetchone()
         return dict(row) if row else None
 
@@ -2692,3 +2728,100 @@ def last_source_scan(project: str) -> dict | None:
     with closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM source_scans WHERE project=? ORDER BY id DESC LIMIT 1", (project,)).fetchone()
     return dict(row) if row else None
+
+
+# ── 温故知新 2b：资料吸收 ─────────────────────────────────────────
+
+_RUN_FIELDS = ("status", "refs", "planned_files", "planned_chars", "include_history", "requested_by", "decided_by",
+               "message_id", "day", "pushed_at", "decided_at", "started_at", "finished_at", "calls", "chars",
+               "prompt_tokens", "completion_tokens", "files_done", "deferred", "proposed", "confirmed",
+               "conflicts", "dropped", "error")
+
+
+def _absorb_run_row(row) -> dict:
+    item = dict(row)
+    try:
+        item["refs"] = _json.loads(item["refs"] or "[]")
+    except ValueError:
+        item["refs"] = []
+    return item
+
+
+def _run_values(fields: dict) -> dict:
+    unknown = set(fields) - set(_RUN_FIELDS)
+    if unknown:
+        raise ValueError(f"absorb_runs 没有这些列：{'、'.join(sorted(unknown))}")
+    return {k: _json.dumps(v, ensure_ascii=False) if k == "refs" else v for k, v in fields.items()}
+
+
+def add_absorb_run(project: str, *, conn=None, **fields) -> int:
+    values = _run_values(fields)
+    columns = ", ".join(values)
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        return conn.execute(f"INSERT INTO absorb_runs(project, {columns}) VALUES(?, {', '.join('?' * len(values))})",
+                            (project, *values.values())).lastrowid
+
+
+def get_absorb_run(run_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM absorb_runs WHERE id=?", (run_id,)).fetchone()
+    return _absorb_run_row(row) if row else None
+
+
+def list_absorb_runs(*, project: str | None = None, statuses: tuple[str, ...] = (), limit: int | None = None,
+                     conn=None) -> list[dict]:
+    clauses, params = [], []
+    if project is not None:
+        clauses.append("project=?")
+        params.append(project)
+    if statuses:
+        clauses.append(f"status IN ({','.join('?' * len(statuses))})")
+        params.extend(statuses)
+    sql = "SELECT * FROM absorb_runs" + (" WHERE " + " AND ".join(clauses) if clauses else "") + " ORDER BY id DESC"
+    if limit:
+        sql += f" LIMIT {int(limit)}"
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [_absorb_run_row(r) for r in conn.execute(sql, params)]
+
+
+def update_absorb_run(run_id: int, *, only_if: tuple[str, ...] = (), conn=None, **fields) -> bool:
+    """Change a run; with only_if, only while its status is one of them. Returns whether a row changed, so
+    two clicks on the same card (or two cards of the same run) start it once."""
+    values = _run_values(fields)
+    sql = f"UPDATE absorb_runs SET {', '.join(f'{k}=?' for k in values)} WHERE id=?"
+    params = [*values.values(), run_id]
+    if only_if:
+        sql += f" AND status IN ({','.join('?' * len(only_if))})"
+        params.extend(only_if)
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        return conn.execute(sql, params).rowcount > 0
+
+
+def absorb_usage(project: str, day: str) -> dict:
+    """Model calls and material chars this project's absorption has used on a Beijing day."""
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT COALESCE(SUM(calls), 0) AS calls, COALESCE(SUM(chars), 0) AS chars"
+                           " FROM absorb_runs WHERE project=? AND day=?", (project, day)).fetchone()
+    return {"calls": row["calls"], "chars": row["chars"]}
+
+
+def mark_verified(table: str, ids: list[int], at: str, *, conn=None) -> None:
+    """印证：只刷新 last_verified_at，不动 updated_at（「多久没更新」和「多久没核对」分开算）。"""
+    if table not in ("facts", "todos") or not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        conn.execute(f"UPDATE {table} SET last_verified_at=? WHERE id IN ({marks})", (at, *ids))
+
+
+def append_note(table: str, row_id: int, text: str, *, conn=None) -> None:
+    """Add a dated progress line to a fact's or todo's body (the earlier text stays)."""
+    if table not in ("facts", "todos"):
+        raise ValueError(table)
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        row = conn.execute(f"SELECT body FROM {table} WHERE id=?", (row_id,)).fetchone()
+        if row:
+            body = (row["body"] or "").rstrip()
+            conn.execute(f"UPDATE {table} SET body=?, updated_at=datetime('now','localtime') WHERE id=?",
+                         ((body + "\n" if body else "") + f"[{stamp} 进展] {text}", row_id))
