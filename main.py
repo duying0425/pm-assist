@@ -35,7 +35,6 @@ from config import (
     FEISHU_APP_ID,
     FEISHU_APP_SECRET,
     FEISHU_VERIFICATION_TOKEN,
-    MAX_HISTORY,
     NOTIFY_SERVICE_STATUS,
 )
 
@@ -99,8 +98,7 @@ def _review_run_suffix(mode: str, merge_count: int, action_count: int) -> str:
 
 
 def _get_review_mode() -> str:
-    mode = db.get_setting(_REVIEW_MODE_KEY, _REVIEW_MODE_REPORT)
-    return mode if mode in {_REVIEW_MODE_REPORT, _REVIEW_MODE_DIRECT} else _REVIEW_MODE_REPORT
+    return ai_client.REVIEW_MODE.get()
 
 
 def _normalize_review_mode(value: str) -> str | None:
@@ -571,7 +569,7 @@ async def _backup_db():
     except Exception:
         log.exception("intake originals backup error")
     try:
-        await asyncio.to_thread(db.prune_agent_traces, int(db.get_setting("agent_trace_days", "30")))
+        await asyncio.to_thread(db.prune_agent_traces, agent.TRACE_DAYS.get())
     except Exception:
         log.exception("agent trace pruning error")
 
@@ -2339,7 +2337,7 @@ async def _dispatch_command(parsed: commands.Parsed, chat_id: str, chat_type: st
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
 def _history_limit() -> int:
-    return int(db.get_setting("max_history", str(MAX_HISTORY)))
+    return ai_client.HISTORY.get()
 
 
 _THINKING_HEARTBEAT_SECONDS = 20

@@ -224,8 +224,8 @@ class GuardTests(unittest.TestCase):
                     if setting.text(setting.parse(literal, check_range=False)) != setting.text(setting.default):
                         problems.append(f"{where} default {literal!r} differs from declared {setting.default!r}")
         self.assertEqual([], problems)
-        # 守护扫描本身要扫到东西：main.py 里还有三处直接读库（等 1.9.3 合入后改走注册表）
-        self.assertTrue({"nightly_review_mode", "agent_trace_days", "max_history"} <= seen, seen)
+        # 守护扫描本身要扫到东西：/admin review mode 直接写库、db 统计直接读库
+        self.assertIn("nightly_review_mode", seen)
 
 
 if __name__ == "__main__":

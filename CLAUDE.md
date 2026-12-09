@@ -71,7 +71,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 类型 `int` / `float` / `bool` / `choice`（`choices=((值, 名称), …)`）/ `text`（可带 `check=` 格式检查，如 `settings.hour_range`）。声明有误（类型、默认值越界、同名不同义）在导入时就报错。分组顺序见 `settings.GROUP_ORDER`，新分组排在后面。
 - 读取用 `X.get()`，不要再直接 `db.get_setting("键", "默认")`。库里的值类型不对时记一次日志并回落到默认值；数字越界照用（直接写库的测试和排障值），范围只在后台修改时检查。
 - 写入：后台 `PATCH /admin/api/settings/{key}`（`settings.update`）校验后写库；`DELETE` 恢复默认（删掉这一行）；`GET /admin/api/settings/history` 看修改记录。`db.set_setting(key, value, actor=)` / `db.delete_setting` 在同一事务里写 `setting_changes`，飞书命令（如 `/admin review mode`）改的也有记录，修改人显示为「命令或系统」。接口只给库里仍是 active 的 super_admin（`web_admin.active_admin`）。
-- 守护测试 `tests/test_settings.py`：代码里直接 `get_setting` / `set_setting` 的键必须已声明，字面默认值必须与声明一致。`main.py` 里还有三处直接读库（`nightly_review_mode`、`max_history`、`agent_trace_days`，声明在 `ai_client.py` / `agent.py`），等 1.9.3 斜杠命令合入后改走注册表。
+- 守护测试 `tests/test_settings.py`：代码里直接 `get_setting` / `set_setting` 的键必须已声明，字面默认值必须与声明一致。`main.py` 的洗盘模式、历史条数和轨迹保留天数已改走注册表（声明在 `ai_client.py` / `agent.py`）；`/admin review mode` 仍直接写库，修改记录里显示为「命令或系统」。
 - 只放运行时可调、改错了不会泄密的参数；密钥、管理员名单留在 `.env`，提示词随版本走回放测试。各功能的后台缺口盘点与补齐顺序见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」（2026-12-09）。
 
 ## 服务管理规范
@@ -88,7 +88,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.3`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.4`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -729,7 +729,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
-- [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4，未发布）→ P1 后台权限按项目收口、组织结构树、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配（等 1.9.3 合入）、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
+- [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（2026-12-09 用户要求提前，管理员专用，不等权限修复）、后台权限按项目收口、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料 → 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`
