@@ -153,6 +153,16 @@ def request(project: str, *, requested_by: str = "", prefix: str = "", include_h
     return db.get_absorb_run(run_id)
 
 
+def unreadable(project: str) -> str:
+    """Why absorption cannot read the project's workspace right now ('' when it can): not bound, model reading
+    turned off, or the folder unavailable. Materials registered earlier stay registered but are not planned."""
+    try:
+        workspace.service_scope(project)
+    except workspace.WorkspaceError as exc:
+        return str(exc)
+    return ""
+
+
 def plan_all(now: datetime | None = None) -> list[dict]:
     """After the daily scan: one request per project with settled changes (absorb_mode decides what next)."""
     mode = MODE.get()
@@ -162,6 +172,10 @@ def plan_all(now: datetime | None = None) -> list[dict]:
     for project in db.list_projects(active_only=True):
         name = project["name"]
         if access.is_unbound(name) or project["id"] not in workspace.bindings():
+            continue
+        reason = unreadable(name)
+        if reason:  # 解绑、关掉模型读取或目录暂不可读：以前登记的资料不出计划
+            log.info("absorb plan skipped project=%s reason=%s", name, reason)
             continue
         try:
             run = request(name, queued=mode == "auto", now=now)
@@ -941,6 +955,11 @@ async def push_requests(now: datetime | None = None) -> int:
     for run in await asyncio.to_thread(db.list_absorb_runs, statuses=("pending",)):
         if run["pushed_at"] or run["requested_by"]:
             continue
+        reason = await asyncio.to_thread(unreadable, run["project"])
+        if reason:  # 出计划之后解绑或关掉了模型读取：不再发卡
+            await asyncio.to_thread(db.update_absorb_run, run["id"], status="expired", error=reason[:300],
+                                    only_if=("pending",))
+            continue
         reviewers = await asyncio.to_thread(access.project_reviewers, run["project"])
         body = await asyncio.to_thread(card, run)
         for user in reviewers:
@@ -1030,6 +1049,10 @@ def handle_card(value: dict, actor: str, message_id: str = "") -> dict:
         return {"toast": {"type": "error", "content": f"无权限：只有项目「{run['project']}」的 PM 或管理员可以处理"}}
     action = value.get("action")
     if run["status"] == "pending" and action == "absorb_start":
+        reason = unreadable(run["project"])
+        if reason:
+            return {"toast": {"type": "error", "content": f"现在不能吸收：{reason}"[:100]},
+                    "card": {"type": "raw", "data": card(run)}}
         if usage_left(run["project"])["calls"] <= 0:
             return {"toast": {"type": "info", "content": "今天的调用额度已用完，明天再吸收"},
                     "card": {"type": "raw", "data": card(run)}}
@@ -1054,6 +1077,9 @@ def command_run(user: dict, project: str, prefix: str = "") -> dict | str:
     """/absorb run 项目 [目录或文件]：生成确认卡（点名的目录连 30 天前的历史资料一起读，不等静置）。"""
     if not project or not access.can_manage_absorb(user, project):
         return "只能吸收你负责的项目的资料：/absorb run 项目名 [目录或文件]"
+    reason = unreadable(project)
+    if reason:
+        return f"{project} 现在不能吸收资料：{reason}"
     if prefix:
         prefix = workspace.safe_relative(prefix.strip().strip("/") or ".", directory=True)
     run = request(project, requested_by=user.get("open_id", ""), prefix=prefix, include_history=bool(prefix),
