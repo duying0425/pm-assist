@@ -312,16 +312,55 @@ def find_node(org: Org, ref: str, kind: str | None = None) -> dict:
     raise ValueError(f"有 {len(found)} 个「{ref}」，请改用编号：\n{listing}")
 
 
-def _parent(org: Org, ref: str | None, node: dict | None = None) -> dict | None:
-    """The node to hang under; None for the top level. Only group nodes take children, and no loops."""
-    if ref is None or ref.strip() == _CLEAR:
+def _effective_parent(org: Org, row: dict) -> int | None:
+    return row["parent_id"] if row["parent_id"] in org.nodes else None
+
+
+def _node(org: Org, node_id: int, kind: str | None = None) -> dict:
+    """An active node by number, for callers that already hold the id (the admin page)."""
+    node = org.nodes.get(node_id)
+    if not node or (kind and node["type"] != kind):
+        raise ValueError(f"没有编号 #{node_id} 的{ORG_TYPES.get(kind, '节点')}，可能已停用，刷新后再试。")
+    return node
+
+
+def _check_parent(org: Org, parent: dict | None, node: dict | None = None) -> dict | None:
+    """Only group nodes take children, and nothing goes under itself or its own branch."""
+    if parent is None:
         return None
-    parent = find_node(org, ref)
     if parent["type"] == "person":
-        raise ValueError(f"「{parent['name']}」是人员，不能挂在人员下面；汇报关系请用 /admin org manager。")
+        raise ValueError(f"「{parent['name']}」是人员，不能挂在人员下面；汇报关系请设上级（/admin org manager）。")
+    if node and parent["id"] == node["id"]:
+        raise ValueError(f"「{node['name']}」不能挂在自己下面。")
     if node and parent["id"] in org.subtree(node["id"]):
         raise ValueError(f"「{parent['name']}」在「{node['name']}」下面，不能把它挂到自己的下级。")
     return parent
+
+
+def _parent(org: Org, ref: str | None, node: dict | None = None) -> dict | None:
+    """The node to hang under, by #编号 or name; None (or `-`) for the top level."""
+    if ref is None or ref.strip() == _CLEAR:
+        return None
+    return _check_parent(org, find_node(org, ref), node)
+
+
+def _clean_name(name: str) -> str:
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("名称不能为空。")
+    if len(name) > 60:
+        raise ValueError("名称最多 60 个字。")
+    return name
+
+
+def _taken(org: Org, kind: str, name: str, parent_id: int | None, skip: int | None = None) -> dict | None:
+    """Another node of the same type and name directly under the same place."""
+    return next((row for row in org.nodes.values() if row["id"] != skip and row["type"] == kind
+                 and _name_key(row["name"]) == _name_key(name) and _effective_parent(org, row) == parent_id), None)
+
+
+def _place(org: Org, kind: str, parent: dict | None) -> str:
+    return "未归属" if kind == "person" and not parent else _under(org, parent)
 
 
 def _check_manager(org: Org, person: dict, boss: dict) -> None:
@@ -333,6 +372,143 @@ def _check_manager(org: Org, person: dict, boss: dict) -> None:
             raise ValueError(f"{boss['name']} 已直接或间接向 {person['name']} 汇报，不能再设为其上级。")
         seen.add(current["id"])
         current = org.manager(current["id"])
+
+
+def _clean_aliases(name: str, aliases) -> list[str]:
+    values = re.split("[,，、]", aliases) if isinstance(aliases, str) else list(aliases or [])
+    return list(dict.fromkeys(value.strip() for value in values if isinstance(value, str) and value.strip()
+                              and _name_key(value) != _name_key(name)))
+
+
+# ── 组织结构的改动：/admin org 命令和后台组织结构页共用，树的规则只在这里判断 ──
+
+_UNSET = object()
+
+
+def add_node(kind_word: str, name: str, parent_id: int | None = None) -> str:
+    org = Org()
+    kind = org_kind(kind_word)
+    return _add(org, kind, name, _check_parent(org, None if parent_id is None else _node(org, parent_id)))
+
+
+def _add(org: Org, kind: str, name: str, parent: dict | None) -> str:
+    name = _clean_name(name)
+    parent_id = parent["id"] if parent else None
+    where = _place(org, kind, parent)
+    if row := _taken(org, kind, name, parent_id):
+        raise ValueError(f"「{where}」下已有{ORG_TYPES[kind]}「{name}」#{row['id']}。")
+    loose = [row for row in org.nodes.values() if kind == "person" and row["type"] == "person"
+             and _name_key(row["name"]) == _name_key(name) and _effective_parent(org, row) is None]
+    if parent and len(loose) == 1:
+        db.update_org_unit(loose[0]["id"], parent_id=parent_id)
+        return f"✓ 已把未归属的「{name}」#{loose[0]['id']} 挂到 {where}（没有新建）"
+    oid = db.add_org_unit(kind, name, parent_id=parent_id)
+    return f"✓ 已添加{ORG_TYPES[kind]}「{name}」#{oid}，所属：{where}"
+
+
+def change_node(node_id: int, *, name=_UNSET, parent_id=_UNSET, manager_id=_UNSET, title=_UNSET,
+                aliases=_UNSET) -> list[str]:
+    """Check every requested change against one snapshot of the tree, then write them in one update.
+
+    Left-out fields stay as they are; parent_id / manager_id None means the top level / no 上级, title "" or None
+    clears the 职务, aliases is a list or a comma-separated string (empty clears). Returns one line per change.
+    """
+    org = Org()
+    node = _node(org, node_id)
+    person = node["type"] == "person"
+    if not person and any(value is not _UNSET for value in (manager_id, title, aliases)):
+        raise ValueError(f"「{node['name']}」是{ORG_TYPES.get(node['type'], '分组')}，只有人员有上级、职务和别名。")
+    fields, done = {}, []
+    new_name = node["name"]
+    if name is not _UNSET and (cleaned := _clean_name(name)) != node["name"]:
+        if person and node["feishu_id"]:
+            raise ValueError(f"「{node['name']}」关联了飞书账号，名字跟着飞书走，改了也会在其下次被 @ 时改回；"
+                             "常用叫法请加别名。")
+        fields["name"] = new_name = cleaned
+        done.append(f"✓ 「{node['name']}」#{node['id']} 已改名为「{cleaned}」")
+    parent = org.nodes.get(_effective_parent(org, node))
+    if parent_id is not _UNSET:
+        parent = _check_parent(org, None if parent_id is None else _node(org, parent_id), node)
+        if (parent["id"] if parent else None) != _effective_parent(org, node):
+            fields["parent_id"] = parent["id"] if parent else None
+            done.append(f"✓ 「{new_name}」#{node['id']} 已移到 {_place(org, node['type'], parent)}")
+    if not person and ("name" in fields or "parent_id" in fields):  # two people may share a name in one place
+        place = parent["id"] if parent else None
+        if row := _taken(org, node["type"], new_name, place, skip=node["id"]):
+            raise ValueError(f"「{_place(org, node['type'], parent)}」下已有{ORG_TYPES.get(node['type'], '')}"
+                             f"「{new_name}」#{row['id']}。")
+    if manager_id is not _UNSET:
+        boss = None if manager_id is None else _node(org, manager_id, "person")
+        if boss:
+            _check_manager(org, node, boss)
+        if (boss["id"] if boss else None) != (org.manager(node["id"]) or {}).get("id"):
+            fields["manager_id"] = boss["id"] if boss else None
+            done.append(f"✓ {new_name} 的上级设为 {boss['name']}" if boss else f"✓ 已清空 {new_name} 的上级")
+    attributes = db.org_attributes(node)
+    if title is not _UNSET:
+        title = (title or "").strip()
+        if title == _CLEAR:
+            title = ""
+        if len(title) > 60:
+            raise ValueError("职务最多 60 个字。")
+        if title != _title(node):
+            attributes.pop("role", None)
+            if title:
+                attributes["role"] = title
+            fields["attributes"] = attributes
+            done.append(f"✓ {new_name} 的职务设为「{title}」" if title else f"✓ 已清空 {new_name} 的职务")
+    if aliases is not _UNSET:
+        cleaned = _clean_aliases(new_name, aliases)
+        if set(cleaned) != _aliases(node):
+            attributes["aliases"] = cleaned
+            fields["attributes"] = attributes
+            done.append(f"✓ {new_name} 的别名已更新为 {'、'.join(cleaned)}" if cleaned else f"✓ 已清空 {new_name} 的别名")
+    if fields:
+        db.update_org_unit(node["id"], **fields)
+    return done
+
+
+def remove_node(node_id: int) -> str:
+    org = Org()
+    node = _node(org, node_id)
+    if below := org.children.get(node["id"]):
+        raise ValueError(f"「{node['name']}」下面还有 {len(below)} 个节点，先移走再停用。")
+    cleared = db.deactivate_org_unit(node["id"])
+    return f"✓ 已停用「{node['name']}」#{node['id']}" + (f"，{'、'.join(cleared)} 的上级已清空" if cleared else "")
+
+
+def tree() -> dict:
+    """The whole directory for the admin page: every active node, the tree from the top, and the unplaced."""
+    org = Org()
+    accounts = {row["open_id"]: row for row in db.list_users()}
+    roots = org.children.get(None, [])
+    loose = [node_id for node_id in roots if org.nodes[node_id]["type"] == "person"]
+    tops = [node_id for node_id in roots if node_id not in loose]
+    reached = set(loose).union(*(org.subtree(node_id) for node_id in tops))
+    loose += [node_id for node_id in org.nodes if node_id not in reached]  # cut off by a loop in old data
+
+    def branch(node_id: int, seen: set[int]) -> dict:
+        seen.add(node_id)
+        return {"id": node_id, "children": [branch(child, seen) for child in org.children.get(node_id, [])
+                                            if child not in seen]}
+
+    seen: set[int] = set()
+    nodes = []
+    for row in org.nodes.values():
+        boss = org.manager(row["id"])
+        account = accounts.get(row["feishu_id"]) if row["feishu_id"] else None
+        nodes.append({
+            "id": row["id"], "type": row["type"], "type_label": ORG_TYPES.get(row["type"], row["type"]),
+            "name": row["name"], "parent_id": _effective_parent(org, row), "path": org.path(row["id"]),
+            "title": _title(row), "aliases": sorted(_aliases(row)),
+            "manager_id": boss["id"] if boss else None, "manager": boss["name"] if boss else "",
+            "reports": [report["name"] for report in org.reports(row["id"])],
+            "linked": bool(row["feishu_id"]),
+            "account": {"name": account["name"], "role": account["role"], "status": account["status"]}
+            if account else None,
+        })
+    return {"types": [{"key": key, "label": label} for key, label in ORG_TYPES.items()],
+            "nodes": nodes, "tree": [branch(node_id, seen) for node_id in tops], "loose": loose}
 
 
 def _org_list(org: Org, arg: str) -> str:
@@ -381,21 +557,8 @@ def _org_show(org: Org, node: dict) -> str:
     return "\n".join(lines)
 
 
-def _org_add(org: Org, kind_word: str, name: str, parent_ref: str | None) -> str:
-    kind, name = org_kind(kind_word), name.strip()
-    parent = _parent(org, parent_ref)
-    parent_id = parent["id"] if parent else None
-    where = "未归属" if kind == "person" and not parent else _under(org, parent)
-    same = [row for row in org.nodes.values() if row["type"] == kind and _name_key(row["name"]) == _name_key(name)]
-    for row in same:
-        if (row["parent_id"] if row["parent_id"] in org.nodes else None) == parent_id:
-            return f"「{where}」下已有{ORG_TYPES[kind]}「{name}」#{row['id']}。"
-    loose = [row for row in same if kind == "person" and row["parent_id"] not in org.nodes]
-    if parent and len(loose) == 1:
-        db.update_org_unit(loose[0]["id"], parent_id=parent_id)
-        return f"✓ 已把未归属的「{name}」#{loose[0]['id']} 挂到 {where}（没有新建）"
-    oid = db.add_org_unit(kind, name, parent_id=parent_id)
-    return f"✓ 已添加{ORG_TYPES[kind]}「{name}」#{oid}，所属：{where}"
+def _changed(done: list[str], node: dict) -> str:
+    return "\n".join(done) or f"「{node['name']}」#{node['id']} 没有改动。"
 
 
 def command(args: list[str]) -> str:
@@ -407,47 +570,28 @@ def command(args: list[str]) -> str:
         if sub == "show" and len(args) >= 2:
             return _org_show(org, find_node(org, " ".join(args[1:])))
         if sub == "add" and len(args) >= 3:
-            return _org_add(org, args[1], args[2], args[3] if len(args) >= 4 else None)
+            return _add(org, org_kind(args[1]), args[2], _parent(org, args[3] if len(args) >= 4 else None))
         if sub == "move" and len(args) >= 3:
             node = find_node(org, args[1])
             parent = _parent(org, args[2], node)
-            db.update_org_unit(node["id"], parent_id=parent["id"] if parent else None)
-            return f"✓ 「{node['name']}」#{node['id']} 已移到 {_under(org, parent)}"
+            return _changed(change_node(node["id"], parent_id=parent["id"] if parent else None), node)
         if sub == "rename" and len(args) >= 3:
-            node, name = find_node(org, args[1]), " ".join(args[2:]).strip()
-            db.update_org_unit(node["id"], name=name)
-            return f"✓ 「{node['name']}」#{node['id']} 已改名为「{name}」"
+            node = find_node(org, args[1])
+            return _changed(change_node(node["id"], name=" ".join(args[2:])), node)
         if sub == "remove" and len(args) >= 2:
-            node = find_node(org, " ".join(args[1:]))
-            if org.children.get(node["id"]):
-                return f"「{node['name']}」下面还有 {len(org.children[node['id']])} 个节点，先用 /admin org move 移走。"
-            cleared = db.deactivate_org_unit(node["id"])
-            return f"✓ 已停用「{node['name']}」#{node['id']}" + (
-                f"，{'、'.join(cleared)} 的上级已清空" if cleared else "")
+            return remove_node(find_node(org, " ".join(args[1:]))["id"])
         if sub == "manager" and len(args) >= 3:
             person = find_node(org, args[1], "person")
-            if args[2] == _CLEAR:
-                db.update_org_unit(person["id"], manager_id=None)
-                return f"✓ 已清空 {person['name']} 的上级"
-            boss = find_node(org, args[2], "person")
-            _check_manager(org, person, boss)
-            db.update_org_unit(person["id"], manager_id=boss["id"])
-            return f"✓ {person['name']} 的上级设为 {boss['name']}"
+            boss = None if args[2] == _CLEAR else find_node(org, args[2], "person")
+            return _changed(change_node(person["id"], manager_id=boss["id"] if boss else None), person)
         if sub == "title" and len(args) >= 3:
             person = find_node(org, args[1], "person")
-            attributes, title = db.org_attributes(person), " ".join(args[2:]).strip()
-            if title == _CLEAR:
-                attributes.pop("role", None)
-            else:
-                attributes["role"] = title
-            db.update_org_unit(person["id"], attributes=attributes)
-            return f"✓ 已清空 {person['name']} 的职务" if title == _CLEAR else f"✓ {person['name']} 的职务设为「{title}」"
+            return _changed(change_node(person["id"], title=" ".join(args[2:])), person)
     except ValueError as exc:
         return str(exc)
     if sub == "alias" and len(args) >= 2:
         name = args[1]
-        aliases = list(dict.fromkeys(value.strip() for value in re.split("[,，]", " ".join(args[2:]))
-                                     if value.strip() and _name_key(value) != _name_key(name)))
+        aliases = _clean_aliases(name, " ".join(args[2:]))
         if not db.set_person_aliases(name, aliases):
             return f"组织结构中没有人员「{name}」，请先用 /admin org add 人员 {name} 创建。"
         return f"✓ {name} 的别名已更新为 {'、'.join(aliases)}" if aliases else f"✓ 已清空 {name} 的别名"

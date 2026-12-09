@@ -87,6 +87,14 @@ tr:hover td{background:#fafafa}
 .fg textarea{min-height:80px;resize:vertical}
 .form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 pre,pre *{font-family:Consolas,'Courier New',monospace!important}
+
+/* Org */
+.org-row[draggable="true"]{cursor:grab}
+.org-row.drop-ok td{background:#dbeafe!important}
+.org-drop{border:1px dashed var(--border);border-radius:6px;padding:6px 12px;font-size:12px;color:var(--muted);background:#fff;margin-bottom:8px}
+.org-drop.dragging{border-color:#93c5fd;color:#1e40af;background:#eff6ff}
+.org-drop.drop-ok{background:#dbeafe}
+.org-meta{font-size:12px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -103,6 +111,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
   <button class="tab-btn"        data-tab="facts"       onclick="showTab('facts')">知识库</button>
   <button class="tab-btn"        data-tab="todos"       onclick="showTab('todos')">待办</button>
   <button class="tab-btn"        data-tab="users"       onclick="showTab('users')">用户</button>
+  <button class="tab-btn"        data-tab="org"         onclick="showTab('org')">组织</button>
   <button class="tab-btn"        data-tab="assumptions" onclick="showTab('assumptions')">预设</button>
   <button class="tab-btn"        data-tab="settings"    onclick="showTab('settings')">配置</button>
   <button class="tab-btn"        data-tab="logs"        onclick="showTab('logs')">日志</button>
@@ -197,6 +206,22 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         <tbody id="users-tbody"></tbody>
       </table>
     </div>
+  </div>
+
+  <!-- 组织结构 -->
+  <div id="tab-org" class="tab-content" style="display:none">
+    <div class="toolbar">
+      <span class="toolbar-label">组织结构</span>
+      <span id="org-count" style="font-size:12px;color:var(--muted)"></span>
+      <button class="btn" onclick="loadOrg()">刷新</button>
+      <button class="btn btn-primary" onclick="addOrgNode(null)">＋ 新增</button>
+    </div>
+    <p class="org-meta" style="margin:-4px 0 10px">单位 → 部门（可多层）→ 人员，上级可以跨部门。拖动一行放到单位或部门上即可改挂；人员的姓名跟飞书同步，常用叫法请加别名。和飞书里的 <code>/admin org</code> 命令改的是同一份数据。</p>
+    <p id="org-result" role="status" class="org-meta" style="margin:0 0 8px"></p>
+    <div id="org-top-drop" class="org-drop">拖到这里：移到顶层（人员拖到这里即为未归属）</div>
+    <div class="table-wrap"><table><tbody id="org-tbody"></tbody></table></div>
+    <h4 id="org-loose-title" style="font-size:12px;font-weight:700;color:var(--muted);margin:20px 0 8px"></h4>
+    <div class="table-wrap" id="org-loose-wrap"><table><tbody id="org-loose"></tbody></table></div>
   </div>
 
   <!-- 预设 -->
@@ -358,6 +383,7 @@ async function showTab(name, push=true){
   else if(name==='facts') await loadFacts();
   else if(name==='todos') await loadTodos();
   else if(name==='users') await loadUsers();
+  else if(name==='org') await loadOrg();
   else if(name==='assumptions') await loadAssumptions();
   else if(name==='settings') await loadSettings();
   else if(name==='logs') await loadLogs();
@@ -751,6 +777,143 @@ async function showSettingHistory(){
   openModal('配置修改记录（最近 100 条）', body, null);
 }
 
+// ── Org ───────────────────────────────────────────────────
+// 树的规则（不能挂在人员下、不能挂到自己的下级、上级不成环、同处不重名）都在后端 people.py，这里只做展示和收集改动。
+let orgData={types:[],nodes:[],tree:[],loose:[]}, orgById={}, orgDragId=null;
+const ORG_S={company:['#ede9fe','#5b21b6'],dept:['#dbeafe','#1e40af'],team:['#d1fae5','#065f46'],role:['#fef3c7','#92400e'],person:['#f1f5f9','#475569']};
+function orgBadge(n){const[bg,fg]=ORG_S[n.type]||['#f1f5f9','#374151'];return bdg(n.type_label,bg,fg);}
+const orgLabel=n=>(n.path?n.path+' / ':'')+n.name;
+const orgSort=(a,b)=>orgLabel(a).localeCompare(orgLabel(b),'zh');
+function orgSay(text){document.getElementById('org-result').textContent=text||'';}
+
+async function loadOrg(){
+  if(currentUser.role!=='super_admin'){
+    document.getElementById('org-tbody').innerHTML='<tr><td class="empty">仅管理员可维护组织结构</td></tr>';
+    return;
+  }
+  orgData=await api('GET','/org');
+  orgById=Object.fromEntries(orgData.nodes.map(n=>[n.id,n]));
+  const rows=[];
+  (function walk(list,depth){for(const b of list){rows.push(orgRow(orgById[b.id],depth));walk(b.children,depth+1);}})(orgData.tree,0);
+  document.getElementById('org-tbody').innerHTML=rows.join('')||'<tr><td class="empty">还没有单位或部门，点「＋ 新增」开始建</td></tr>';
+  const loose=orgData.loose.map(id=>orgById[id]);
+  document.getElementById('org-loose-title').textContent=`未归属（${loose.length}）· 多是飞书里被 @ 过、还没放进组织树的人，拖到单位或部门上即可`;
+  document.getElementById('org-loose').innerHTML=loose.map(n=>orgRow(n,0)).join('')||'<tr><td class="empty">没有未归属的人员</td></tr>';
+  const counts=orgData.types.map(t=>[t.label,orgData.nodes.filter(n=>n.type===t.key).length]).filter(([,c])=>c);
+  document.getElementById('org-count').textContent=counts.map(([l,c])=>`${l} ${c}`).join(' · ');
+  bindOrgDrag();
+}
+
+function orgRow(n,depth){
+  const group=n.type!=='person';
+  const meta=group?'':[n.title,n.manager?'上级 '+n.manager:'',n.reports.length?'下属 '+n.reports.join('、'):'',
+    n.aliases.length?'别名 '+n.aliases.join('、'):''].filter(Boolean).join(' · ');
+  return`<tr class="org-row" draggable="true" data-id="${n.id}" data-group="${group?1:0}">
+    <td><div style="padding-left:${depth*22}px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      ${orgBadge(n)}<span class="title-cell">${esc(n.name)}</span><span class="id">#${n.id}</span>
+      ${n.linked?`<span title="已关联飞书账号${n.account?'：'+escA(n.account.name):''}">${bdg('飞书','#e0f2fe','#0369a1')}</span>`:''}
+      ${meta?`<span class="org-meta">${esc(meta)}</span>`:''}
+    </div></td>
+    <td style="width:200px"><div class="actions" style="justify-content:flex-end">
+      ${group?`<button class="btn btn-sm" onclick="addOrgNode(${n.id})">加下级</button>`:''}
+      <button class="btn btn-sm" onclick="editOrgNode(${n.id})">编辑</button>
+      <button class="btn btn-sm btn-danger-ghost" onclick="removeOrgNode(${n.id})">停用</button>
+    </div></td></tr>`;
+}
+
+function orgSubtree(id){
+  const out=new Set([id]),stack=[id];
+  while(stack.length){const cur=stack.pop();for(const n of orgData.nodes)if(n.parent_id===cur&&!out.has(n.id)){out.add(n.id);stack.push(n.id);}}
+  return out;
+}
+function orgParentOpts(node,current,top){
+  const skip=node?orgSubtree(node.id):new Set();
+  return`<option value="">${esc(top)}</option>`+orgData.nodes.filter(n=>n.type!=='person'&&!skip.has(n.id)).sort(orgSort)
+    .map(n=>`<option value="${n.id}"${n.id===current?' selected':''}>${esc(orgLabel(n))}（${esc(n.type_label)}）</option>`).join('');
+}
+function orgManagerOpts(node){
+  return'<option value="">（不设上级）</option>'+orgData.nodes.filter(n=>n.type==='person'&&n.id!==node.id).sort(orgSort)
+    .map(n=>`<option value="${n.id}"${n.id===node.manager_id?' selected':''}>${esc(n.name)}${n.path?'（'+esc(n.path)+'）':'（未归属）'}</option>`).join('');
+}
+const orgPick=id=>{const v=document.getElementById(id).value;return v?Number(v):null;};
+
+function addOrgNode(parentId){
+  const parent=parentId?orgById[parentId]:null;
+  const kind=!parent?'company':parent.type==='company'?'dept':'person';
+  const html=`<div class="form-row">
+      <div class="fg"><label>类型</label><select id="o-type">${orgData.types.map(t=>`<option value="${t.key}"${t.key===kind?' selected':''}>${esc(t.label)}</option>`).join('')}</select></div>
+      <div class="fg"><label>名称</label><input id="o-name" maxlength="60"></div>
+    </div>
+    <div class="fg"><label>所属</label><select id="o-parent">${orgParentOpts(null,parentId,'（顶层；人员即为未归属）')}</select></div>
+    <p class="org-meta">人员如果已在「未归属」里（同名且只有一个），会直接挂过去，不重复新建。</p>`;
+  openModal(parent?`在「${parent.name}」下新增`:'新增组织节点',html,async()=>{
+    const r=await api('POST','/org',{type:document.getElementById('o-type').value,name:document.getElementById('o-name').value.trim(),parent_id:orgPick('o-parent')});
+    await loadOrg();orgSay(r.message);
+  });
+}
+
+function editOrgNode(id){
+  const n=orgById[id];if(!n)return;
+  const person=n.type==='person';
+  const top=person?'（未归属）':'（顶层）';
+  let html=`<div class="fg"><label>名称</label><input id="o-name" maxlength="60" value="${escA(n.name)}"${person&&n.linked?' disabled':''}>
+      ${person&&n.linked?'<p class="org-meta" style="margin-top:4px">已关联飞书账号，姓名跟飞书同步；其他叫法请填在别名里。</p>':''}</div>
+    <div class="fg"><label>所属</label><select id="o-parent">${orgParentOpts(n,n.parent_id,top)}</select></div>`;
+  if(person) html+=`<div class="form-row">
+      <div class="fg"><label>职务</label><input id="o-title" maxlength="60" value="${escA(n.title)}"></div>
+      <div class="fg"><label>上级（可跨部门）</label><select id="o-manager">${orgManagerOpts(n)}</select></div>
+    </div>
+    <div class="fg"><label>别名（逗号或顿号分隔）</label><input id="o-aliases" value="${escA(n.aliases.join('，'))}"></div>
+    ${n.reports.length?`<p class="org-meta">下属：${esc(n.reports.join('、'))}</p>`:''}`;
+  openModal(`编辑${n.type_label}：${n.name} #${n.id}`,html,async()=>{
+    const change={};
+    const name=document.getElementById('o-name').value.trim();
+    if(name!==n.name)change.name=name;
+    const parent=orgPick('o-parent');
+    if(parent!==n.parent_id)change.parent_id=parent;
+    if(person){
+      const manager=orgPick('o-manager');
+      if(manager!==n.manager_id)change.manager_id=manager;
+      const title=document.getElementById('o-title').value.trim();
+      if(title!==n.title)change.title=title;
+      const aliases=document.getElementById('o-aliases').value.split(/[,，、]/).map(s=>s.trim()).filter(Boolean);
+      if(aliases.join('，')!==n.aliases.join('，'))change.aliases=aliases;
+    }
+    if(!Object.keys(change).length){orgSay('没有改动');return;}
+    const r=await api('PATCH','/org/'+id,change);
+    await loadOrg();orgSay(r.messages.join('；')||'没有改动');
+  });
+}
+
+async function removeOrgNode(id){
+  const n=orgById[id];if(!n)return;
+  if(!confirm(`停用${n.type_label}「${n.name}」？停用后不再出现在组织结构和人员查询里${n.type==='person'?'，以其为上级的人会清空上级':''}。`))return;
+  const r=await api('DELETE','/org/'+id);
+  await loadOrg();orgSay(r.message);
+}
+
+async function moveOrgNode(id,parentId){
+  const n=orgById[id];
+  if(!n||n.parent_id===parentId)return;
+  const r=await api('PATCH','/org/'+id,{parent_id:parentId});
+  await loadOrg();orgSay(r.messages.join('；')||'没有改动');
+}
+
+function bindOrgDrag(){
+  const topDrop=document.getElementById('org-top-drop');
+  const accept=(el,ok)=>{el.ondragover=e=>{if(orgDragId!==null&&ok()){e.preventDefault();el.classList.add('drop-ok');}};el.ondragleave=()=>el.classList.remove('drop-ok');};
+  document.querySelectorAll('#tab-org tr.org-row').forEach(tr=>{
+    const id=Number(tr.dataset.id);
+    tr.ondragstart=e=>{orgDragId=id;e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',String(id));topDrop.classList.add('dragging');};
+    tr.ondragend=()=>{orgDragId=null;topDrop.classList.remove('dragging');document.querySelectorAll('#tab-org .drop-ok').forEach(el=>el.classList.remove('drop-ok'));};
+    if(tr.dataset.group!=='1')return;
+    accept(tr,()=>!orgSubtree(orgDragId).has(id));
+    tr.ondrop=e=>{e.preventDefault();tr.classList.remove('drop-ok');moveOrgNode(orgDragId,id);};
+  });
+  accept(topDrop,()=>orgById[orgDragId]?.parent_id!==null);
+  topDrop.ondrop=e=>{e.preventDefault();topDrop.classList.remove('drop-ok');moveOrgNode(orgDragId,null);};
+}
+
 // ── Logs ──────────────────────────────────────────────────
 let logRefreshTimer=null;
 
@@ -809,7 +972,7 @@ async function init(){
   currentUser=me;
   document.getElementById('header-user').textContent=`${me.name}（${me.role==='super_admin'?'管理员':'PM'}）`;
   document.getElementById('header-version').textContent=`v${ver.version}`;
-  if(me.role!=='super_admin') document.querySelector('[data-tab="settings"]').style.display='none';
+  if(me.role!=='super_admin') for(const t of ['settings','org']) document.querySelector(`[data-tab="${t}"]`).style.display='none';
   const p=new URLSearchParams(window.location.search);
   const tab=p.get('tab')||'stats';
   const editId=parseInt(p.get('edit')||'0');

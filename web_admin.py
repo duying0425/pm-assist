@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac as _hmac
 import json
+import logging
 import time
 import urllib.parse
 from pathlib import Path
@@ -13,12 +14,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import db
+import people
 import settings
 import workspace
 from pydantic import BaseModel
 from config import ADMIN_REDIRECT_URI, FEISHU_APP_ID, FEISHU_APP_SECRET, SESSION_SECRET
 
 router = APIRouter(prefix="/admin")
+log = logging.getLogger(__name__)
 
 _HTML = Path(__file__).parent / "static" / "admin.html"
 _SESSION_COOKIE = "pm_session"
@@ -212,6 +215,61 @@ def api_reset_setting(key: str, user: dict = Depends(active_admin)):
         return settings.reset(key, actor=user["open_id"])
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"未知配置项：{key}") from exc
+
+
+# ── Org ──────────────────────────────────────────────────────
+# 组织结构的规则都在 people.py（与 /admin org 命令共用），这里只把编号和字段转过去。
+
+class OrgNew(BaseModel):
+    type: str
+    name: str
+    parent_id: int | None = None
+
+
+class OrgChange(BaseModel):
+    """只带要改的字段；parent_id / manager_id 写 null 表示顶层 / 不设上级。"""
+    name: str | None = None
+    parent_id: int | None = None
+    manager_id: int | None = None
+    title: str | None = None
+    aliases: list[str] | str | None = None
+
+
+def _org_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/org")
+def api_org(user: dict = Depends(active_admin)):
+    return people.tree()
+
+
+@router.post("/api/org")
+def api_add_org_node(data: OrgNew, user: dict = Depends(active_admin)):
+    message = _org_call(people.add_node, data.type, data.name, data.parent_id)
+    log.info("org add by %s: %s", user["open_id"], message)
+    return {"message": message}
+
+
+@router.patch("/api/org/{node_id}")
+def api_change_org_node(node_id: int, data: OrgChange, user: dict = Depends(active_admin)):
+    changes = {key: getattr(data, key) for key in data.model_fields_set}
+    if "name" in changes and changes["name"] is None:
+        raise HTTPException(status_code=400, detail="名称不能为空。")
+    done = _org_call(people.change_node, node_id, **changes)
+    if done:
+        log.info("org change #%s by %s: %s", node_id, user["open_id"], " / ".join(done))
+    return {"messages": done}
+
+
+@router.delete("/api/org/{node_id}")
+def api_remove_org_node(node_id: int, user: dict = Depends(active_admin)):
+    message = _org_call(people.remove_node, node_id)
+    log.info("org remove #%s by %s: %s", node_id, user["open_id"], message)
+    return {"message": message}
 
 
 # ── Projects ─────────────────────────────────────────────────
