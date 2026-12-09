@@ -1,6 +1,6 @@
 # pm-assist 变更历史
 
-## v1.9.3（未发布）— 斜杠命令注册表：打错的命令不再交给 AI
+## v1.9.3 — 斜杠命令注册表：打错的命令不再交给 AI
 
 起因：以 `/` 开头的消息只要没被一串 `text == "/x"` / `startswith("/x")` 命中就落到 AI 对话：`/hepl`、`/inbx`、`/Help`、全角 `／help`、`/help me`、`/clear all`、不带内容的 `/note` 都进了 AI；前缀匹配还把 `/todos` 当成 `/todo`，新建了标题为「s」的待办，`/statusx` 被当成 `/status`。
 
