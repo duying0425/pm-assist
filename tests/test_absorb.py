@@ -276,6 +276,23 @@ class CardTests(AbsorbCase):
         self.assertEqual("pm", notify.await_args.args[0])
         self.assertIn("已完成", json.dumps(notify.await_args.args[1], ensure_ascii=False))
 
+    def test_projects_no_longer_readable_are_not_planned(self):
+        pending = absorb.request("719")
+        workspace.command("admin", "/workspace model 719 off")
+        self.assertEqual([], absorb.plan_all())
+        self.assertIn("未开启模型读取", absorb.command_run(db.get_user("pm"), "719"))
+        refused = absorb.handle_card({"action": "absorb_start", "run": pending["id"]}, "pm")
+        self.assertIn("现在不能吸收", refused["toast"]["content"])
+        with patch.object(main.feishu, "send_reply_to_user", AsyncMock()) as send:
+            self.assertEqual(0, asyncio.run(absorb.push_requests(NOW)))
+        send.assert_not_awaited()
+        self.assertEqual("expired", db.get_absorb_run(pending["id"])["status"])
+        workspace.command("admin", "/workspace model 719 on")
+        self.assertEqual(1, len(absorb.plan_all()))
+        workspace.command("admin", "/workspace unbind 719")
+        self.assertEqual([], absorb.plan_all())
+        self.assertIn("尚未绑定", absorb.command_run(db.get_user("pm"), "719"))
+
     def test_restart_marks_a_running_absorption_failed(self):
         run = absorb.request("719", queued=True)
         absorb._claim()
