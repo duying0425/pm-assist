@@ -25,6 +25,7 @@ from typing import Callable
 import access
 import db
 import ledger
+import settings
 import workspace
 
 log = logging.getLogger(__name__)
@@ -32,6 +33,18 @@ log = logging.getLogger(__name__)
 PAGE = 10
 CHAT = "chat"
 _STAMP = "%Y-%m-%d %H:%M:%S"  # same text form as SQLite CURRENT_TIMESTAMP (UTC)
+
+PUSH_GAP = settings.define(
+    "candidate_push_gap_hours", group="待审建议", label="推送间隔", kind="float", default=4, minimum=0.5,
+    maximum=168, unit="小时",
+    description="会议行动项等后台来源的待审建议，同一项目两次私聊推送的最短间隔；期间新来的并入下一张卡。")
+QUIET_HOURS = settings.define(
+    "candidate_quiet_hours", group="待审建议", label="免打扰时段", kind="text", default="21-8",
+    check=settings.hour_range,
+    description="北京时间整点「起-止」，此时段内不推送待审建议，如 21-8 表示 21:00 到次日 8:00；起止相同表示不设。")
+TTL_DAYS = settings.define(
+    "candidate_ttl_days", group="待审建议", label="有效期", kind="float", default=30, minimum=1, maximum=365,
+    unit="天", description="待审建议多少天内可以入库；过期后标为已过期（每天 03:10 清理）。")
 
 _collectors: dict[str, Callable[[str], list[dict]]] = {}
 
@@ -54,7 +67,7 @@ def _parse(stamp: str) -> datetime:
 
 
 def _ttl() -> timedelta:
-    return timedelta(days=float(db.get_setting("candidate_ttl_days", "30")))
+    return timedelta(days=TTL_DAYS.get())
 
 
 def _stale(candidate: dict, now: datetime | None = None) -> bool:
@@ -235,11 +248,8 @@ def confirm_text(chat_id: str, actor: str, *, approve: bool) -> tuple[int, int] 
 # ── 推送、查看与过期 ─────────────────────────────────────────
 
 def _quiet(hour: int) -> bool:
-    start, _, end = db.get_setting("candidate_quiet_hours", "21-8").partition("-")
-    try:
-        start_hour, end_hour = int(start), int(end)
-    except ValueError:
-        return False
+    start, _, end = QUIET_HOURS.get().partition("-")  # 格式已由 settings.hour_range 保证
+    start_hour, end_hour = int(start), int(end)
     if start_hour == end_hour:
         return False
     return start_hour <= hour or hour < end_hour if start_hour > end_hour else start_hour <= hour < end_hour
@@ -257,7 +267,7 @@ async def push(now: datetime | None = None) -> int:
     now = now or _now()
     if _quiet(now.astimezone(db.SHANGHAI).hour):
         return 0
-    gap = timedelta(hours=float(db.get_setting("candidate_push_gap_hours", "4")))
+    gap = timedelta(hours=PUSH_GAP.get())
     sent = 0
     for project in db.projects_with_unpushed_candidates():
         last = db.last_candidate_push(project)

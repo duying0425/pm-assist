@@ -29,8 +29,12 @@ from typing import Callable
 import yaml
 
 import access
+import settings
 
 log = logging.getLogger(__name__)
+RECEIPT = settings.define(
+    "intake_receipt", group="资料与收件", label="登记回执", kind="bool", default=True,
+    description="资料正式登记（且不是重复件）后给上传人发回执卡；待分拣的回执在分拣结束后原地更新。")
 MAX_BYTES = 2 * 1024 * 1024
 OFFLINE_REASON = "未连接台账，项目分拣未执行"
 _handlers: dict[str, object] = {}
@@ -262,9 +266,7 @@ def backup_originals(dest: str | Path) -> int:
 
 
 def receipt_enabled() -> bool:
-    import db
-
-    return db.get_setting("intake_receipt", "1").strip().lower() not in ("0", "false", "off", "no")
+    return RECEIPT.get()
 
 
 def needs_sorting(report: IntakeReport) -> bool:

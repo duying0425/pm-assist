@@ -1,5 +1,18 @@
 # pm-assist 变更历史
 
+## v1.9.4 — 运行参数注册表：后台配置页覆盖全部 25 项运行参数
+
+部署：待发布。
+
+起因：后台「配置」页的配置项写死在 `web_admin._SETTINGS_META` 里，只有 11 项；工具循环预算、待审建议推送节奏、资料扫描上限等 14 项代码在读、后台看不到，只能进容器改库。数字框只收 1–200 的整数，`agent_result_chars=450000` 填不进去；改动没有记录，也不能恢复默认。
+
+- 新增 `settings.py` 运行参数注册表：每项在读它的模块里用 `settings.define(...)` 声明一次（类型、默认值、范围、单位、选项、说明），读取改为 `X.get()`。`agent.py`、`ai_client.py`、`candidates.py`、`db.py`、`intake.py`、`sources.py`、`workspace.py`、`routing.py` 改为经注册表读取；`main.py` 未改（三处直接读库由守护测试保证键名和默认值一致）。
+- 库里的值类型不对时记一次日志并按默认值运行（原来部分读取处会直接报错）；范围只在后台修改时检查。
+- 新表 `setting_changes` 记录每次修改（键、旧值、新值、修改人、时间），`db.set_setting` / 新增的 `db.delete_setting` 在同一事务里写；飞书命令改的也有记录。
+- 后台接口：`GET /admin/api/settings` 返回全部声明和当前值；`PATCH` 按声明校验，错误原样提示（如「范围是 30–1800 秒。」）；新增 `DELETE` 恢复默认、`GET /admin/api/settings/history` 修改记录。读写都要求库里仍是 active 的管理员（原来只看会话）。
+- 配置页按声明渲染：按分组列出 25 项，数字框带范围和单位，开关和选项用下拉；显示默认值、「已修改」「库里的值无效」标记、最后修改人和时间；每项可恢复默认；工具栏「修改记录」看最近 100 条。三项「注入待办上限」的说明改为只用于洗盘、状态汇报和整份台账模式。
+- 新增 `tests/test_settings.py`：声明与解析、坏值回落、修改与恢复默认的记录、后台权限（含已降级的管理员），以及扫描全部代码中直接读写设置的守护测试。
+
 ## v1.9.3 — 斜杠命令注册表：打错的命令不再交给 AI
 
 部署：2026-12-09 20:00 切换到 `pm-assist:1.9.3-5b2f4b8`（发布目录 `releases/slash-commands-5b2f4b8`，上一版 `1.9.2-cc14173`，切换前备份 `backups/20261209T120019Z-pre-slash-commands-8g2n46zq`）。发布检查 239 项测试在 Linux 通过（本机 Windows 239 项通过，跳过 2 项符号链接用例）；本版不改表结构，`ship.py check` 仍在线上库副本上跑了两遍 `init_db`（副本用后即删）。上线检查确认 VERSION 1.9.3、命令表按帮助顺序登记 19 个命令、NAS 路径和 `/api/ingest …` 这类消息不算命令、`/todo买菜` 命中 todo、`／Help` 命中 help、参数原样保留、`/hepl` 建议 /help、`/todos` 建议 /todo、成员打 `/inbx` 不会被建议 /inbox、各角色 `/help` 含「/help [命令]」且管理员帮助仍含 `/admin org show|move|manager`、`org_units.manager_id` 在、work 根目录可读；公网 `/api/ingest` 返回 401，切换后日志无报错。
@@ -181,7 +194,6 @@
 
 2026-11-30 21:01 在 NAS 上线，镜像 `pm-assist:1.8.1-ac8b1df`（发布目录 `releases/intake-ac8b1df`，新增依赖 PyYAML 以固定哈希的 wheel 离线安装）。
 
-
 - 新增 `meetings.py` 处理器，用 PyYAML 解析 `pm-meeting/1`，归一摘要、决议、行动项和逐字稿；区分拒收错误与可保守登记的正文告警；提供无 `.env` 也能运行的 `python -m intake check`。
 - 新增统一收件接口 `POST /api/ingest`，按 `INGEST_KEYS` 验证渠道和上传人，支持 Markdown/JSON、2 MB 上限和 `dry_run`。按 `schema` 分发到注册处理器，接口报告统一使用 `item_id`，会议保留 `meeting_id`。托管原件按资料类型原子写入 `INTAKE_STORE_DIR`（默认 `data/intake`），SQLite 中保存相对路径。入库失败时回收本次原件，重试可覆盖未登记的同名原件。
 - 格式校验只对 `visibility`、时间和文件头结构拒收；`category`、`side`、`artifact`、`mapping` 等推荐取值以外的值告警照收，避免模型生成的一个词导致整份纪要被拒。
@@ -193,7 +205,6 @@
 ### v1.8.1 补丁（2026-11-30）
 
 2026-11-30 21:49 在 NAS 上线，镜像 `pm-assist:1.8.1-89257d7`（发布目录 `releases/intake-patch-89257d7`）。上线后在生产容器内对 M2–M4 重放模型分拣，均返回明确理由，候选只有 719 和默认。
-
 
 - 分拣只在上传人可归入的项目内进行（本人项目加「默认」；未绑定项目的管理员为全部项目）。名称规则、模型和待分拣卡片都不会把资料归入别人负责的项目；卡片只发给上传人，上传人不可用时才发给管理员。
 - 模型分拣输出上限从 300 提高到 1500 token；答复为空或被截断时转人工并写明原因（此前 `deepseek-flash` 有时因推理占满上限而返回空结果）。

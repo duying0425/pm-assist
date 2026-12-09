@@ -23,8 +23,13 @@ import time
 
 import access
 import db
+import settings
 
 
+MODEL_READ_DEFAULT = settings.define(
+    "workspace_model_read_default", group="资料与收件", label="新绑定的工作区允许模型读取", kind="bool",
+    default=True, description="只影响之后新绑定的项目（2026-11-30 起默认允许）；已绑定的项目在工作区表格或用 "
+                              "/workspace model 项目 on|off 单独修改。")
 CATALOG = Path("/etc/pm-assist-workspaces/roots.json")
 NAS_FILESYSTEM = Path("/")
 NODE = "nas"
@@ -429,7 +434,7 @@ def set_binding(user, project_name, directory):
             conn.execute("DELETE FROM workspace_jobs WHERE project_id=?", (project["id"],))
             return f"{project_name} 的 NAS 工作区绑定已解除。"
         # New bindings follow the 2026-11-30 decision: authorized project files may go to the model.
-        default = 1 if db.get_setting("workspace_model_read_default", "1") == "1" else 0
+        default = 1 if MODEL_READ_DEFAULT.get() else 0
         conn.execute("""
             INSERT INTO project_workspaces(project_id,node,root_alias,model_read) VALUES (?,?,?,?)
             ON CONFLICT(project_id,node) DO UPDATE SET root_alias=excluded.root_alias,
