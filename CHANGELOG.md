@@ -2,6 +2,8 @@
 
 ## v1.9.3 — 斜杠命令注册表：打错的命令不再交给 AI
 
+部署：2026-12-09 20:00 切换到 `pm-assist:1.9.3-5b2f4b8`（发布目录 `releases/slash-commands-5b2f4b8`，上一版 `1.9.2-cc14173`，切换前备份 `backups/20261209T120019Z-pre-slash-commands-8g2n46zq`）。发布检查 239 项测试在 Linux 通过（本机 Windows 239 项通过，跳过 2 项符号链接用例）；本版不改表结构，`ship.py check` 仍在线上库副本上跑了两遍 `init_db`（副本用后即删）。上线检查确认 VERSION 1.9.3、命令表按帮助顺序登记 19 个命令、NAS 路径和 `/api/ingest …` 这类消息不算命令、`/todo买菜` 命中 todo、`／Help` 命中 help、参数原样保留、`/hepl` 建议 /help、`/todos` 建议 /todo、成员打 `/inbx` 不会被建议 /inbox、各角色 `/help` 含「/help [命令]」且管理员帮助仍含 `/admin org show|move|manager`、`org_units.manager_id` 在、work 根目录可读；公网 `/api/ingest` 返回 401，切换后日志无报错。
+
 起因：以 `/` 开头的消息只要没被一串 `text == "/x"` / `startswith("/x")` 命中就落到 AI 对话：`/hepl`、`/inbx`、`/Help`、全角 `／help`、`/help me`、`/clear all`、不带内容的 `/note` 都进了 AI；前缀匹配还把 `/todos` 当成 `/todo`，新建了标题为「s」的待办，`/statusx` 被当成 `/status`。
 
 - 新增 `commands.py` 命令注册表，`main.py` 的各命令改为在「命令表」区块登记一次；分发、权限与私聊提示、`/help`（含快捷菜单）、未知命令和子命令打错时的建议都读这张表。`_PROJECT_COMMANDS` 改为命令的 `needs_bound_project`。
