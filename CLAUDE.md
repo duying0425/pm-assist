@@ -88,7 +88,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.5`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.6`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -113,7 +113,7 @@ pm-assist/
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
 ├── routing.py        # 规则与模型分拣、卡片归属动作
 ├── meetings.py       # pm-meeting/1 解析、索引重建、会议卡片和读取、行动项关联
-├── people.py         # 人员与组织查询、别名解析和组织管理命令
+├── people.py         # 人员与组织查询、别名解析，组织结构改动（/admin org 命令和后台「组织」页共用）
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
@@ -176,7 +176,7 @@ created_at  TEXT
 
 一棵树：**单位 → 部门（可多层，不强制）→ 人员**，人员也可直接挂单位。人的单位和部门顺着 `parent_id` 往上推导（`people.Org.placement`），不另存字段；人员只能是叶子。汇报线只看 `manager_id`，与树无关；`people` 设置时拒绝自己或成环。`team`、`role` 是早期的分组类型，照常可用；`client_org` 在 v1.9.2 的 `init_db` 中并入 `company`。
 
-`type=person` 由系统自动写入：飞书消息中 @某人 时，open_id ↔ 姓名自动缓存至此表，`parent_id` 为空，在 `/admin org list` 中列为「未归属」，用 `move` 或 `add 人员 同名 所属` 挂进树里（后者不会新建重复人员）。
+`type=person` 由系统自动写入：飞书消息中 @某人 时，open_id ↔ 姓名自动缓存至此表，`parent_id` 为空，在 `/admin org list` 中列为「未归属」，用 `move` 或 `add 人员 同名 所属` 挂进树里（后者不会新建重复人员），或在后台「组织」页拖到单位或部门上。
 
 ### Layer 2：项目事项 `facts` 表
 
@@ -332,7 +332,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **assumptions CRUD**：`add_assumption / update_assumption / list_assumptions`
 
-**org_units CRUD** 使用 `add_org_unit / get_org_unit / update_org_unit / deactivate_org_unit / list_org_units / upsert_person(open_id, name) / set_person_aliases`。树的规则（所属不能是人员、不能挂到自己下级、上级不成环、同名要求编号）只在 `people.py` 判断；`people.Org` 一次读出启用节点，给出所属路径、单位和部门、上级、直接下属和多层渲染，`/admin org` 和 `query_people` 共用。`people.lookup` 合并组织结构、注册用户和人员相关台账，人员带 `unit`、`depts`、`manager`、`reports`，`team` 参数按单位、部门、团队名匹配其下所有人；`people.names_for` 统一解析系统姓名和别名。
+**org_units CRUD** 使用 `add_org_unit / get_org_unit / update_org_unit / deactivate_org_unit / list_org_units / upsert_person(open_id, name) / set_person_aliases`。树的规则（所属不能是人员、不能挂到自己下级、上级不成环、同处不重名、同名要求编号）只在 `people.py` 判断：改动统一走 `people.add_node / change_node / remove_node`（`/admin org` 命令和后台 `/admin/api/org` 共用，`change_node` 先对同一份快照检查全部改动再一次写入），后台的树由 `people.tree()` 给出；关联飞书账号的人员不能改名（会被飞书名覆盖），用别名；`people.Org` 一次读出启用节点，给出所属路径、单位和部门、上级、直接下属和多层渲染，`/admin org` 和 `query_people` 共用。`people.lookup` 合并组织结构、注册用户和人员相关台账，人员带 `unit`、`depts`、`manager`、`reports`，`team` 参数按单位、部门、团队名匹配其下所有人；`people.names_for` 统一解析系统姓名和别名。
 
 **用户会话统计**：
 - `get_user_conv_stats()` → `{open_id: {chat_count, msg_count}}`，Web 管理后台 `/api/users` 用此为每个用户附加会话统计
@@ -546,7 +546,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /admin assumption update [ID] [field] [值]
 /admin assumption archive [ID]  /admin assumption delete [ID]
 
-# 组织结构管理（节点写 #编号 或名称，同名时要求编号）
+# 组织结构管理（节点写 #编号 或名称，同名时要求编号；后台「组织」页可做同样的事，含拖动改挂）
 /admin org list [类型|节点]        # 整棵树多层缩进；类型=该类全部节点及所属；节点=只看这一支
 /admin org show 节点               # 所属、职务、别名、上级、下属
 /admin org add 类型 名称 [所属节点]
@@ -745,7 +745,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
-- [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（2026-12-09 用户要求提前，管理员专用，不等权限修复）、后台权限按项目收口、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
+- [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`
