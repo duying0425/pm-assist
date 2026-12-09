@@ -19,6 +19,7 @@ import agent
 import ai_client
 import agent_work
 import candidates
+import commands
 import db
 import feishu
 import intake
@@ -1766,12 +1767,8 @@ async def _handle_bot_menu(event: dict):
             return
 
         # 需要已注册且 active
-        if user_role in ("unknown", "pending") or user_status != "active":
-            status_msgs = {
-                "pending": "你的注册申请正在等待管理员审批，批准后即可使用全部功能。",
-                "rejected": "你的注册申请已被拒绝，如有疑问请联系管理员。",
-            }
-            await send(status_msgs.get(user_status, "你尚未注册，请发送 /start 开始注册。"))
+        if not commands.is_active(user):
+            await send(commands.inactive_reply(user))
             return
 
         # open_id 作为 chat_id（菜单事件无 chat_id，group binding 不适用，回落到用户绑定项目）
@@ -1901,7 +1898,6 @@ def _resolve_project(chat_id: str, user: dict, chat_type: str = "group") -> str 
     return access.UNBOUND_PROJECT
 
 
-_PROJECT_COMMANDS = ("/schedule", "/risk", "/review", "/status", "/note", "/todo")
 _UNBOUND_REPLY = "你还没有绑定项目，项目信息不可查。发 /start 查看项目并申请加入。"
 
 
@@ -2256,7 +2252,6 @@ async def _handle_message(event: dict):
     # 获取/初始化用户信息；文件入口也使用相同角色与状态判断。
     user = _get_or_init_user(sender_open_id, sender_name)
     user_role = user.get("role", "unknown")
-    user_status = user.get("status", "unknown")
 
     if msg_type == "file":
         payload = _decode_message_content(_message_content_payload(message))
@@ -2267,211 +2262,26 @@ async def _handle_message(event: dict):
 
     text = _extract_message_text(message)
 
+    # 像命令的消息（/ 或 ／ 开头）一律走命令表，不进 AI：打错的命令和子命令回提示和建议。
+    parsed = commands.parse(text)
+    if parsed:
+        log.info("command: %r", text)
+        await _dispatch_command(parsed, chat_id, chat_type, user)
+        return
+
     reference_context = await _build_reference_context(message)
     log.info("text: %r reference=%s", text, bool(reference_context))
     if not text and not reference_context:
         return
 
-    # ── 所有人可用命令 ──
-    if text == "/help":
-        await feishu.send_reply(chat_id, _help_text(user_role, user_status), FEISHU_APP_ID, FEISHU_APP_SECRET)
+    # ── 未注册/待审批用户：只能用公开命令 ──
+    if not commands.is_active(user):
+        await feishu.send_reply(chat_id, commands.inactive_reply(user), FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
-    if text == "/version":
-        await feishu.send_reply(chat_id, f"pm-assist v{_VERSION}", FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
+    project = await _message_project(chat_id, chat_type, user)
 
-    if text == "/start":
-        await feishu.send_reply(chat_id, _register_text(), FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text.startswith("/join"):
-        reply = await _handle_join(text, sender_open_id, user)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text == "/leave":
-        reply = _handle_leave(sender_open_id, user)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    # ── 未注册/待审批用户：仅允许 /start /join /help /version ──
-    if user_role in ("unknown", "pending") or user_status not in ("active",):
-        if user_status == "pending":
-            msg = "你的注册申请正在等待管理员审批，批准后即可使用全部功能。"
-        elif user_status == "rejected":
-            msg = "你的注册申请已被拒绝，如有疑问请联系管理员。"
-        else:
-            msg = "你尚未注册，请发送 /start 开始注册。"
-        await feishu.send_reply(chat_id, msg, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text.split(maxsplit=1)[:1] == ["/remind"]:
-        if user_role not in ("pm", "super_admin"):
-            reply = "此命令仅限项目经理PM和管理员使用。"
-        else:
-            reply = await asyncio.to_thread(agent_work.remind_command, sender_open_id, text)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text.split(maxsplit=1)[:1] == ["/workspace"]:
-        if chat_type != "p2p":
-            reply = "请在与机器人的私聊中使用 /workspace。"
-        else:
-            try:
-                reply = await asyncio.to_thread(workspace.command, sender_open_id, text, chat_id)
-            except workspace.WorkspaceError as exc:
-                reply = str(exc)
-        if reply.startswith((workspace.LOCAL_NAMES, workspace.LOCAL_EXCERPT)):
-            reply = feishu.build_file_list_card(reply)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text.split(maxsplit=1)[:1] == ["/meeting"]:
-        if chat_type != "p2p":
-            reply = "请在私聊中使用 /meeting。"
-        else:
-            reply = meetings.command(user, text)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text.split(maxsplit=1)[:1] == ["/project"]:
-        reply = _handle_project_switch(text, sender_open_id, user)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text.split(maxsplit=1)[:1] == ["/inbox"]:
-        if chat_type != "p2p":
-            reply = "请在私聊中使用 /inbox。"
-        else:
-            reply = await asyncio.to_thread(candidates.command, user, text)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if text.split(maxsplit=1)[:1] == ["/absorb"]:
-        # 列出资料路径，只在私聊；扫描读 NAS，放在线程里
-        reply = "请在私聊中使用 /absorb。" if chat_type != "p2p" else await asyncio.to_thread(sources.command, user, text)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    # 确定本次对话所属项目
-    project = _resolve_project(chat_id, user, chat_type)
-
-    # 群聊自动绑定：PM/管理员在未绑定群聊首次发消息时，自动绑定到其项目并提示
-    if (chat_type == "group"
-            and user_role in ("pm", "super_admin")
-            and user.get("project")
-            and not db.get_chat_binding(chat_id)):
-        proj_to_bind = user.get("project")
-        db.set_chat_binding(chat_id, proj_to_bind)
-        project = proj_to_bind
-        await feishu.send_reply(
-            chat_id,
-            f"ℹ️ 已将本群自动绑定到项目「{proj_to_bind}」。\n"
-            "如需更改，管理员可发 /admin project bind [项目名] 重新绑定。",
-            FEISHU_APP_ID, FEISHU_APP_SECRET,
-        )
-
-    # ── 管理员专用命令 ──
     if user_role in ("pm", "super_admin") and await _handle_text_confirmation(chat_id, text, sender_open_id):
-        return
-
-    if text.startswith("/admin"):
-        if user_role != "super_admin":
-            await feishu.send_reply(chat_id, "无权限：/admin 命令仅限管理员使用。",
-                                   FEISHU_APP_ID, FEISHU_APP_SECRET)
-            return
-        if text.startswith("/admin fact decompose"):
-            reply = await _handle_admin_fact_decompose(text, chat_id=chat_id, requested_by=sender_open_id)
-        elif text.startswith("/admin review run"):
-            await feishu.send_reply(chat_id, "开始 AI 洗盘，完成后会发送报告。", FEISHU_APP_ID, FEISHU_APP_SECRET)
-            reply = await _handle_admin_review_run(text, chat_id=chat_id)
-        elif text.startswith("/admin user approve ") or text.startswith("/admin user reject "):
-            reply = await _handle_admin_user_approve_reject(text)
-        else:
-            reply = _handle_admin(text, sender_open_id, project, chat_id)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    if access.is_unbound(project) and (text.split(None, 1) or [""])[0] in _PROJECT_COMMANDS:
-        await feishu.send_reply(chat_id, _UNBOUND_REPLY, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    # ── member / PM / 管理员：里程碑查看 ──
-    if text.startswith("/schedule"):
-        schedule_args = text.split(None, 1)[1].split() if len(text.split(None, 1)) > 1 else []
-        reply = _handle_schedule(schedule_args, project=project)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    # ── PM / 管理员：风险管理 ──
-    if text.startswith("/risk"):
-        if user_role not in ("pm", "super_admin"):
-            await feishu.send_reply(chat_id, "此命令仅限项目经理PM和管理员使用。",
-                                   FEISHU_APP_ID, FEISHU_APP_SECRET)
-            return
-        risk_args = text.split(None, 1)[1].split() if len(text.split(None, 1)) > 1 else []
-        reply = _handle_admin_risk(risk_args, project=project)
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    # ── PM / 管理员：AI 洗盘 ──
-    if text.startswith("/review"):
-        if user_role not in ("pm", "super_admin"):
-            await feishu.send_reply(chat_id, "此命令仅限项目经理PM和管理员使用。",
-                                   FEISHU_APP_ID, FEISHU_APP_SECRET)
-            return
-        parts = text.split()
-        sub = parts[1].lower() if len(parts) > 1 else ""
-        if sub == "run":
-            await feishu.send_reply(chat_id, "开始 AI 洗盘，完成后会发送报告。",
-                                   FEISHU_APP_ID, FEISHU_APP_SECRET)
-            reply = await _handle_review_run(text, project=project, user_role=user_role)
-        else:
-            reply = _REVIEW_HELP
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    # ── PM / 管理员：项目状态汇报 ──
-    if text.startswith("/status"):
-        if user_role not in ("pm", "super_admin"):
-            await feishu.send_reply(chat_id, "此命令仅限项目经理PM和管理员使用。",
-                                   FEISHU_APP_ID, FEISHU_APP_SECRET)
-            return
-        parts = text.split()
-        sub = parts[1].lower() if len(parts) > 1 else ""
-        if sub == "run":
-            await feishu.send_reply(chat_id, "开始生成项目状态汇报，完成后会发送结果。",
-                                   FEISHU_APP_ID, FEISHU_APP_SECRET)
-            reply = await _handle_status_run(project=project, user_role=user_role)
-        else:
-            reply = _STATUS_HELP
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return
-
-    # ── PM / 管理员专用命令 ──
-    if text.startswith("/note ") or text.startswith("/todo"):
-        if user_role not in ("pm", "super_admin"):
-            await feishu.send_reply(chat_id, "此命令仅限项目经理PM和管理员使用。",
-                                   FEISHU_APP_ID, FEISHU_APP_SECRET)
-            return
-        if text.startswith("/note "):
-            note = text[6:].strip()
-            if note:
-                bid = db.add_fact("knowledge", f"笔记#{db.count_notes() + 1}",
-                                  note, source="manual", project=project)
-                await feishu.send_reply(chat_id, f"✓ 已记录 (ID:{bid})", FEISHU_APP_ID, FEISHU_APP_SECRET)
-            return
-        if text.startswith("/todo"):
-            reply = _handle_todo(text, project=project)
-            await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-            return
-
-    if text == "/clear":
-        db.clear_history(chat_id)
-        _clear_all_pending_confirmations(chat_id)
-        db.clear_pending_clarify(chat_id)
-        await feishu.send_reply(chat_id, "对话历史已清除。", FEISHU_APP_ID, FEISHU_APP_SECRET)
         return
 
     # ── AI 对话（member/pm/super_admin 均可，上下文深度不同）──
@@ -2489,6 +2299,44 @@ async def _handle_message(event: dict):
     question_id = db.add_message(chat_id, "user", ai_text, project=project or "")
     await _agent_turn(chat_id, chat_type, user, project, ai_text, question_id)
 
+
+async def _message_project(chat_id: str, chat_type: str, user: dict) -> str | None:
+    """本条消息所属项目。PM/管理员在未绑定的群聊里首次发消息时，自动把群绑定到其当前项目并提示。"""
+    project = _resolve_project(chat_id, user, chat_type)
+    if (chat_type == "group"
+            and user.get("role") in ("pm", "super_admin")
+            and user.get("project")
+            and not db.get_chat_binding(chat_id)):
+        project = user.get("project")
+        db.set_chat_binding(chat_id, project)
+        await feishu.send_reply(
+            chat_id,
+            f"ℹ️ 已将本群自动绑定到项目「{project}」。\n"
+            "如需更改，管理员可发 /admin project bind [项目名] 重新绑定。",
+            FEISHU_APP_ID, FEISHU_APP_SECRET,
+        )
+    return project
+
+
+async def _dispatch_command(parsed: commands.Parsed, chat_id: str, chat_type: str, user: dict):
+    """命令表统一分发：查表 → 权限/私聊/用法检查 → 项目 → handler → 回复。"""
+    cmd = commands.lookup(parsed.name)
+    if cmd is None:
+        log.info("unknown command token=%r open_id=%s", parsed.token, user.get("open_id", ""))
+        reply = commands.unknown_reply(parsed.token, user)
+    else:
+        reply = commands.check(cmd, parsed, user, chat_type)
+    if reply is None:
+        inv = commands.Invocation(command=cmd, text=parsed.text, rest=parsed.rest, args=list(parsed.args),
+                                  chat_id=chat_id, chat_type=chat_type, user=user)
+        if cmd.uses_project:
+            inv.project = await _message_project(chat_id, chat_type, user)
+        if cmd.needs_bound_project and access.is_unbound(inv.project):
+            reply = _UNBOUND_REPLY
+        else:
+            reply = await cmd.handler(inv)
+    if reply is not None:
+        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
 def _history_limit() -> int:
     return int(db.get_setting("max_history", str(MAX_HISTORY)))
@@ -4083,47 +3931,187 @@ def _admin_help() -> str:
 
 
 def _help_text(role: str, status: str) -> str:
-    common = (
-        "**pm-assist 命令帮助**\n\n"
-        "群聊请先 @机器人，再输入命令。\n\n"
-        "**账号和帮助**\n\n"
-        "- `/start` 查看可加入的项目\n"
-        "- `/join 项目名 [项目名…] [pm|member]` 申请加入一个或多个项目（已注册的人只需 `/join 项目名`，原项目保留）\n"
-        "- `/version` 查看当前版本\n"
-        "- `/help` 查看当前账号可用的命令"
-    )
-    if status != "active" or role not in ("member", "pm", "super_admin"):
-        return common + "\n\n注册并通过审批后可使用更多功能。"
+    """完整命令帮助（/help 和快捷菜单「使用帮助」共用），由命令表生成。"""
+    return commands.help_text({"role": role, "status": status})
 
-    if role == "super_admin":
-        common += "\n- `/join 项目名 [项目名…]` 管理员直接加入，第一个设为当前项目（原项目保留）"
-    else:
-        common += "\n- `/leave` 退出当前项目（还负责其他项目时切到下一个，否则角色变为普通成员）"
-    common += "\n- `/project [项目名]` 查看自己加入的项目，或切换当前项目"
 
-    conversation = (
-        "**会话**\n\n"
-        "- 私聊可直接发消息与 AI 对话\n"
-        "- `/clear` 清除当前会话历史、待确认项和后台文件任务（待审建议不受影响，仍在收件箱 `/inbox` 里）"
-    )
-    sections = [common, conversation, _SCHEDULE_HELP]
-    if role in ("pm", "super_admin"):
-        notes_and_reminders = (
-            "**笔记和定时任务**\n\n"
-            "- `/note [内容]` 快速记录笔记到知识库\n"
-            "- `/remind` 或 `/remind list` 查看自己的定时任务\n"
-            "- `/remind cancel [ID]` 取消定时任务\n\n"
-            "创建定时任务可在私聊说「每周五下午五点提醒我检查到期待办」，然后确认卡片。"
-        )
-        inbox = (
-            "**收件箱（待审建议）**\n\n"
-            "- `/inbox` 打开收件箱：AI 提出、等你确认的待审建议（对话里提的、会议行动项等），在卡片上逐条入库或忽略\n"
-            "- `/inbox all` 同时列出最近 7 天已处理的\n\n"
-            "待审建议 30 天内都可以确认，入库后才写进台账。会议归入项目后，还没记成待办的行动项会作为待审建议自动送来，"
-            "入库后成为待办（#T 编号）。"
-        )
-        sections.extend((_RISK_HELP, _TODO_HELP, _REVIEW_HELP, _STATUS_HELP, meetings.HELP,
-                         notes_and_reminders, inbox, sources.HELP, workspace.command_help(role)))
+# ── 命令表 ──────────────────────────────────────────────
+# 每个斜杠命令在这里登记一次：分发、权限、私聊限制、/help、未知命令和子命令打错时的建议都读这张表
+# （见 commands.py）。登记顺序就是 /help 的顺序；帮助块标题相同的相邻命令在 /help 里合成一节。
+# subcommands 要和帮助块里写的 `/命令 子命令` 一致（tests/test_commands.py 会检查）。
+
+_ACCOUNT_HELP = "**账号和帮助**\n\n"
+_NOTES_HELP = "**笔记和定时任务**\n\n"
+
+
+@commands.command("start", level=commands.PUBLIC, takes_args=False, summary="查看可加入的项目",
+                  help=_ACCOUNT_HELP + "- `/start` 查看可加入的项目")
+async def _cmd_start(inv: commands.Invocation):
+    return _register_text()
+
+
+def _join_help(role: str) -> str:
+    lines = ["- `/join 项目名 [项目名…] [pm|member]` 申请加入一个或多个项目（已注册的人只需 `/join 项目名`，原项目保留）"]
     if role == "super_admin":
-        sections.append(_admin_help())
-    return "\n\n".join(sections)
+        lines.append("- `/join 项目名 [项目名…]` 管理员直接加入，第一个设为当前项目（原项目保留）")
+    return _ACCOUNT_HELP + "\n".join(lines)
+
+
+@commands.command("join", level=commands.PUBLIC, free_text=True, summary="申请加入一个或多个项目", help=_join_help)
+async def _cmd_join(inv: commands.Invocation):
+    return await _handle_join(inv.text, inv.open_id, inv.user)
+
+
+@commands.command("version", level=commands.PUBLIC, takes_args=False, summary="查看当前版本",
+                  help=_ACCOUNT_HELP + "- `/version` 查看当前版本")
+async def _cmd_version(inv: commands.Invocation):
+    return f"pm-assist v{_VERSION}"
+
+
+@commands.command("help", level=commands.PUBLIC, free_text=True, summary="查看当前账号可用的命令",
+                  help=_ACCOUNT_HELP + "- `/help [命令]` 查看当前账号可用的命令，或某个命令的用法（如 `/help todo`）")
+async def _cmd_help(inv: commands.Invocation):
+    if inv.args:
+        return commands.help_for(inv.args[0], inv.user)
+    return commands.help_text(inv.user)
+
+
+@commands.command("leave", level=commands.ACTIVE, takes_args=False, summary="退出当前项目",
+                  help=lambda role: "" if role == "super_admin" else (
+                      _ACCOUNT_HELP + "- `/leave` 退出当前项目（还负责其他项目时切到下一个，否则角色变为普通成员）"))
+async def _cmd_leave(inv: commands.Invocation):
+    return _handle_leave(inv.open_id, inv.user)
+
+
+@commands.command("project", level=commands.ACTIVE, free_text=True, summary="查看或切换当前项目",
+                  help=_ACCOUNT_HELP + "- `/project [项目名]` 查看自己加入的项目，或切换当前项目")
+async def _cmd_project(inv: commands.Invocation):
+    return _handle_project_switch(inv.text, inv.open_id, inv.user)
+
+
+def _clear_chat(chat_id: str):
+    db.clear_history(chat_id)
+    _clear_all_pending_confirmations(chat_id)
+    db.clear_pending_clarify(chat_id)
+
+
+@commands.command("clear", level=commands.ACTIVE, takes_args=False, summary="清除当前会话历史",
+                  help="**会话**\n\n"
+                       "- 私聊可直接发消息与 AI 对话\n"
+                       "- `/clear` 清除当前会话历史、待确认项和后台文件任务（待审建议不受影响，仍在收件箱 `/inbox` 里）")
+async def _cmd_clear(inv: commands.Invocation):
+    await asyncio.to_thread(_clear_chat, inv.chat_id)
+    return "对话历史已清除。"
+
+
+@commands.command("schedule", level=commands.ACTIVE, summary="查看里程碑", help=_SCHEDULE_HELP,
+                  subcommands=("list", "show"), needs_bound_project=True)
+async def _cmd_schedule(inv: commands.Invocation):
+    return _handle_schedule(inv.args, project=inv.project)
+
+
+@commands.command("risk", level=commands.STAFF, summary="风险和问题：查看、新增、关闭", help=_RISK_HELP,
+                  subcommands=("list", "show", "close", "reopen", "owner", "add"), needs_bound_project=True)
+async def _cmd_risk(inv: commands.Invocation):
+    return _handle_admin_risk(inv.args, project=inv.project)
+
+
+@commands.command("todo", level=commands.STAFF, summary="待办：查看、新建、更新、标记完成", help=_TODO_HELP,
+                  subcommands=("list", "show", "update", "done", "cancel"), free_text=True,
+                  needs_bound_project=True)
+async def _cmd_todo(inv: commands.Invocation):
+    return _handle_todo(inv.text, project=inv.project)
+
+
+@commands.command("review", level=commands.STAFF, summary="AI 洗盘", help=_REVIEW_HELP,
+                  subcommands=("run",), needs_bound_project=True)
+async def _cmd_review(inv: commands.Invocation):
+    if inv.args[:1] and inv.args[0].lower() == "run":
+        await feishu.send_reply(inv.chat_id, "开始 AI 洗盘，完成后会发送报告。", FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return await _handle_review_run(inv.text, project=inv.project, user_role=inv.role)
+    return _REVIEW_HELP
+
+
+@commands.command("status", level=commands.STAFF, summary="生成项目状态汇报", help=_STATUS_HELP,
+                  subcommands=("run",), needs_bound_project=True)
+async def _cmd_status(inv: commands.Invocation):
+    if inv.args[:1] and inv.args[0].lower() == "run":
+        await feishu.send_reply(inv.chat_id, "开始生成项目状态汇报，完成后会发送结果。", FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return await _handle_status_run(project=inv.project, user_role=inv.role)
+    return _STATUS_HELP
+
+
+@commands.command("meeting", level=commands.STAFF, summary="查看和调整会议（私聊）", help=meetings.HELP,
+                  subcommands=("list", "show", "move"), p2p_only=True)
+async def _cmd_meeting(inv: commands.Invocation):
+    return meetings.command(inv.user, inv.text)
+
+
+def _add_note(note: str, project: str | None) -> int:
+    return db.add_fact("knowledge", f"笔记#{db.count_notes() + 1}", note, source="manual", project=project)
+
+
+@commands.command("note", level=commands.STAFF, summary="快速记录笔记到知识库", free_text=True,
+                  help=_NOTES_HELP + "- `/note [内容]` 快速记录笔记到知识库", needs_bound_project=True)
+async def _cmd_note(inv: commands.Invocation):
+    if not inv.rest:
+        return inv.usage
+    bid = await asyncio.to_thread(_add_note, inv.rest, inv.project)
+    return f"✓ 已记录 (ID:{bid})"
+
+
+@commands.command("remind", level=commands.STAFF, summary="查看或取消定时任务", subcommands=("list", "cancel"),
+                  help=_NOTES_HELP
+                  + "- `/remind` 或 `/remind list` 查看自己的定时任务\n"
+                    "- `/remind cancel [ID]` 取消定时任务\n\n"
+                    "创建定时任务可在私聊说「每周五下午五点提醒我检查到期待办」，然后确认卡片。")
+async def _cmd_remind(inv: commands.Invocation):
+    return await asyncio.to_thread(agent_work.remind_command, inv.open_id, inv.text)
+
+
+@commands.command("inbox", level=commands.STAFF, summary="打开收件箱，审核待审建议（私聊）", subcommands=("all",),
+                  p2p_only=True,
+                  help="**收件箱（待审建议）**\n\n"
+                       "- `/inbox` 打开收件箱：AI 提出、等你确认的待审建议（对话里提的、会议行动项等），在卡片上逐条入库或忽略\n"
+                       "- `/inbox all` 同时列出最近 7 天已处理的\n\n"
+                       "待审建议 30 天内都可以确认，入库后才写进台账。会议归入项目后，还没记成待办的行动项会作为待审建议自动送来，"
+                       "入库后成为待办（#T 编号）。")
+async def _cmd_inbox(inv: commands.Invocation):
+    return await asyncio.to_thread(candidates.command, inv.user, inv.text)
+
+
+@commands.command("absorb", level=commands.STAFF, summary="查看待吸收的资料（私聊）", help=sources.HELP,
+                  subcommands=("scan", "skip", "unskip", "owner"), p2p_only=True)
+async def _cmd_absorb(inv: commands.Invocation):
+    # 扫描读 NAS，放在线程里
+    return await asyncio.to_thread(sources.command, inv.user, inv.text)
+
+
+@commands.command("workspace", level=commands.STAFF, summary="查看和检索项目工作区（私聊）",
+                  help=workspace.command_help, p2p_only=True,
+                  subcommands=("ls", "find", "read", "status", "fields", "todo", "task", "compare", "jobs",
+                               "result", "cancel", "bind", "unbind", "model", "exclude"))
+async def _cmd_workspace(inv: commands.Invocation):
+    try:
+        reply = await asyncio.to_thread(workspace.command, inv.open_id, inv.text, inv.chat_id)
+    except workspace.WorkspaceError as exc:
+        reply = str(exc)
+    if reply.startswith((workspace.LOCAL_NAMES, workspace.LOCAL_EXCERPT)):
+        reply = feishu.build_file_list_card(reply)
+    return reply
+
+
+@commands.command("admin", level=commands.ADMIN, summary="管理员命令", help=lambda role: _admin_help(),
+                  subcommands=("list", "add", "update", "disable", "enable", "delete", "fact", "assumption",
+                               "org", "user", "project", "meeting", "review", "stats", "trace"),
+                  uses_project=True)
+async def _cmd_admin(inv: commands.Invocation):
+    head = inv.args[:2]
+    if head == ["fact", "decompose"]:
+        return await _handle_admin_fact_decompose(inv.text, chat_id=inv.chat_id, requested_by=inv.open_id)
+    if head == ["review", "run"]:
+        await feishu.send_reply(inv.chat_id, "开始 AI 洗盘，完成后会发送报告。", FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return await _handle_admin_review_run(inv.text, chat_id=inv.chat_id)
+    if head in (["user", "approve"], ["user", "reject"]) and len(inv.args) > 2:
+        return await _handle_admin_user_approve_reject(inv.text)
+    return _handle_admin(inv.text, inv.open_id, inv.project, inv.chat_id)

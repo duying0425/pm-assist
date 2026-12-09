@@ -1,5 +1,15 @@
 # pm-assist 变更历史
 
+## v1.9.3（未发布）— 斜杠命令注册表：打错的命令不再交给 AI
+
+起因：以 `/` 开头的消息只要没被一串 `text == "/x"` / `startswith("/x")` 命中就落到 AI 对话：`/hepl`、`/inbx`、`/Help`、全角 `／help`、`/help me`、`/clear all`、不带内容的 `/note` 都进了 AI；前缀匹配还把 `/todos` 当成 `/todo`，新建了标题为「s」的待办，`/statusx` 被当成 `/status`。
+
+- 新增 `commands.py` 命令注册表，`main.py` 的各命令改为在「命令表」区块登记一次；分发、权限与私聊提示、`/help`（含快捷菜单）、未知命令和子命令打错时的建议都读这张表。`_PROJECT_COMMANDS` 改为命令的 `needs_bound_project`。
+- 像命令的消息（`/` 或 `／` 开头，第一个词里没有第二个斜杠或扩展名）一律不进 AI；命令名整词匹配、不分大小写。贴 NAS 路径仍交给 AI。
+- 不认识的命令回「没有 /hepl 这个命令。你是不是想用：/help …」，只在本人能用的命令里找；子命令打错（`/risk lsit`、`/admin usr`）回建议和用法；`/todo lsit`、`/todo dome 3` 不再新建待办，`/todo 买菜` 照常；`/clear all`、`/version 1` 等多带参数只回用法；`/note` 不带内容回用法。
+- 新增 `/help 命令名` 和统一的 `/命令 help`（`/join help` 不再去申请加入名为 help 的项目）。`/help` 内容不变，只改写 /help 这一行，管理员的 `/join` 行移到 `/join` 下面。
+- 其他差异：`/workspace` 在群聊的提示统一为「请在私聊中使用 /workspace。」；未注册的人发 `/leave` 收到「你尚未注册」；命令消息不再拉取引用消息。新增 `tests/test_commands.py`。
+
 ## v1.9.2 — 组织结构：单位、多层部门与上级
 
 部署：2026-12-09 18:09 切换到 `pm-assist:1.9.2-cc14173`（发布目录 `releases/org-tree-cc14173`，上一版 `1.9.1-31b479c`，切换前备份 `backups/20261209T100844Z-pre-org-tree-8jpbe7ny`）。发布检查 216 项测试在 Linux 通过（本机 Windows 216 项通过，跳过 2 项符号链接用例）；本版 `ship.py check` 另在线上库的副本上用新镜像跑了两遍 `init_db`（迁移演练，副本用后即删）：`client_org` 1 条并入单位、`manager_id` 列加上、`/admin org list` 正常渲染。上线检查确认 VERSION 1.9.2、`people.Org` 存在、`ORG_HELP` 含 `/admin org manager`、`query_people` 描述含「上级」、`org_units` 有 `manager_id` 列且 `client_org` 为 0 条、`/admin org list` 按线上数据渲染 18 行、work 根目录可读；线上启用节点为单位 2、部门 1、团队 11、人员 12，12 名人员都还未归属（`parent_id` 为空），设了上级的 0 人；公网 `/api/ingest` 返回 401，切换后日志无报错。

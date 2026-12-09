@@ -93,7 +93,8 @@ pm-assist/
 ├── PM手册.md        # 面向 PM 用户的操作手册（命令速查、使用场景说明，随功能更新同步维护）
 ├── CHANGELOG.md     # 版本部署记录（每次发版更新）
 ├── VERSION          # 版本号文件，格式 x.y.z
-├── main.py          # FastAPI 主入口，Webhook 处理，管理员命令，卡片回调，/todo 命令，_agent_turn 对话入口
+├── main.py          # FastAPI 主入口，Webhook 处理，命令表（各斜杠命令的 handler），卡片回调，_agent_turn 对话入口
+├── commands.py      # 斜杠命令注册表：命令判定、权限与私聊检查、/help 生成、打错命令和子命令时的建议
 ├── access.py         # 启用用户与项目权限、资料可见范围
 ├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
@@ -397,12 +398,17 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 ## 命令速查
 
+**命令注册表**（`commands.py`）：每个斜杠命令只在 `main.py` 的「命令表」区块用 `@commands.command(...)` 登记一次，写明权限级别（`PUBLIC` / `ACTIVE` / `STAFF` / `ADMIN`）、帮助块、子命令、是否不带参数（`takes_args=False`）、参数可否是正文（`free_text`）、是否仅私聊、是否需要绑定项目。消息分发（`main._dispatch_command`）、权限和私聊提示、`/help` 与快捷菜单「使用帮助」、`/help 命令`、`/命令 help`、打错时的建议都读这张表，新增命令不用再改分发和帮助。
+- 判定：消息以 `/` 或 `／` 开头、且第一个词里没有第二个斜杠或 `a.md` 这类扩展名，就是命令（贴 NAS 路径、接口路径仍交给 AI）。命令名按整词匹配、不分大小写，命令后可直接接中文（`/todo买菜`）。
+- 像命令的消息一律不进 AI：不认识的命令按编辑距离（相邻字母颠倒算一步）在本人能用的命令里给最接近的 1–3 个；子命令打错回「你是不是想用」加用法（用法过长时只提示 `/命令 help`）；`free_text` 命令（`/todo`）只有「一个英文词像子命令、后面没别的或只有编号」才拦，`/todo 买菜` 照常新建；不带参数的命令多写了参数只回用法。
+- 帮助块沿用现有格式（`**标题**` 开头，每个用法一行，以反引号包住的命令开头）；相邻命令的帮助块标题相同会在 `/help` 里合成一节；帮助块里写到的 `/命令 子命令` 必须和 `subcommands` 一致（`tests/test_commands.py` 检查）。
+
 ### 所有人（含未注册）
 ```
 /start                     查看可用项目并申请加入（新用户入口）
 /join 项目名 [项目名…] [pm|member]  申请加入一个或多个项目（已注册的人只写项目名，原项目保留、角色不变）
 /version                   查看当前版本号
-/help                      显示使用说明
+/help [命令]               显示使用说明；带命令名只看该命令的用法
 ```
 
 ### 已注册用户（member / pm / super_admin，status=active）
