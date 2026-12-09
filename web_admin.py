@@ -13,9 +13,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import db
+import settings
 import workspace
 from pydantic import BaseModel
-from config import ADMIN_REDIRECT_URI, AI_MODEL, FEISHU_APP_ID, FEISHU_APP_SECRET, MAX_HISTORY, SESSION_SECRET
+from config import ADMIN_REDIRECT_URI, FEISHU_APP_ID, FEISHU_APP_SECRET, SESSION_SECRET
 
 router = APIRouter(prefix="/admin")
 
@@ -169,139 +170,48 @@ def api_stats(session: dict = Depends(require_auth)):
 
 
 # ── Settings ──────────────────────────────────────────────────
+# 配置项来自各模块的 settings.define 声明（见 settings.py），这里不再维护元数据。
 
-_SETTINGS_META: dict[str, dict] = {
-    # ── AI 模型 ──────────────────────────────────────────────
-    "ai_model": {
-        "group": "AI 模型",
-        "label": "模型 ID",
-        "description": "OpenRouter 兼容模型 ID，例如 anthropic/claude-sonnet-4-5",
-        "type": "text",
-        "options": [],
-        "default": AI_MODEL,
-    },
-    "max_history": {
-        "group": "AI 模型",
-        "label": "对话历史轮数",
-        "description": "每次 AI 对话携带的最大历史消息条数（建议 10–50）",
-        "type": "number",
-        "options": [],
-        "default": str(MAX_HISTORY),
-    },
-    "chat_max_tokens": {
-        "group": "AI 模型",
-        "label": "对话最大 Token",
-        "description": "AI 对话单次回复的最大输出 token 数",
-        "type": "number",
-        "options": [],
-        "default": "8000",
-    },
-    "chat_timeout": {
-        "group": "AI 模型",
-        "label": "对话超时（秒）",
-        "description": "AI 对话请求的最长等待时间，超时后提示用户重试",
-        "type": "number",
-        "options": [],
-        "default": "90",
-    },
-    # ── AI 洗盘 ──────────────────────────────────────────────
-    "nightly_review_mode": {
-        "group": "AI 洗盘",
-        "label": "洗盘模式",
-        "description": "report_only: 生成报告并弹确认卡片；direct_cleanup: 自动执行清洗动作",
-        "type": "select",
-        "options": [["report_only", "仅报告（推荐）"], ["direct_cleanup", "直接清洗"]],
-        "default": "report_only",
-    },
-    "review_max_tokens": {
-        "group": "AI 洗盘",
-        "label": "洗盘最大 Token",
-        "description": "AI 洗盘报告单次回复的最大输出 token 数（建议 ≥ 8000）",
-        "type": "number",
-        "options": [],
-        "default": "16000",
-    },
-    "review_timeout": {
-        "group": "AI 洗盘",
-        "label": "洗盘超时（秒）",
-        "description": "AI 洗盘请求的最长等待时间（建议 ≥ 120）",
-        "type": "number",
-        "options": [],
-        "default": "180",
-    },
-    # ── AI 上下文 ─────────────────────────────────────────────
-    "todo_open_limit": {
-        "group": "AI 上下文",
-        "label": "注入待办上限（进行中）",
-        "description": "每次注入 AI 上下文的进行中待办最大条数",
-        "type": "number",
-        "options": [],
-        "default": "30",
-    },
-    "todo_done_limit": {
-        "group": "AI 上下文",
-        "label": "注入待办上限（已完成）",
-        "description": "每次注入 AI 上下文的已完成待办最大条数",
-        "type": "number",
-        "options": [],
-        "default": "10",
-    },
-    "todo_done_days": {
-        "group": "AI 上下文",
-        "label": "已完成待办时间窗口（天）",
-        "description": "只将近 N 天内完成的待办注入 AI 上下文",
-        "type": "number",
-        "options": [],
-        "default": "14",
-    },
-    # ── 系统 ─────────────────────────────────────────────────
-    "pending_ttl": {
-        "group": "系统",
-        "label": "确认卡片有效期（秒）",
-        "description": "AI 建议/洗盘确认卡片的过期时间，超时后点击操作无效",
-        "type": "number",
-        "options": [],
-        "default": "1800",
-    },
-}
+
+def active_admin(session: dict = Depends(require_super_admin)) -> dict:
+    """写操作的边界：会话之外再查一次库，降级或停用的管理员在会话过期前也不能再改。"""
+    user = db.get_user(session["open_id"]) or {}
+    if user.get("status") != "active" or user.get("role") != "super_admin":
+        raise HTTPException(status_code=403, detail="需要已启用的管理员账号")
+    return user
+
+
+class SettingValue(BaseModel):
+    value: str | int | float | bool
 
 
 @router.get("/api/settings")
-def api_list_settings(session: dict = Depends(require_super_admin)):
-    result = []
-    for key, meta in _SETTINGS_META.items():
-        result.append({
-            "key": key,
-            "value": db.get_setting(key, meta["default"]),
-            "group": meta.get("group", "其他"),
-            "label": meta["label"],
-            "description": meta["description"],
-            "type": meta["type"],
-            "options": meta["options"],
-            "default": meta["default"],
-        })
-    return result
+def api_list_settings(user: dict = Depends(active_admin)):
+    return settings.describe()
+
+
+@router.get("/api/settings/history")
+def api_setting_history(key: str = "", limit: int = Query(default=50, ge=1, le=200),
+                        user: dict = Depends(active_admin)):
+    return settings.history(key or None, limit)
 
 
 @router.patch("/api/settings/{key}")
-def api_update_setting(key: str, data: dict, session: dict = Depends(require_super_admin)):
-    if key not in _SETTINGS_META:
-        raise HTTPException(status_code=404, detail=f"未知配置项: {key}")
-    value = str(data.get("value", "")).strip()
-    if not value:
-        raise HTTPException(status_code=400, detail="值不能为空")
-    meta = _SETTINGS_META[key]
-    if meta["type"] == "select":
-        valid = [o[0] for o in meta["options"]]
-        if value not in valid:
-            raise HTTPException(status_code=400, detail=f"无效值，允许: {valid}")
-    if meta["type"] == "number":
-        try:
-            int(value)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="必须为整数")
-    db.set_setting(key, value)
-    return {"ok": True, "key": key, "value": value}
+def api_update_setting(key: str, data: SettingValue, user: dict = Depends(active_admin)):
+    try:
+        return settings.update(key, data.value, actor=user["open_id"])
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"未知配置项：{key}") from exc
+    except settings.SettingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/api/settings/{key}")
+def api_reset_setting(key: str, user: dict = Depends(active_admin)):
+    try:
+        return settings.reset(key, actor=user["open_id"])
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"未知配置项：{key}") from exc
 
 
 # ── Projects ─────────────────────────────────────────────────
@@ -310,11 +220,7 @@ class WorkspaceSelection(BaseModel):
     path: str | None
 
 
-def workspace_admin(session: dict = Depends(require_super_admin)):
-    user = db.get_user(session["open_id"]) or {}
-    if user.get("status") != "active" or user.get("role") != "super_admin":
-        raise HTTPException(status_code=403, detail="需要已启用的管理员账号")
-    return user
+workspace_admin = active_admin
 
 
 @router.get("/api/workspaces")

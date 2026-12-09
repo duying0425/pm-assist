@@ -61,6 +61,19 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 前台预算默认 30 轮、540 秒、450,000 工具结果字符，单轮 8 次调用。思考卡在工具轮更新进度，等待模型期间定期显示已用时间。轮数、时长或结果字符用尽时先交付部分答案，经提问人同意才带原消息及来源继续；上下文接近窗口时提示缩小范围。
 - 详细说明、权限矩阵和可调参数见 `docs/项目自动化/Agent开发原则与简化指导.md`「v1.8.0 实现说明」。
 
+## 运行参数注册表（settings.py，v1.9.4 起）
+运行时可调的参数（存 `system_settings`）一律在**读它的模块**顶层声明一次，Web 后台「配置」页、类型与范围校验、默认值、修改记录都从声明来，新增参数不用改 `web_admin.py` 和 `admin.html`：
+```python
+PUSH_GAP = settings.define("candidate_push_gap_hours", group="待审建议", label="推送间隔", kind="float",
+                           default=4, minimum=0.5, maximum=168, unit="小时", description="……")
+gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
+```
+- 类型 `int` / `float` / `bool` / `choice`（`choices=((值, 名称), …)`）/ `text`（可带 `check=` 格式检查，如 `settings.hour_range`）。声明有误（类型、默认值越界、同名不同义）在导入时就报错。分组顺序见 `settings.GROUP_ORDER`，新分组排在后面。
+- 读取用 `X.get()`，不要再直接 `db.get_setting("键", "默认")`。库里的值类型不对时记一次日志并回落到默认值；数字越界照用（直接写库的测试和排障值），范围只在后台修改时检查。
+- 写入：后台 `PATCH /admin/api/settings/{key}`（`settings.update`）校验后写库；`DELETE` 恢复默认（删掉这一行）；`GET /admin/api/settings/history` 看修改记录。`db.set_setting(key, value, actor=)` / `db.delete_setting` 在同一事务里写 `setting_changes`，飞书命令（如 `/admin review mode`）改的也有记录，修改人显示为「命令或系统」。接口只给库里仍是 active 的 super_admin（`web_admin.active_admin`）。
+- 守护测试 `tests/test_settings.py`：代码里直接 `get_setting` / `set_setting` 的键必须已声明，字面默认值必须与声明一致。`main.py` 里还有三处直接读库（`nightly_review_mode`、`max_history`、`agent_trace_days`，声明在 `ai_client.py` / `agent.py`），等 1.9.3 斜杠命令合入后改走注册表。
+- 只放运行时可调、改错了不会泄密的参数；密钥、管理员名单留在 `.env`，提示词随版本走回放测试。各功能的后台缺口盘点与补齐顺序见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」（2026-12-09）。
+
 ## 服务管理规范
 在 NAS 上（`ssh nas-cf`，`export PATH=/usr/local/bin:$PATH`，`cd /volume2/docker/pm-assist`）：
 - 状态：`docker ps --format '{{.Names}} {{.Image}} {{.Status}}'`
@@ -113,6 +126,7 @@ pm-assist/
 ├── feishu.py        # 飞书 API：send_reply/send_reply_to_user（统一出口）、所有卡片 builder、卡片响应格式
 ├── db.py            # SQLite CRUD：四层数据（assumptions/org_units/facts/todos）+ 用户/项目 + 历史/审计/定时任务
 ├── web_admin.py     # Web 管理后台 REST API（FastAPI Router，挂载于 /admin）
+├── settings.py      # 运行参数注册表：各模块 settings.define 声明设置项，后台配置页、校验和修改记录都从声明来
 ├── config.py        # 环境变量加载（从 .env 读取）
 ├── static/
 │   └── admin.html   # Web 管理后台单页 UI（纯 HTML/CSS/JS，无外部依赖）
@@ -263,7 +277,9 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
-**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。
+**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。v1.9.4 起每个键都由读它的模块用 `settings.define` 声明（共 25 项，以注册表为准，见「运行参数注册表」），后台「配置」页全部可改。
+
+**setting_changes**（v1.9.4）：`id / key / old_value / new_value / actor(open_id，飞书命令或系统写入为空) / created_at(UTC)`，运行参数的修改记录；`old_value` / `new_value` 为 NULL 表示当时库里没有这一行，即默认值。由 `db.set_setting` / `db.delete_setting` 在同一事务里写，只追加。
 
 v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8`、`agent_seconds=540`、`agent_result_chars=450000`。`model_context_tokens` 仍按模型窗口配置，缺省 128000。显式设置优先。飞书入口的外层超时取实际 `agent_seconds + 30`，每次同意继续时重新读取预算。
 
@@ -706,6 +722,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
+- [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4，未发布）→ P1 后台权限按项目收口、组织结构树、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配（等 1.9.3 合入）、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料 → 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`

@@ -23,9 +23,18 @@ import unicodedata
 import access
 import db
 import people
+import settings
 import workspace
 
 log = logging.getLogger(__name__)
+
+SCAN_SECONDS = settings.define(
+    "source_scan_seconds", group="资料与收件", label="资料扫描时长上限", kind="float", default=120, minimum=10,
+    maximum=3600, unit="秒", description="每个项目一次资料扫描（每天 06:30 和 /absorb scan）的最长时长；"
+                                         "超时本次算不完整，不会把没扫到的文件标为删除。")
+SCAN_ENTRIES = settings.define(
+    "source_scan_entries", group="资料与收件", label="资料扫描条目上限", kind="int", default=200000, minimum=1000,
+    maximum=5000000, unit="条", description="一次扫描最多检查的文件和目录条数，超出同样算不完整。")
 
 FILE = "file"
 FIRST_BUILD_DAYS = 30           # 首次建档只吸收资料日期在最近 30 天内的
@@ -173,8 +182,7 @@ def scan(project_name: str, *, triggered_by: str = "schedule") -> dict:
     started = _now()
     scope = workspace.service_scope(project_name)
     files, complete, reason = workspace.walk_files(
-        scope, seconds=float(db.get_setting("source_scan_seconds", "120")),
-        entries=int(db.get_setting("source_scan_entries", "200000")))
+        scope, seconds=SCAN_SECONDS.get(), entries=SCAN_ENTRIES.get())
     known = {item["ref"]: item for item in db.list_source_items(project_name)}
     owner = scope.owner or _default_owner(project_name)
     today = started.astimezone(db.SHANGHAI).date()

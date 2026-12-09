@@ -229,6 +229,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
   <div id="tab-settings" class="tab-content" style="display:none">
     <div class="toolbar">
       <span class="toolbar-label">系统配置</span>
+      <button class="btn btn-sm" onclick="showSettingHistory()">修改记录</button>
     </div>
     <section id="workspace-settings" hidden>
       <div class="toolbar">
@@ -284,7 +285,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
     </div>
     <div class="modal-body" id="modal-body"></div>
     <div class="modal-footer">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" id="modal-cancel" onclick="closeModal()">取消</button>
       <button class="btn btn-primary" id="modal-submit" onclick="submitModal()">保存</button>
     </div>
   </div>
@@ -548,6 +549,8 @@ function openModal(title,html,cb){
   document.getElementById('modal-title').textContent=title;
   document.getElementById('modal-body').innerHTML=html;
   modalCb=cb;
+  document.getElementById('modal-submit').style.display=cb?'':'none';  // 只读弹窗不显示「保存」
+  document.getElementById('modal-cancel').textContent=cb?'取消':'关闭';
   document.getElementById('modal-overlay').classList.add('open');
   setTimeout(()=>document.querySelector('#modal-body input,#modal-body select')?.focus(),80);
 }
@@ -656,29 +659,38 @@ async function loadWorkspaces(){
   document.getElementById('workspace-settings').hidden = false;
 }
 
+// 配置项全部来自后端各模块的 settings.define 声明：新增配置项不用改这里。
 async function loadSettings(){
   if(currentUser.role!=='super_admin'){
     document.getElementById('settings-list').innerHTML='<p style="color:var(--muted);padding:16px">仅管理员可查看配置</p>';
     return;
   }
   lastSettings=await api('GET','/settings');
-  // 按 group 分组
-  const groups={};
+  const groups=new Map();
   for(const s of lastSettings){
-    const g=s.group||'其他';
-    if(!groups[g])groups[g]=[];
-    groups[g].push(s);
+    if(!groups.has(s.group))groups.set(s.group,[]);
+    groups.get(s.group).push(s);
   }
   let html='';
-  for(const [gname,items] of Object.entries(groups)){
-    html+=`<h4 style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted);margin:20px 0 8px">${esc(gname)}</h4>`;
+  for(const [gname,items] of groups){
+    html+=`<h4 style="font-size:12px;font-weight:700;color:var(--muted);margin:20px 0 8px">${esc(gname)}</h4>`;
     html+=`<div class="table-wrap" style="margin-bottom:4px"><table><tbody>`;
     for(const s of items){
+      const marks=[
+        s.invalid?bdg('库里的值无效，按默认值运行','#fee2e2','#991b1b'):'',
+        !s.invalid&&s.out_of_range?bdg('超出可设范围','#fef3c7','#92400e'):'',
+        s.overridden&&!s.invalid?bdg('已修改','#e0e7ff','#3730a3'):'',
+      ].filter(Boolean).join(' ');
+      const hint=[s.range?'范围 '+s.range:'', s.applies].filter(Boolean).join(' · ');
       html+=`<tr>
-        <td style="width:180px;font-weight:600;font-size:13px">${esc(s.label)}</td>
-        <td style="font-size:12px;color:var(--muted)">${esc(s.description)}</td>
-        <td style="width:200px">${renderSettingValue(s)}${s.value!==s.default?`<span style="font-size:11px;color:var(--muted);margin-left:6px">默认 ${esc(s.default)}</span>`:''}</td>
-        <td style="width:60px;text-align:right"><button class="btn btn-sm" onclick="editSetting('${escA(s.key)}')">编辑</button></td>
+        <td style="width:190px"><div style="font-weight:600;font-size:13px">${esc(s.label)}</div><div style="margin-top:2px">${marks}</div></td>
+        <td style="font-size:12px;color:var(--muted)">${esc(s.description)}${hint?`<div style="margin-top:2px;font-size:11px">${esc(hint)}</div>`:''}</td>
+        <td style="width:190px">${renderSettingValue(s)}${s.overridden?`<div style="font-size:11px;color:var(--muted);margin-top:2px">默认 ${esc(s.default_label)}</div>`:''}</td>
+        <td class="date" style="width:130px">${s.changed_by||s.changed_at?`${esc(s.changed_by||'')}<div>${esc(s.changed_at||'')}</div>`:'—'}</td>
+        <td style="width:130px;text-align:right"><div class="actions" style="justify-content:flex-end">
+          <button class="btn btn-sm" onclick="editSetting('${escA(s.key)}')">编辑</button>
+          ${s.overridden?`<button class="btn btn-sm" onclick="resetSetting('${escA(s.key)}')">恢复默认</button>`:''}
+        </div></td>
       </tr>`;
     }
     html+=`</tbody></table></div>`;
@@ -688,29 +700,55 @@ async function loadSettings(){
 }
 
 function renderSettingValue(s){
-  if(s.type==='select'){
-    const opt=s.options.find(o=>o[0]===s.value);
-    return bdg(opt?opt[1]:s.value,'#dbeafe','#1e40af');
+  if(s.kind==='choice'||s.kind==='bool')
+    return bdg(s.value_label,s.kind==='bool'&&s.value==='0'?'#f1f5f9':'#dbeafe',s.kind==='bool'&&s.value==='0'?'#64748b':'#1e40af');
+  return`<code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;font-size:12px;overflow-wrap:anywhere">${esc(s.value_label)}</code>`;
+}
+
+function settingInput(s){
+  if(s.kind==='choice')
+    return`<select id="s-value">${s.choices.map(([v,l])=>`<option value="${escA(v)}"${v===s.value?' selected':''}>${esc(l)}</option>`).join('')}</select>`;
+  if(s.kind==='bool')
+    return`<select id="s-value"><option value="1"${s.value==='1'?' selected':''}>开</option><option value="0"${s.value==='0'?' selected':''}>关</option></select>`;
+  if(s.kind==='int'||s.kind==='float'){
+    const bounds=(s.min!=null?` min="${s.min}"`:'')+(s.max!=null?` max="${s.max}"`:'');
+    return`<input id="s-value" type="number" step="${s.kind==='int'?1:'any'}"${bounds} value="${escA(s.value)}">`;
   }
-  return`<code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;font-size:12px">${esc(s.value)}</code>`;
+  return`<input id="s-value" value="${escA(s.value)}">`;
 }
 
 function editSetting(key){
   const s=lastSettings.find(x=>x.key===key);if(!s)return;
-  let formHtml;
-  if(s.type==='select'){
-    formHtml=`<div class="fg"><label>${esc(s.label)}</label><select id="s-value">${s.options.map(o=>`<option value="${escA(o[0])}"${o[0]===s.value?' selected':''}>${esc(o[1])}</option>`).join('')}</select></div>`;
-  } else if(s.type==='number'){
-    formHtml=`<div class="fg"><label>${esc(s.label)}</label><input id="s-value" type="number" value="${escA(s.value)}" min="1" max="200"></div>`;
-  } else {
-    formHtml=`<div class="fg"><label>${esc(s.label)}</label><input id="s-value" value="${escA(s.value)}"></div>`;
-  }
-  formHtml+=`<p style="font-size:12px;color:var(--muted);margin-top:-6px">${esc(s.description)}</p>`;
-  openModal('修改配置：'+s.label, formHtml, async()=>{
-    const val=document.getElementById('s-value').value.trim();
-    await api('PATCH',`/settings/${encodeURIComponent(key)}`,{value:val});
+  const unit=s.unit&&(s.kind==='int'||s.kind==='float')?`（${esc(s.unit)}）`:'';
+  const facts=[s.range?'范围 '+s.range:'','默认 '+s.default_label,s.applies].filter(Boolean).join(' · ');
+  const html=`<div class="fg"><label>${esc(s.label)}${unit}</label>${settingInput(s)}</div>
+    <p style="font-size:12px;color:var(--muted);margin-top:-6px">${esc(s.description)}</p>
+    <p style="font-size:12px;color:var(--muted);margin-top:6px">${esc(facts)}</p>`;
+  openModal('修改配置：'+s.label, html, async()=>{
+    await api('PATCH',`/settings/${encodeURIComponent(key)}`,{value:document.getElementById('s-value').value.trim()});
     await loadSettings();
   });
+}
+
+async function resetSetting(key){
+  const s=lastSettings.find(x=>x.key===key);if(!s)return;
+  if(!confirm(`把「${s.label}」恢复为默认值 ${s.default_label}？`))return;
+  await api('DELETE',`/settings/${encodeURIComponent(key)}`);
+  await loadSettings();
+}
+
+async function showSettingHistory(){
+  const rows=await api('GET','/settings/history?limit=100');
+  const body=rows.length?`<div class="table-wrap"><table>
+    <thead><tr><th>时间</th><th>配置项</th><th>修改</th><th>修改人</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr>
+      <td class="date">${esc(r.at)}</td>
+      <td style="font-size:12px">${esc(r.label)}${r.group?`<div class="date">${esc(r.group)}</div>`:''}</td>
+      <td style="font-size:12px">${esc(r.old)} → ${esc(r.new)}</td>
+      <td style="font-size:12px">${esc(r.actor)}</td>
+    </tr>`).join('')}</tbody></table></div>`
+    :'<p style="color:var(--muted)">还没有修改记录。</p>';
+  openModal('配置修改记录（最近 100 条）', body, null);
 }
 
 // ── Logs ──────────────────────────────────────────────────

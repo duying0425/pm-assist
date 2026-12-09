@@ -7,25 +7,51 @@ import logging
 from openai import AsyncOpenAI
 import db as _db
 import agent
-from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, AI_MODEL
+import settings
+from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, AI_MODEL, MAX_HISTORY
 
 _log = logging.getLogger(__name__)
 
+MODEL = settings.define(
+    "ai_model", group="AI 模型", label="模型 ID", kind="text", default=AI_MODEL, check=settings.single_token,
+    description="OpenRouter 兼容的模型 ID，对话、后台任务、洗盘、状态汇报和收件分拣共用。"
+                "换模型时同步修改「对话与工具循环 · 模型上下文窗口」。")
+CHAT_MAX_TOKENS = settings.define(
+    "chat_max_tokens", group="AI 模型", label="单次输出上限", kind="int", default=8000, minimum=256,
+    maximum=200000, unit="token", description="对话、后台任务和状态汇报每次模型请求的最大输出 token 数。")
+CHAT_TIMEOUT = settings.define(
+    "chat_timeout", group="AI 模型", label="单次请求超时", kind="float", default=90, minimum=10, maximum=900,
+    unit="秒", description="对话和后台任务里每次模型请求的最长等待时间（整次答复的时长另见「每次答复最长时长」）。")
+HISTORY = settings.define(
+    "max_history", group="对话与工具循环", label="带入的历史消息条数", kind="int", default=MAX_HISTORY,
+    minimum=2, maximum=200, unit="条", description="每轮对话带上的最近消息条数；更早的消息自动生成摘要。")
+REVIEW_MODE = settings.define(
+    "nightly_review_mode", group="AI 洗盘", label="洗盘模式", kind="choice", default="report_only",
+    choices=(("report_only", "仅报告（推荐）"), ("direct_cleanup", "直接清洗")),
+    description="仅报告：发报告并弹确认卡片，人工决定；直接清洗：自动关闭、归档、完成或取消建议的条目。"
+                "飞书 /admin review mode 改的也是这一项。")
+REVIEW_MAX_TOKENS = settings.define(
+    "review_max_tokens", group="AI 洗盘", label="洗盘输出上限", kind="int", default=16000, minimum=1000,
+    maximum=200000, unit="token", description="洗盘报告单次请求的最大输出 token 数（建议不低于 8000）。")
+REVIEW_TIMEOUT = settings.define(
+    "review_timeout", group="AI 洗盘", label="洗盘请求超时", kind="float", default=180, minimum=30, maximum=1800,
+    unit="秒", description="洗盘请求的最长等待时间（建议不低于 120）。")
+
 
 def _model() -> str:
-    return _db.get_setting("ai_model", AI_MODEL)
+    return MODEL.get()
 
 def _chat_max_tokens() -> int:
-    return int(_db.get_setting("chat_max_tokens", "8000"))
+    return CHAT_MAX_TOKENS.get()
 
 def _chat_timeout() -> float:
-    return float(_db.get_setting("chat_timeout", "90"))
+    return CHAT_TIMEOUT.get()
 
 def _review_max_tokens() -> int:
-    return int(_db.get_setting("review_max_tokens", "16000"))
+    return REVIEW_MAX_TOKENS.get()
 
 def _review_timeout() -> float:
-    return float(_db.get_setting("review_timeout", "180"))
+    return REVIEW_TIMEOUT.get()
 
 _client = AsyncOpenAI(
     api_key=OPENROUTER_API_KEY,

@@ -9,6 +9,7 @@ import json as _json
 import time as _time
 
 import access
+import settings
 
 DB_PATH = "pm_assist.db"
 SHANGHAI = timezone(timedelta(hours=8))  # routing history and other audit times
@@ -51,7 +52,19 @@ _RISK_STATUS_OUT = {"active": "open", "resolved": "resolved", "archived": "archi
 ACTIONABLE_TYPES = {"risk", "issue", "blocker", "dependency", "milestone", "decision"}
 KNOWLEDGE_TYPES  = {"org", "process", "client", "knowledge", "team"}
 
-PENDING_TTL = 1800
+PENDING_TTL = settings.define(
+    "pending_ttl", group="系统", label="确认卡片有效期", kind="int", default=1800, minimum=60, maximum=86400,
+    unit="秒", description="洗盘建议、合并、清洗等确认卡片发出后多久内可点；过期后点击无效。"
+                         "待审建议（收件箱）另有有效期。")
+TODO_OPEN_LIMIT = settings.define(
+    "todo_open_limit", group="AI 洗盘", label="带入的进行中待办", kind="int", default=30, minimum=0, maximum=500,
+    unit="条", description="洗盘、状态汇报（以及整份台账模式的对话）带入的进行中待办最多条数。")
+TODO_DONE_LIMIT = settings.define(
+    "todo_done_limit", group="AI 洗盘", label="带入的已完成待办", kind="int", default=10, minimum=0, maximum=200,
+    unit="条", description="同上场景带入的近期已完成待办最多条数。")
+TODO_DONE_DAYS = settings.define(
+    "todo_done_days", group="AI 洗盘", label="已完成待办的时间窗口", kind="int", default=14, minimum=1, maximum=365,
+    unit="天", description="只带入最近这么多天内完成的待办。")
 
 _CONFIDENCE_LABEL = {"universal": "铁律", "common": "通常", "assumed": "推测"}
 _SCOPE_LABEL       = {"dept": "部门", "project": "项目", "client": "客户", "global": "全局"}
@@ -226,6 +239,16 @@ def init_db():
                 value       TEXT    NOT NULL DEFAULT '',
                 updated_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
             );
+            -- 运行参数的修改记录（settings.py）。旧值/新值为 NULL 表示当时库里没有这一行，即默认值。
+            CREATE TABLE IF NOT EXISTS setting_changes (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                key         TEXT    NOT NULL,
+                old_value   TEXT,
+                new_value   TEXT,
+                actor       TEXT    NOT NULL DEFAULT '',
+                created_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_setting_changes_key ON setting_changes(key, id);
             CREATE TABLE IF NOT EXISTS project_workspaces (
                 project_id INTEGER NOT NULL REFERENCES projects(id),
                 node TEXT NOT NULL,
@@ -1027,11 +1050,11 @@ def get_todos_for_context(project: str | None = None,
                           done_days: int | None = None) -> str:
     """返回待办事项文本，供 AI 上下文注入。project=None 返回全量（跨项目）。"""
     if open_limit is None:
-        open_limit = int(get_setting("todo_open_limit", "30"))
+        open_limit = TODO_OPEN_LIMIT.get()
     if done_limit is None:
-        done_limit = int(get_setting("todo_done_limit", "10"))
+        done_limit = TODO_DONE_LIMIT.get()
     if done_days is None:
-        done_days = int(get_setting("todo_done_days", "14"))
+        done_days = TODO_DONE_DAYS.get()
     from datetime import datetime as _dt, timedelta as _td
     _PRIO = {"high": "高", "medium": "中", "low": "低"}
     _RISK_ZH = {"risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖"}
@@ -1611,7 +1634,7 @@ def get_pending(chat_id: str) -> list[dict]:
         ).fetchone()
     if not row:
         return []
-    if _time.time() - row["created_at"] > int(get_setting("pending_ttl", str(PENDING_TTL))):
+    if _time.time() - row["created_at"] > PENDING_TTL.get():
         clear_pending(chat_id)
         return []
     return _json.loads(row["items_json"])
@@ -1769,13 +1792,52 @@ def get_setting(key: str, default: str = "") -> str:
     return row["value"] if row else default
 
 
-def set_setting(key: str, value: str):
-    with get_conn() as conn:
+def set_setting(key: str, value: str, *, actor: str = ""):
+    """写入一个运行参数，值有变化时在同一事务里记一条修改记录。校验在 settings.update。"""
+    with _write_connection() as conn:
+        row = conn.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
         conn.execute(
             "INSERT INTO system_settings(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now','localtime')",
             (key, value),
         )
+        if row is None or row["value"] != value:
+            conn.execute("INSERT INTO setting_changes(key, old_value, new_value, actor) VALUES (?,?,?,?)",
+                         (key, row["value"] if row else None, value, actor))
+
+
+def delete_setting(key: str, *, actor: str = "") -> bool:
+    """删除库里的值（恢复默认）并记录；本来就没有时返回 False。"""
+    with _write_connection() as conn:
+        row = conn.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return False
+        conn.execute("DELETE FROM system_settings WHERE key=?", (key,))
+        conn.execute("INSERT INTO setting_changes(key, old_value, new_value, actor) VALUES (?,?,NULL,?)",
+                     (key, row["value"], actor))
+    return True
+
+
+def setting_rows() -> dict[str, dict]:
+    with closing(get_conn()) as conn:
+        rows = conn.execute("SELECT key, value, updated_at FROM system_settings").fetchall()
+    return {row["key"]: dict(row) for row in rows}
+
+
+def last_setting_changes() -> dict[str, dict]:
+    """每个键最近一次修改（修改人、UTC 时间）。"""
+    with closing(get_conn()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM setting_changes WHERE id IN (SELECT MAX(id) FROM setting_changes GROUP BY key)"
+        ).fetchall()
+    return {row["key"]: dict(row) for row in rows}
+
+
+def list_setting_changes(key: str | None = None, limit: int = 50) -> list[dict]:
+    sql = "SELECT * FROM setting_changes" + (" WHERE key=?" if key else "") + " ORDER BY id DESC LIMIT ?"
+    with closing(get_conn()) as conn:
+        rows = conn.execute(sql, ((key,) if key else ()) + (limit,)).fetchall()
+    return [dict(row) for row in rows]
 
 
 # ── 群聊项目绑定 ──────────────────────────────────────────
@@ -2386,7 +2448,7 @@ def pop_pending_item(chat_id: str, index: int) -> tuple[dict | None, list[dict]]
         row = conn.execute(
             "SELECT items_json, created_at FROM pending_notes WHERE chat_id=?", (chat_id,)
         ).fetchone()
-        if not row or _time.time() - row["created_at"] > int(get_setting("pending_ttl", str(PENDING_TTL))):
+        if not row or _time.time() - row["created_at"] > PENDING_TTL.get():
             conn.execute("DELETE FROM pending_notes WHERE chat_id=?", (chat_id,))
             return None, []
         items: list[dict] = _json.loads(row["items_json"])

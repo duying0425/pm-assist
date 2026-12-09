@@ -30,6 +30,7 @@ from openai import OpenAIError
 
 import access
 import db
+import settings
 import workspace
 
 log = logging.getLogger(__name__)
@@ -47,27 +48,46 @@ _WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "�
 
 # ── 预算（s08：按模型窗口计，先压缩再停止）──────────────────────────
 
+_LOOP = "对话与工具循环"
+MAX_ROUNDS = settings.define(
+    "agent_max_rounds", group=_LOOP, label="每次答复最多轮数", kind="int", default=30, minimum=1, maximum=100,
+    unit="轮", description="一次答复里模型调用工具的最多轮数；用完先交付阶段答复，提问人同意后再续一份预算。")
+CALLS_PER_ROUND = settings.define(
+    "agent_calls_per_round", group=_LOOP, label="每轮最多工具调用", kind="int", default=8, minimum=1, maximum=32,
+    unit="次", description="模型在一轮里同时发起的工具调用上限，超出的部分本轮不执行。")
+SECONDS = settings.define(
+    "agent_seconds", group=_LOOP, label="每次答复最长时长", kind="float", default=540, minimum=30, maximum=1800,
+    unit="秒", description="一次答复的总时长；飞书入口的外层超时取此值加 30 秒。用完先交付阶段答复。")
+RESULT_CHARS = settings.define(
+    "agent_result_chars", group=_LOOP, label="工具结果总字符上限", kind="int", default=450000,
+    minimum=10000, maximum=5000000, unit="字符",
+    description="一次答复里所有工具结果加起来的字符上限，防止一次读太多资料。")
+CONTEXT_TOKENS = settings.define(
+    "model_context_tokens", group=_LOOP, label="模型上下文窗口", kind="int", default=128000,
+    minimum=8000, maximum=2000000, unit="token",
+    description="按所用模型的窗口填写：用到 60% 时压缩旧工具结果，85% 时停止。换模型时一起改；"
+                "填大了模型侧会报超长，填小了会过早压缩。")
+CONTEXT_MODE = settings.define(
+    "agent_context", group=_LOOP, label="台账注入方式", kind="choice", default="overview",
+    choices=(("overview", "台账概况（默认，细节由工具按需查）"), ("full", "整份台账（v1.7 回退开关）")),
+    description="对话的系统提示里放台账概况还是整份台账。整份台账只作回退用，会占用大量上下文。")
+TRACE_DAYS = settings.define(
+    "agent_trace_days", group="系统", label="AI 工具轨迹保留天数", kind="int", default=30, minimum=1, maximum=365,
+    unit="天", description="agent_traces 里的工具调用轨迹（不含正文）保留多久，每天 03:00 备份后清理。")
+
+
 @dataclass
 class Budget:
-    rounds: int = 30
-    calls_per_round: int = 8
-    seconds: float = 540.0
-    context_tokens: int = 128000
-    result_chars: int = 450000
+    rounds: int = MAX_ROUNDS.default
+    calls_per_round: int = CALLS_PER_ROUND.default
+    seconds: float = SECONDS.default
+    context_tokens: int = CONTEXT_TOKENS.default
+    result_chars: int = RESULT_CHARS.default
 
     @classmethod
     def from_settings(cls, **overrides):
-        def number(key, default, kind=int):
-            try:
-                return kind(db.get_setting(key, str(default)))
-            except (TypeError, ValueError):
-                return default
-        defaults = cls()
-        budget = cls(rounds=number("agent_max_rounds", defaults.rounds),
-                     calls_per_round=number("agent_calls_per_round", defaults.calls_per_round),
-                     seconds=number("agent_seconds", defaults.seconds, float),
-                     context_tokens=number("model_context_tokens", defaults.context_tokens),
-                     result_chars=number("agent_result_chars", defaults.result_chars))
+        budget = cls(rounds=MAX_ROUNDS.get(), calls_per_round=CALLS_PER_ROUND.get(), seconds=SECONDS.get(),
+                     context_tokens=CONTEXT_TOKENS.get(), result_chars=RESULT_CHARS.get())
         for key, value in overrides.items():
             setattr(budget, key, value)
         return budget
@@ -946,7 +966,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         assumptions = db.get_assumptions_context(project)
         unbound = access.is_unbound(project)
         overview = "" if unbound else db.get_context_overview(project, dims)
-        if db.get_setting("agent_context", "overview") == "full" and ctx.role != "member" and not unbound:
+        if CONTEXT_MODE.get() == "full" and ctx.role != "member" and not unbound:
             # Rollback switch: the v1.7 style full ledger in the prompt, tools still available.
             context = db.get_full_context(project)
             overview = "\n\n".join(filter(None, [overview, context.get("risks", ""), context.get("schedule", ""),

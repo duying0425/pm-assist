@@ -1,5 +1,16 @@
 # pm-assist 变更历史
 
+### 未发布（拟 v1.9.4）— 运行参数注册表：后台配置页覆盖全部 25 项运行参数
+
+起因：后台「配置」页的配置项写死在 `web_admin._SETTINGS_META` 里，只有 11 项；工具循环预算、待审建议推送节奏、资料扫描上限等 14 项代码在读、后台看不到，只能进容器改库。数字框只收 1–200 的整数，`agent_result_chars=450000` 填不进去；改动没有记录，也不能恢复默认。
+
+- 新增 `settings.py` 运行参数注册表：每项在读它的模块里用 `settings.define(...)` 声明一次（类型、默认值、范围、单位、选项、说明），读取改为 `X.get()`。`agent.py`、`ai_client.py`、`candidates.py`、`db.py`、`intake.py`、`sources.py`、`workspace.py`、`routing.py` 改为经注册表读取；`main.py` 未改（三处直接读库由守护测试保证键名和默认值一致）。
+- 库里的值类型不对时记一次日志并按默认值运行（原来部分读取处会直接报错）；范围只在后台修改时检查。
+- 新表 `setting_changes` 记录每次修改（键、旧值、新值、修改人、时间），`db.set_setting` / 新增的 `db.delete_setting` 在同一事务里写；飞书命令改的也有记录。
+- 后台接口：`GET /admin/api/settings` 返回全部声明和当前值；`PATCH` 按声明校验，错误原样提示（如「范围是 30–1800 秒。」）；新增 `DELETE` 恢复默认、`GET /admin/api/settings/history` 修改记录。读写都要求库里仍是 active 的管理员（原来只看会话）。
+- 配置页按声明渲染：按分组列出 25 项，数字框带范围和单位，开关和选项用下拉；显示默认值、「已修改」「库里的值无效」标记、最后修改人和时间；每项可恢复默认；工具栏「修改记录」看最近 100 条。三项「注入待办上限」的说明改为只用于洗盘、状态汇报和整份台账模式。
+- 新增 `tests/test_settings.py`：声明与解析、坏值回落、修改与恢复默认的记录、后台权限（含已降级的管理员），以及扫描全部代码中直接读写设置的守护测试。
+
 ## v1.9.2 — 组织结构：单位、多层部门与上级
 
 部署：2026-12-09 18:09 切换到 `pm-assist:1.9.2-cc14173`（发布目录 `releases/org-tree-cc14173`，上一版 `1.9.1-31b479c`，切换前备份 `backups/20261209T100844Z-pre-org-tree-8jpbe7ny`）。发布检查 216 项测试在 Linux 通过（本机 Windows 216 项通过，跳过 2 项符号链接用例）；本版 `ship.py check` 另在线上库的副本上用新镜像跑了两遍 `init_db`（迁移演练，副本用后即删）：`client_org` 1 条并入单位、`manager_id` 列加上、`/admin org list` 正常渲染。上线检查确认 VERSION 1.9.2、`people.Org` 存在、`ORG_HELP` 含 `/admin org manager`、`query_people` 描述含「上级」、`org_units` 有 `manager_id` 列且 `client_org` 为 0 条、`/admin org list` 按线上数据渲染 18 行、work 根目录可读；线上启用节点为单位 2、部门 1、团队 11、人员 12，12 名人员都还未归属（`parent_id` 为空），设了上级的 0 人；公网 `/api/ingest` 返回 401，切换后日志无报错。

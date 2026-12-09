@@ -166,6 +166,7 @@ class RoutingModelError(RuntimeError):
 
 
 async def _call_routing_model(payload: dict) -> dict:
+    import ai_client
     import config
     from openai import AsyncOpenAI
 
@@ -174,7 +175,7 @@ async def _call_routing_model(payload: dict) -> dict:
         timeout=MODEL_ROUTING_TIMEOUT, max_retries=0,
     ) as client:
         response = await client.chat.completions.create(
-            model=db.get_setting("ai_model", config.AI_MODEL),
+            model=ai_client.MODEL.get(),
             messages=[
                 {
                     "role": "system",
