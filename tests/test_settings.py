@@ -17,7 +17,7 @@ import settings
 import sources
 import workspace
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(settings.__file__).resolve().parent  # 代码所在目录：发布检查把测试单独拷到 /tmp/tests，代码在 /app
 EXPECTED = {
     "ai_model", "chat_max_tokens", "chat_timeout", "max_history",
     "agent_max_rounds", "agent_calls_per_round", "agent_seconds", "agent_result_chars", "model_context_tokens",
