@@ -1,6 +1,8 @@
 # pm-assist 变更历史
 
-## v1.9.2 — 组织结构：单位、多层部门与上级（未发布）
+## v1.9.2 — 组织结构：单位、多层部门与上级
+
+部署：2026-12-09 18:09 切换到 `pm-assist:1.9.2-cc14173`（发布目录 `releases/org-tree-cc14173`，上一版 `1.9.1-31b479c`，切换前备份 `backups/20261209T100844Z-pre-org-tree-8jpbe7ny`）。发布检查 216 项测试在 Linux 通过（本机 Windows 216 项通过，跳过 2 项符号链接用例）；本版 `ship.py check` 另在线上库的副本上用新镜像跑了两遍 `init_db`（迁移演练，副本用后即删）：`client_org` 1 条并入单位、`manager_id` 列加上、`/admin org list` 正常渲染。上线检查确认 VERSION 1.9.2、`people.Org` 存在、`ORG_HELP` 含 `/admin org manager`、`query_people` 描述含「上级」、`org_units` 有 `manager_id` 列且 `client_org` 为 0 条、`/admin org list` 按线上数据渲染 18 行、work 根目录可读；线上启用节点为单位 2、部门 1、团队 11、人员 12，12 名人员都还未归属（`parent_id` 为空），设了上级的 0 人；公网 `/api/ingest` 返回 401，切换后日志无报错。
 
 起因：原来的 `org_units` 只能表达「挂在哪个节点下」，查不出某人的上级；`/admin org list` 只缩进一层，层级深了看不出结构；单位有 `company` 和 `client_org` 两种写法。2026-12-09 定为精简做法：不建关系表，不做兼任和调岗历史。
 
