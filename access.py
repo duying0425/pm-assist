@@ -188,6 +188,19 @@ def project_reviewers(project: str) -> list[dict]:
     return project_staff(project)
 
 
+# 组织结构是全公司的，只由管理员维护：从项目资料里提出的人员变更也只发给管理员确认。
+ADMIN_TARGETS = ("person",)
+
+
+def reviewers(project: str, target_type: str = "") -> list[dict]:
+    """Who should see a queued change of this target type from this project."""
+    import db
+
+    if target_type in ADMIN_TARGETS:
+        return [user for user in db.list_users(status="active") if is_active_admin(user)]
+    return project_reviewers(project)
+
+
 def can_manage_absorb(user: dict | None, project: str) -> bool:
     """温故知新 2：手动扫描资料、修改不吸收清单。项目的 PM 和管理员。"""
     return is_active_admin(user) or (is_active_staff(user) and project in projects_of(user))
@@ -200,4 +213,6 @@ def can_review(user: dict | None, project: str, target_type: str = "", payload: 
     """
     if target_type == "schedule":
         return is_active_staff(user) and (payload or {}).get("open_id") == user.get("open_id")
+    if target_type in ADMIN_TARGETS:
+        return is_active_admin(user)
     return bool(project) and not is_unbound(project) and can_use_project(user, project)

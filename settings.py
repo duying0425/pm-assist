@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 KINDS = ("int", "float", "bool", "choice", "text")
 # 配置页的分组顺序；没列在这里的新分组按首次声明的顺序排在后面
-GROUP_ORDER = ("AI 模型", "对话与工具循环", "AI 洗盘", "待审建议", "资料与收件", "系统")
+GROUP_ORDER = ("AI 模型", "对话与工具循环", "AI 洗盘", "待审建议", "资料与收件", "资料吸收", "系统")
 IMMEDIATE = "立即生效"
 _TRUE = frozenset({"1", "true", "on", "yes", "开"})
 _FALSE = frozenset({"0", "false", "off", "no", "关"})

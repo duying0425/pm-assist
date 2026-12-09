@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 import access
 import agent
 import ai_client
+import absorb
 import agent_work
 import candidates
 import commands
@@ -575,11 +576,25 @@ async def _backup_db():
 
 
 async def _scan_sources():
-    """温故知新 2a：每天登记各项目工作区里新增或改过的资料（不调模型）。"""
+    """温故知新：每天登记各项目工作区里新增或改过的资料（2a，不调模型），再为有改动的项目准备吸收（2b）：
+    默认生成确认卡，免打扰时段过后发给项目的 PM 和管理员，确认后才调模型（absorb_mode）。"""
     try:
         await asyncio.to_thread(sources.scan_all)
     except Exception:
         log.exception("source scan error")
+    try:
+        await asyncio.to_thread(absorb.plan_all)
+        await absorb.push_requests()
+    except Exception:
+        log.exception("absorb planning error")
+
+
+async def _send_card_to_user(open_id: str, card: dict):
+    await feishu.send_reply_to_user(open_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
+
+
+async def _update_card(message_id: str, card: dict) -> bool:
+    return await feishu.update_message_card(message_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
 
 async def _notify_job_result(chat_id: str, text: str):
@@ -657,6 +672,12 @@ async def lifespan(app: FastAPI):
                        max_instances=1, coalesce=True)
     _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
     _scheduler.add_job(_scan_sources, "cron", hour=6, minute=30, id="source_scan")
+    # 温故知新 2b：确认后的资料吸收逐个执行；确认卡在免打扰时段过后补发
+    absorb.recover()
+    absorb.NOTIFY, absorb.UPDATE = _send_card_to_user, _update_card
+    _scheduler.add_job(absorb.run_next, "interval", seconds=20, id="absorb_runs", max_instances=1, coalesce=True)
+    _scheduler.add_job(absorb.push_requests, "interval", minutes=10, id="absorb_requests",
+                       max_instances=1, coalesce=True)
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
     startup_notice = None
@@ -899,6 +920,9 @@ async def _handle_card_callback(body: dict) -> dict:
         return await _answer_in_time(lambda: routing.handle_assign(value, actor), body.get("open_message_id", ""))
     if str(action).startswith("candidate_"):
         return await _answer_in_time(lambda: candidates.handle_card(value, actor), body.get("open_message_id", ""))
+    if str(action).startswith("absorb_"):
+        message_id = body.get("open_message_id", "")
+        return await _answer_in_time(lambda: absorb.handle_card(value, actor, message_id), message_id)
     refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
@@ -1491,6 +1515,8 @@ async def _handle_card_trigger(event: dict) -> dict:
             return await _answer_in_time(lambda: routing.handle_assign(value, actor), message_id)
         if str(action).startswith("candidate_"):
             return await _answer_in_time(lambda: candidates.handle_card(value, actor), message_id)
+        if str(action).startswith("absorb_"):
+            return await _answer_in_time(lambda: absorb.handle_card(value, actor, message_id), message_id)
         refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal
@@ -4078,8 +4104,8 @@ async def _cmd_inbox(inv: commands.Invocation):
     return await asyncio.to_thread(candidates.command, inv.user, inv.text)
 
 
-@commands.command("absorb", level=commands.STAFF, summary="查看待吸收的资料（私聊）", help=sources.HELP,
-                  subcommands=("scan", "skip", "unskip", "owner"), p2p_only=True)
+@commands.command("absorb", level=commands.STAFF, summary="查看和吸收项目资料（私聊）", help=sources.HELP,
+                  subcommands=("scan", "run", "skip", "unskip", "owner"), p2p_only=True)
 async def _cmd_absorb(inv: commands.Invocation):
     # 扫描读 NAS，放在线程里
     return await asyncio.to_thread(sources.command, inv.user, inv.text)

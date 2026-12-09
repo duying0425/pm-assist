@@ -803,6 +803,10 @@ def card_action_skipped_response() -> dict:
 # ── 结构化查询卡片 builder ────────────────────────────────────
 
 _PRIO_ICON = {"high": "🔴", "medium": "🟡", "low": "🟢"}
+_FIELD_LABELS = {"owner": "负责人", "priority": "优先级", "due_date": "截止", "status": "状态", "note": "追加进展"}
+_STATUS_LABELS = {"open": "未完成", "done": "已完成", "cancelled": "已取消", "active": "在用", "resolved": "已解决",
+                  "archived": "已归档", "high": "高", "medium": "中", "low": "低"}
+_PERSON_FIELD_LABELS = {"alias": "别名", "title": "职务", "parent": "所属"}
 _PRIO_ZH2 = {"high": "高", "medium": "中", "low": "低"}
 _TYPE_TAG = {
     "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
@@ -818,7 +822,9 @@ _SUGGESTION_SECTIONS = [
     ("other_fact",   "📋 知识 / 决策 / 信息"),
     ("todo",         "☐ 新增待办"),
     ("schedule",     "⏰ 定时任务"),
+    ("conflict",     "⚖️ 说法不一致"),
     ("update",       "✏️ 更新建议"),
+    ("person",       "👤 人员与组织"),
     ("merge",        "🔀 合并建议"),
     ("wash_action",  "⚙️ 清洗建议"),
 ]
@@ -832,12 +838,16 @@ _REVIEW_ACTION_LABELS = {
 
 def _suggestion_group(item: dict) -> str:
     kind = item.get("kind", "")
+    if item.get("conflict"):
+        return "conflict"
     if kind == "new_todo":
         return "todo"
     if kind == "new_schedule":
         return "schedule"
-    if kind in ("update_fact", "update_todo"):
+    if kind in ("update_fact", "update_todo", "supersede_fact"):
         return "update"
+    if kind in ("new_person", "update_person"):
+        return "person"
     if kind == "merge_fact":
         return "merge"
     if kind == "review_action":
@@ -905,16 +915,37 @@ def _suggestion_row_text(item: dict) -> str:
         prefix = "#T" if sub_kind == "todo" else "#"
         return f"**{label}** {prefix}{item.get('id', '')}{status_tag}\n{reason}"
 
+    if kind == "supersede_fact":
+        type_label = _TYPE_LABELS.get(item.get("type", ""), item.get("type", ""))
+        return (f"**替代 #{item.get('id', '')} {item.get('entity_title', '')}**{status_tag}\n"
+                f"→ [{type_label}] {item.get('title', '')}，原条目归档")
+
+    if kind == "new_person":
+        meta = "  ".join(filter(None, [
+            item.get("parent") and f"所属：{item['parent']}", item.get("title") and f"职务：{item['title']}",
+            item.get("aliases") and f"别名：{'、'.join(item['aliases'])}"]))
+        note = f"\n{item['parent_note']}" if item.get("parent_note") else ""
+        return f"**新增人员 {item.get('name', '')}**{status_tag}\n{meta or '未归属'}{note}"
+
+    if kind == "update_person":
+        label = _PERSON_FIELD_LABELS.get(item.get("field", ""), item.get("field", ""))
+        change = (f"+ {item.get('value', '')}" if item.get("field") == "alias"
+                  else f"{item.get('old_value', '—')} → {item.get('value', '')}")
+        return f"**{item.get('entity_title', '')}**{status_tag}\n{label}：{change}"
+
     # update_fact / update_todo
     prefix = "#T" if kind == "update_todo" else "#"
     entity_title = item.get("entity_title", "")
     field = item.get("field", "")
-    old_v = item.get("old_value", "—")
+    label = _FIELD_LABELS.get(field, field)
     new_v = item.get("value", "")
     reason = item.get("reason", "")[:30]
+    if field == "note":
+        return f"**{prefix}{item.get('id', '')} {entity_title}**{status_tag}\n{label}：{new_v}"
+    old_v = item.get("old_value", "—")
     return (
         f"**{prefix}{item.get('id', '')} {entity_title}**{status_tag}\n"
-        f"{field}：{old_v} → {new_v}  {reason}"
+        f"{label}：{_STATUS_LABELS.get(old_v, old_v)} → {_STATUS_LABELS.get(new_v, new_v)}  {reason}"
     )
 
 
@@ -1016,12 +1047,25 @@ def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
         meta.append(candidate["payload"]["reason"][:60])
     if any(meta):
         lines.append(" · ".join(filter(None, meta)))
+    conflict = candidate["payload"].get("conflict") or {}
+    if conflict.get("old"):
+        lines.append(f"原说法：{conflict['old'][:80]}" + (f"（依据：{conflict['basis'][:80]}）" if conflict.get("basis")
+                                                       else "（资料里没找到依据）"))
+    evidence = candidate["payload"].get("evidence") or {}
+    if evidence.get("ref"):
+        where = evidence["ref"] if len(evidence["ref"]) <= 40 else "…" + evidence["ref"][-39:]
+        date = f"（{evidence['date'][5:]}）" if evidence.get("date") else ""
+        quote = f"：「{evidence['quote'][:80]}」" if evidence.get("quote") else ""
+        lines.append(f"{'新说法' if conflict else '出处'}：{where}{date}{quote}")
+    if conflict.get("note"):
+        lines.append(f"核对意见：{conflict['note'][:100]}")
     similar = candidate["payload"].get("similar")
     if similar and candidate["status"] == "pending":
         lines.append(f"⚠️ {similar.get('note', '可能重复')}：{similar.get('ref', '')}")
     status = candidate["status"]
     if status == "approved":
-        prefix = {"todo": "待办 #T", "fact": "事项 #", "schedule": "定时任务 "}.get(candidate["target_type"], "#")
+        prefix = {"todo": "待办 #T", "fact": "事项 #", "schedule": "定时任务 ", "person": "人员 #"}.get(
+            candidate["target_type"], "#")
         lines.append(f"✅ 已入库：{prefix}{candidate.get('target_id') or ''}".rstrip())
     elif status == "ignored":
         lines.append("⏭ 已忽略")
@@ -1087,6 +1131,24 @@ def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
         elements.extend([{"tag": "hr"}, _md("\n".join(notes))])
     if buttons:
         elements.extend([{"tag": "hr"}, _button_row(buttons)])
+    return _card(elements, header=header, forward=False)
+
+
+_ABSORB_COLORS = {"待确认": "blue", "排队中": "wathet", "进行中": "wathet", "已完成": "green", "今天不吸收": "grey",
+                  "已过期": "grey", "失败": "red"}
+
+
+def build_absorb_card(project: str, status: str, body: str, *, run_id: int, actionable: bool) -> dict:
+    """资料吸收确认卡（温故知新 2b）：调模型前先给人看今天改动的资料和预计用量。按钮只带吸收编号。"""
+    elements = [_md(body)]
+    if actionable:
+        elements.extend([{"tag": "hr"}, _button_row([
+            {"tag": "button", "text": {"tag": "plain_text", "content": "开始吸收"}, "type": "primary",
+             "value": {"action": "absorb_start", "run": run_id}},
+            {"tag": "button", "text": {"tag": "plain_text", "content": "今天不吸收"}, "type": "default",
+             "value": {"action": "absorb_decline", "run": run_id}},
+        ])])
+    header = _header(f"📚 资料吸收 · {project}（{status}）", _ABSORB_COLORS.get(status, "blue"))
     return _card(elements, header=header, forward=False)
 
 

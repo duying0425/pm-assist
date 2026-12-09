@@ -36,8 +36,12 @@ SCAN_ENTRIES = settings.define(
     "source_scan_entries", group="资料与收件", label="资料扫描条目上限", kind="int", default=200000, minimum=1000,
     maximum=5000000, unit="条", description="一次扫描最多检查的文件和目录条数，超出同样算不完整。")
 
+RECENT_DAYS = settings.define(
+    "absorb_recent_days", group="资料吸收", label="首次建档天数", kind="int", default=30, minimum=1, maximum=3650,
+    unit="天", description="从没吸收过的资料，只自动吸收资料日期在最近这些天内的；更早的算历史资料，"
+                          "用 /absorb run 项目 目录 点名时才读。")
+
 FILE = "file"
-FIRST_BUILD_DAYS = 30           # 首次建档只吸收资料日期在最近 30 天内的
 SEGMENT_CHARS = 3000            # 一段的上限；长章节和 txt 按内容切分，局部改动只影响附近一两段
 _SEGMENT_MIN = 500
 _BATCH = 200                    # 每个写事务登记的文件数（NAS 上每次提交都要落盘）
@@ -265,6 +269,12 @@ def pending_chars(item: dict) -> int:
     return sum(n for sha, n in item["segments"] if sha not in absorbed)
 
 
+def is_historic(item: dict, today: date) -> bool:
+    """首次建档不自动吸收的旧资料：一段都没吸收过，资料日期在最近 absorb_recent_days 天之前。"""
+    cutoff = (today - timedelta(days=RECENT_DAYS.get())).isoformat()
+    return not item["absorbed_segments"] and bool(item["source_date"]) and item["source_date"] < cutoff
+
+
 def _wan(chars: int) -> str:
     return f"{chars / 10000:.1f} 万字" if chars >= 10000 else f"{chars} 字"
 
@@ -281,11 +291,9 @@ def project_status(project: str, *, today: date | None = None, limit: int = 10) 
     for item in items:
         by_status.setdefault(item["status"], []).append(item)
     waiting = [(item, chars) for item in by_status.get("active", []) if (chars := pending_chars(item))]
-    cutoff = (today - timedelta(days=FIRST_BUILD_DAYS)).isoformat()
     old, recent = [], []
     for item, chars in waiting:
-        historic = not item["absorbed_hash"] and item["source_date"] and item["source_date"] < cutoff
-        (old if historic else recent).append((item, chars))
+        (old if is_historic(item, today) else recent).append((item, chars))
     scans = db.list_source_scans(project, _stamp(_now() - timedelta(days=7)))
     owner_id = project_owner(project)
     owner = db.get_user(owner_id) if owner_id else None
@@ -293,12 +301,12 @@ def project_status(project: str, *, today: date | None = None, limit: int = 10) 
     head = f"**{project}** · 资料作者：{(owner or {}).get('name') or '未指定'}"
     head += (f" · 上次扫描 {_local(last['finished_at'])}" + ("" if last["complete"] else f"（未扫完：{last['note']}）")
              if last else " · 还没有扫描过")
-    new = sum(1 for i, _ in recent if not i["absorbed_hash"])
+    new = sum(1 for i, _ in recent if not i["absorbed_segments"])
     lines = [head, f"登记 {len(items)} 份 md/txt；待吸收 {len(recent)} 份，约 {_wan(sum(n for _, n in recent))}"
                    f"（新增 {new}、改过 {len(recent) - new}）"]
     if old:
-        lines.append(f"另有 {len(old)} 份资料日期在 {FIRST_BUILD_DAYS} 天前（约 {_wan(sum(n for _, n in old))}），"
-                     "首次建档不吸收，需要时可点名吸收。")
+        lines.append(f"另有 {len(old)} 份资料日期在 {RECENT_DAYS.get()} 天前（约 {_wan(sum(n for _, n in old))}），"
+                     "首次建档不吸收，需要时用 /absorb run 项目 目录 点名吸收。")
     extra = [f"{label} {len(by_status[key])}" for key, label in (
         ("deleted", "已删除"), ("skipped", "不吸收"), ("excluded", "已排除"), ("error", "读取失败")) if by_status.get(key)]
     if extra:
@@ -315,7 +323,7 @@ def project_status(project: str, *, today: date | None = None, limit: int = 10) 
         lines.append(f"待吸收（最近 {min(limit, len(recent))} 份）：")
         recent.sort(key=lambda pair: (pair[0]["source_date"], pair[0]["changed_at"]), reverse=True)
         for item, chars in recent[:limit]:
-            state = "新增" if not item["absorbed_hash"] else "改过"
+            state = "新增" if not item["absorbed_segments"] else "改过"
             lines.append(f"- {item['ref']} · {item['source_date'][5:]} · 约 {_wan(chars)} · {state}")
     return "\n".join(lines)
 
@@ -328,15 +336,17 @@ def project_owner(project: str) -> str:
 
 HELP = (
     "**资料吸收（温故知新）**\n\n"
-    "- `/absorb` 查看本人项目工作区里待吸收的资料（新增或改过的 md/txt）\n"
+    "- `/absorb` 查看本人项目工作区里待吸收的资料（新增或改过的 md/txt）、今日 AI 用量余量和台账缺口\n"
     "- `/absorb scan [项目]` 立即扫描一次（每天 06:30 自动扫描）\n"
+    "- `/absorb run 项目 [目录或文件]` 发确认卡，点「开始吸收」后让 AI 读改动的资料、对照台账提出待审建议；"
+    "点名目录时连历史资料一起读\n"
     "- `/absorb skip|unskip 项目 模式` 让某些目录或文件不被吸收（对话里仍可读），只发 `/absorb skip 项目` 查看清单\n"
     "- `/absorb owner 项目 姓名|-` 管理员设置资料作者（资料里的「我」按此人理解）"
 )
 
 
-def command(user: dict, text: str) -> str:
-    """/absorb 系列。同步执行（扫描会读 NAS），调用方放在线程里。"""
+def command(user: dict, text: str) -> str | dict:
+    """/absorb 系列。同步执行（扫描会读 NAS），调用方放在线程里。/absorb run 返回确认卡。"""
     if not access.is_active_staff(user):
         return "此命令仅限项目经理PM和管理员使用。"
     parts = text.split(maxsplit=3)
@@ -346,6 +356,10 @@ def command(user: dict, text: str) -> str:
             return _status(user)
         if sub == "scan":
             return _scan_command(user, parts[2] if len(parts) > 2 else user.get("project") or "")
+        if sub == "run":
+            import absorb
+            return absorb.command_run(user, parts[2] if len(parts) > 2 else user.get("project") or "",
+                                      parts[3] if len(parts) > 3 else "")
         if sub in ("skip", "unskip") and len(parts) >= 3:
             return workspace.set_absorb_skips(user, parts[2], sub if len(parts) > 3 else "show",
                                               parts[3] if len(parts) > 3 else "")
@@ -375,7 +389,8 @@ def _status(user: dict) -> str:
         elif not binding["model_read"]:
             blocks.append(f"**{name}** · 未开启模型读取，不扫描")
         else:
-            blocks.append(project_status(name))
+            import absorb
+            blocks.append("\n".join([project_status(name), *absorb.status_lines(name)]))
     return "\n\n".join(blocks)
 
 

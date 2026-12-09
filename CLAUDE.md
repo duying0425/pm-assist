@@ -88,7 +88,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.4`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.5`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -120,6 +120,7 @@ pm-assist/
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
 ├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
+├── absorb.py        # 温故知新 2b 知新：吸收前确认卡、带着记忆读改动段落、旧不盖新、冲突回源、台账缺口、用量上限
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
 ├── skills/          # 按需加载的工作方法（Markdown）
@@ -191,6 +192,7 @@ owner       TEXT
 due_date    TEXT
 project     TEXT    -- 默认 yadi
 source      TEXT    -- seed|manual|ai
+last_verified_at TEXT -- 被资料印证的时间（2b，UTC；印证不改 updated_at）
 created_at / updated_at
 ```
 
@@ -221,6 +223,7 @@ project         TEXT    -- 默认 yadi
 source_fact_id  INTEGER -- 来自哪个 risk/issue/blocker（FK facts.id，可为空）
 plan_id         INTEGER -- 挂到哪个里程碑（FK facts.id type=milestone，可为空）
 source          TEXT    -- manual | ai
+last_verified_at TEXT    -- 被资料印证的时间（2b，UTC；印证不改 updated_at）
 created_at / updated_at
 ```
 
@@ -278,7 +281,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
-**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。v1.9.4 起每个键都由读它的模块用 `settings.define` 声明（共 25 项，以注册表为准，见「运行参数注册表」），后台「配置」页全部可改。
+**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。v1.9.4 起每个键都由读它的模块用 `settings.define` 声明（1.9.5 加「资料吸收」组 9 项后共 34 项，以注册表为准，见「运行参数注册表」），后台「配置」页全部可改。
 
 **setting_changes**（v1.9.4）：`id / key / old_value / new_value / actor(open_id，飞书命令或系统写入为空) / created_at(UTC)`，运行参数的修改记录；`old_value` / `new_value` 为 NULL 表示当时库里没有这一行，即默认值。由 `db.set_setting` / `db.delete_setting` 在同一事务里写，只追加。
 
@@ -289,6 +292,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **source_items**（温故知新资料登记，规格见 `docs/项目自动化/温故知新.md` 第 10 节）：`id / project / kind(file，以后 meeting|intake|chat 共用) / ref(工作区相对路径) / author(open_id) / size / mtime / hash(sha256) / segments(JSON [[指纹12位, 有效字数], …]) / source_date(资料日期) / status(active|deleted|excluded|skipped|error) / error / absorbed_hash / absorbed_segments / absorbed_at / extractor_version / first_seen_at / changed_at / scanned_at`，时间列 UTC。`(project, kind, ref)` 唯一。待吸收 = `status=active` 且有段落指纹不在 `absorbed_segments` 中，没有单独状态；`absorbed_*` 由 2b 吸收后写入。
 
 **source_scans**：`id / project / started_at / finished_at / seen / added / changed / removed / changed_chars / complete / note / triggered_by(schedule 或 open_id)`，每次扫描一行，`/absorb` 用它统计最近 7 天每天的改动量。设置项：`source_scan_seconds`（默认 120）、`source_scan_entries`（默认 200000），超出时本次不完整，不标删除。
+
+**absorb_runs**（温故知新 2b 资料吸收，规格见 `docs/项目自动化/温故知新.md` 10.5–10.9）：`id / project / status(pending|queued|running|done|declined|expired|failed) / refs(JSON 计划的文件) / planned_files / planned_chars / include_history / requested_by(/absorb run 的人) / decided_by / message_id(确认卡，完成后原地更新) / day(北京时间，额度按它累计) / pushed_at / decided_at / started_at / finished_at / calls / chars / prompt_tokens / completion_tokens / files_done / deferred / proposed / confirmed / conflicts / dropped / error / created_at`，时间列 UTC。每次吸收一行；今日用量 = 当天各行 `calls`、`chars` 之和，每次模型调用后立即写入。设置项（后台「资料吸收」组）：`absorb_mode`（confirm 默认 | auto | off）、`absorb_settle_hours`（2）、`absorb_batch_chars`（20000）、`absorb_daily_calls`（10）、`absorb_daily_chars`（200000）、`absorb_memory_chars`（12000）、`absorb_max_tokens`（8000）、`absorb_timeout`（180）、`absorb_recent_days`（30，首次建档天数，声明在 `sources.py`）。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -371,6 +376,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **待审队列**：`ledger.from_proposal(item, project)` 校验并返回 `Change`，`ledger.apply(change, project, actor, conn)` 在调用方事务里写入；新增目标类型只 `ledger.register(Target(...))`。`candidates.submit` 把一轮对话的建议作为一个批次入队并返回卡片；`candidates.register_collector(origin, fn)` 注册后台来源（目前 `meetings.action_candidates`），`collect_and_push` 每 10 分钟运行；`candidates.review` 在一个写事务内重新校验、写入并记录结果，重复点击只写一次；`expire` 每天 03:10 运行。
 
 **资料登记（温故知新 2a）**：`sources.scan(project)` 走 `workspace.service_scope`（已绑定且开启模型读取）和 `workspace.walk_files`，只登记有读取器的文件（`sources.register_reader(扩展名, fn)`，目前 `.md`/`.markdown` 按标题切节、`.txt` 按内容切段，每段不超过 3000 字）。大小和修改时间都没变就不读；读了以后按段落指纹比对，指纹忽略空白、标点、符号和大小写，只改排版不算改动；新增或改动字数只算指纹变了的段落。扫描不完整（超时或条目上限）时不标删除；新加的排除规则命中已登记的文件标为 `excluded`；`absorb_skips` 命中标为 `skipped`；读不了（超过 `TEXT_BYTES`、解码失败）标为 `error`，文件再变才重读。写库每 200 个文件一个事务。`scan_all` 每天北京时间 06:30 在线程里运行（`main._scan_sources`），`/absorb` 命令也在线程里执行。资料日期 `material_date`：路径中的日期（含文件名，如 `周报/1126.md`）优先，其次正文前 500 字中的日期，最后用修改时间。
+
+**资料吸收（温故知新 2b）**：形状固定，在 `absorb.py` 里编排，不进对话工具循环。06:30 扫描后 `absorb.plan_all` 为有待吸收资料（`pending_items`：有新指纹、已静置、不是从没读过的 30 天前历史资料）的项目建一行 `absorb_runs`；`confirm` 模式下 `push_requests`（每 10 分钟，避开免打扰时段）把确认卡私聊发给项目 PM 和管理员，`absorb.handle_card` 处理「开始吸收」「今天不吸收」（`access.can_manage_absorb`，经 `main._answer_in_time`）。`absorb.run_next` 每 20 秒取一个排队的执行（`execute`）：`_load` 重读文件、只取未读段落，`_pack` 按约 `absorb_batch_chars` 字打包并受当日额度限制，每批 `memory_context` 挑相关记忆（待办、事项、待审建议、人员、组织、缺口标记），`call_model`（OpenRouter 兼容，温度 0，JSON）后 `judge` 做旧不盖新、印证、过期行动项和冲突分拣，`candidates.queue(project, "file", proposals)` 入队（模型输出也经 `ledger.from_proposal`），印证调 `db.mark_verified`，读过的段落 `_save_absorbed` 写回 `source_items`。冲突 `resolve_conflicts` 先 `workspace.grep` 找旧说法依据，分不出先后的合成一次调用核对。完成后结果卡原地更新，点「开始吸收」的人立即收到这批待审建议（`candidates.send_to`）。重启时 `absorb.recover` 把进行中的标为失败。`/absorb run 项目 [目录或文件]` 不等静置，点名目录时连历史资料一起读。
 
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 
@@ -485,6 +492,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /absorb scan [项目]               立即扫描（默认当前项目；每天 06:30 自动扫描）
 /absorb skip|unskip 项目 [模式]   不吸收清单（只写项目名时查看）；管理员或该项目的 PM
 /absorb owner 项目 姓名|-         管理员设置资料作者（- 恢复默认）
+/absorb run 项目 [目录或文件]     立即生成资料吸收确认卡（不等静置；点名目录时连 30 天前的历史资料一起读）
 
 # 项目工作区（私聊）
 /workspace ls|find|read|status|fields|todo 项目 ...
@@ -625,6 +633,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目和忽略（模型判断不属于该项目或与工作无关的资料也转到这里）；上传人不可用时发全部管理员 |
 | 20 | 待审建议（温故知新统一审核卡） | `build_candidates_card(items, remaining)` | 对话建议（答复后立即发到原会话）、会议行动项（按节奏私聊推送给项目 PM 和绑定该项目的管理员）、`/inbox`；按钮 `candidate_approve` / `candidate_ignore` / `candidate_approve_all` / `candidate_ignore_all` / `candidate_more`，只带候选编号，状态从 `candidates` 表读，点击时按当前权限校验 |
 | 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
+| 21 | 资料吸收确认（温故知新 2b） | `build_absorb_card(project, status, body, run_id=, actionable=)`，内容由 `absorb.card(run)` 生成 | 每天扫描后发项目 PM 和管理员（`absorb_mode=confirm`），或 `/absorb run`；列改动的资料、待读字数、预计调用次数、今日余量和台账缺口；按钮 `absorb_start` / `absorb_decline` 只带 `run` 编号；完成后原地更新为结果 |
 
 **卡片交互 action 汇总**：
 
@@ -644,6 +653,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_fact_detail` | 原地更新为卡片7 |
 | `clarify_option` | 原地占位 + 异步 `_clarify_and_respond` |
 | `agent_continue` / `agent_decline` | `value` 带 `continuation_id`。提问人同意后卡片回执，后台续跑并在原会话发送新消息。拒绝后原卡更新为已结束。越权、过期、重复点击只回 toast |
+| `absorb_start` / `absorb_decline` | `value` 带 `run`。项目 PM 或管理员可点，额度用完不排队；开始后排队执行，完成后原卡更新为结果、点击人立即收到待审建议；过期、已处理只回 toast 并显示当前状态 |
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2、20 分组**（`feishu._SUGGESTION_SECTIONS`，kind/type 决定所在分组，无内容的组不显示）：
@@ -652,7 +662,10 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 📋 知识/决策/信息：`kind=new_fact`，其余 type
 - ☐ 新增待办：`kind=new_todo`（还不是待办，入库后才有 #T 编号；会议行动项也在这组，来源行写「会议行动项，来自 M12《标题》（日期）」）
 - ⏰ 定时任务：`kind=new_schedule`（确认后写入 `agent_schedules`）
-- ✏️ 更新建议：`kind∈{update_fact,update_todo}`
+- ⚖️ 说法不一致：带 `conflict` 的建议（2b 冲突回源），并列原说法、依据、新说法、出处和核对意见
+- ✏️ 更新建议：`kind∈{update_fact,update_todo,supersede_fact}`（`field=note` 为追加进展）
+- 👤 人员与组织：`kind∈{new_person,update_person}`，只有管理员审，只推给管理员
+- 2b 资料吸收来的建议每条带出处（路径、资料日期、原文摘录）
 
 ## 界面用词（2026-12-08 定）
 
@@ -665,6 +678,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 待办 | 已入库的台账待办，带 #T 编号，`/todo list` 查看 | `todos` 表 |
 | 行动项 | 会议纪要里的一条分工。先作为待审建议送审，入库后成为待办，并回填 `meeting_items.todo_id` | `meeting_items(kind=action)` |
 | 洗盘建议 | 洗盘报告的合并/清洗建议，暂不进收件箱（第 4 阶段并入待审建议） | `pending_commands` 等，卡片2、5、6 |
+| 资料吸收 | 让 AI 读工作区里新增或改过的资料，提出待审建议。读之前先发确认卡，点「开始吸收」才调模型 | `absorb.py`、`absorb_runs`，卡片21 |
 
 - 待审建议里的新待办叫「新增待办」或「新增待办的建议」，不单独叫「待办」；「候选」只在代码和设计文档里用，界面上不出现。
 - 待审建议卡的动作统一为「入库」「忽略」；入库后行尾写「已入库：待办 #T12」「已入库：事项 #12」「已入库：定时任务 3」。
@@ -694,7 +708,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.9.4，镜像 `pm-assist:1.9.4-b8d6391`（2026-12-09 20:55 切换，发布目录 `releases/settings-registry-b8d6391`，上一版 `1.9.3-5b2f4b8`）**；以飞书 `/version` 为准。本版新增运行参数注册表（`settings.py`，见「运行参数注册表」）：后台「配置」页列出全部 25 项运行参数，带类型、范围、单位、默认值和恢复默认，修改记在新表 `setting_changes`；后台设置接口只给库里仍是 active 的 super_admin；`main.py` 的洗盘模式、历史条数、轨迹保留天数也改走注册表。发布检查 249 项测试在 Linux 通过，并在线上库副本上跑了两遍 `init_db`、用注册表读出全部线上设置（只有 `todo_open_limit=50`、`nightly_review_mode=report_only` 改过，无无效值）；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261209T125554Z-pre-settings-registry-z7trz8ux`。本版 `ship.py` 起迁移演练会先设占位的 FEISHU_*/OPENROUTER 环境变量，才能导入 `ai_client`。后台配置页现场效果待验证。
+- **线上版本：v1.9.5，镜像 `pm-assist:1.9.5-ab77da8`（2026-12-09 22:31 切换，发布目录 `releases/absorb-2b-ab77da8`，上一版 `1.9.4-b8d6391`）**；以飞书 `/version` 为准。本版新增温故知新 2b 资料吸收（`absorb.py`，见「资料吸收（温故知新 2b）」）：每天 06:30 扫描后给有改动资料的项目发「📚 资料吸收」确认卡，点「开始吸收」才调模型，结果进待审建议；新表 `absorb_runs`，facts/todos 加 `last_verified_at`，后台「资料吸收」组 9 项设置，`/absorb run`。发布检查 266 项测试在 Linux 通过，线上库副本迁移两遍正常；上线后 `live.py`、公网 `/api/ingest` 和 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261209T143124Z-pre-absorb-2b-ij1cuea5`。上线时 719 待读 221 份约 68 万字（约 35 次调用，按默认上限约 4 天）、本田 6 份约 5.3 万字。确认卡、提取质量（准确率 ≥70%、召回 ≥60%）待现场验证。本版起上传发布包改用 `cat 包 | ssh nas-cf 'cat > …'` 并核对 md5（`< 包` 重定向曾传成空文件）。
+- 上一版 `1.9.4-b8d6391`（2026-12-09 20:55 切换，发布目录 `releases/settings-registry-b8d6391`，上一版 `1.9.3-5b2f4b8`）：本版新增运行参数注册表（`settings.py`，见「运行参数注册表」）：后台「配置」页列出全部 25 项运行参数，带类型、范围、单位、默认值和恢复默认，修改记在新表 `setting_changes`；后台设置接口只给库里仍是 active 的 super_admin；`main.py` 的洗盘模式、历史条数、轨迹保留天数也改走注册表。发布检查 249 项测试在 Linux 通过，并在线上库副本上跑了两遍 `init_db`、用注册表读出全部线上设置（只有 `todo_open_limit=50`、`nightly_review_mode=report_only` 改过，无无效值）；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261209T125554Z-pre-settings-registry-z7trz8ux`。本版 `ship.py` 起迁移演练会先设占位的 FEISHU_*/OPENROUTER 环境变量，才能导入 `ai_client`。后台配置页现场效果待验证。
 - 上一版 `1.9.3-5b2f4b8`（2026-12-09 20:00，发布目录 `releases/slash-commands-5b2f4b8`，上一版 `1.9.2-cc14173`）：本版新增斜杠命令注册表（`commands.py`）：每个命令在 `main.py` 的「命令表」区块登记一次，分发、权限与私聊提示、`/help`（含快捷菜单）、打错命令和子命令时的建议都读这张表；像命令的消息不再交给 AI（贴 NAS 路径除外），修复 `/todos` 被当成 `/todo` 新建待办、`/statusx` 被当成 `/status`；新增 `/help 命令名` 和 `/命令 help`。发布检查 239 项测试在 Linux 通过，并在线上库副本上跑了两遍 `init_db`；上线后 `live.py` 和公网 `/api/ingest` 均通过，切换前备份 `backups/20261209T120019Z-pre-slash-commands-8g2n46zq`。飞书现场效果待验证。
 - 上一版 `1.9.2-cc14173`（2026-12-09 18:09，发布目录 `releases/org-tree-cc14173`，上一版 `1.9.1-31b479c`）：组织结构改为一棵树：单位 → 部门（可多层）→ 人员，人员加上级 `manager_id`（可跨部门），`/admin org` 新增 `show` / `move` / `rename` / `remove` / `manager` / `title` 且 `list` 完整多层缩进，`query_people` 返回单位、部门、上级、下属；`init_db` 加 `manager_id` 列并把 `client_org` 并入单位。发布检查 216 项测试在 Linux 通过，并在线上库副本上演练了迁移（`ship.py check` 的 `migrate_dry_run`，以本版为模板）；上线后 `live.py` 和公网 `/api/ingest` 均通过。线上 12 名人员都还未归属、未设上级，需用 `/admin org move` / `manager` 补。
 - 上一补丁 `1.9.1-31b479c`（2026-12-08 18:07，发布目录 `releases/wording-31b479c`，上一版 `1.9.1-5cf4e26`）：只改文案：统一「待审建议」「收件箱」「待办」「行动项」的叫法（用词表见「界面用词」），待审建议卡分组改为「新增待办」，洗盘卡改称洗盘建议。发布检查 210 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。本版起 `ship.py` 按 work 根目录检查挂载。
@@ -731,7 +746,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（2026-12-09 用户要求提前，管理员专用，不等权限修复）、后台权限按项目收口、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
-- [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料 → 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
+- [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`
 - [ ] 聊天记录接入（采集端给每条消息编位置索引，按 `pm-chat/1` 上传到历史对话库；微信先由 PC 小上传器直接上传（2026-12-03 确定）：A pm-assist 历史对话库 → B PC 小上传器 → C 事项进候选池；飞书群上传等出现项目群再做），需求见 `docs/项目自动化/聊天记录接入.md`
