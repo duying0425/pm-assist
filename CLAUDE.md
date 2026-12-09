@@ -88,7 +88,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.5`，未发布），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.5`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -708,7 +708,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.9.4，镜像 `pm-assist:1.9.4-b8d6391`（2026-12-09 20:55 切换，发布目录 `releases/settings-registry-b8d6391`，上一版 `1.9.3-5b2f4b8`）**；以飞书 `/version` 为准。本版新增运行参数注册表（`settings.py`，见「运行参数注册表」）：后台「配置」页列出全部 25 项运行参数，带类型、范围、单位、默认值和恢复默认，修改记在新表 `setting_changes`；后台设置接口只给库里仍是 active 的 super_admin；`main.py` 的洗盘模式、历史条数、轨迹保留天数也改走注册表。发布检查 249 项测试在 Linux 通过，并在线上库副本上跑了两遍 `init_db`、用注册表读出全部线上设置（只有 `todo_open_limit=50`、`nightly_review_mode=report_only` 改过，无无效值）；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261209T125554Z-pre-settings-registry-z7trz8ux`。本版 `ship.py` 起迁移演练会先设占位的 FEISHU_*/OPENROUTER 环境变量，才能导入 `ai_client`。后台配置页现场效果待验证。
+- **线上版本：v1.9.5，镜像 `pm-assist:1.9.5-ab77da8`（2026-12-09 22:31 切换，发布目录 `releases/absorb-2b-ab77da8`，上一版 `1.9.4-b8d6391`）**；以飞书 `/version` 为准。本版新增温故知新 2b 资料吸收（`absorb.py`，见「资料吸收（温故知新 2b）」）：每天 06:30 扫描后给有改动资料的项目发「📚 资料吸收」确认卡，点「开始吸收」才调模型，结果进待审建议；新表 `absorb_runs`，facts/todos 加 `last_verified_at`，后台「资料吸收」组 9 项设置，`/absorb run`。发布检查 266 项测试在 Linux 通过，线上库副本迁移两遍正常；上线后 `live.py`、公网 `/api/ingest` 和 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261209T143124Z-pre-absorb-2b-ij1cuea5`。上线时 719 待读 221 份约 68 万字（约 35 次调用，按默认上限约 4 天）、本田 6 份约 5.3 万字。确认卡、提取质量（准确率 ≥70%、召回 ≥60%）待现场验证。本版起上传发布包改用 `cat 包 | ssh nas-cf 'cat > …'` 并核对 md5（`< 包` 重定向曾传成空文件）。
+- 上一版 `1.9.4-b8d6391`（2026-12-09 20:55 切换，发布目录 `releases/settings-registry-b8d6391`，上一版 `1.9.3-5b2f4b8`）：本版新增运行参数注册表（`settings.py`，见「运行参数注册表」）：后台「配置」页列出全部 25 项运行参数，带类型、范围、单位、默认值和恢复默认，修改记在新表 `setting_changes`；后台设置接口只给库里仍是 active 的 super_admin；`main.py` 的洗盘模式、历史条数、轨迹保留天数也改走注册表。发布检查 249 项测试在 Linux 通过，并在线上库副本上跑了两遍 `init_db`、用注册表读出全部线上设置（只有 `todo_open_limit=50`、`nightly_review_mode=report_only` 改过，无无效值）；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261209T125554Z-pre-settings-registry-z7trz8ux`。本版 `ship.py` 起迁移演练会先设占位的 FEISHU_*/OPENROUTER 环境变量，才能导入 `ai_client`。后台配置页现场效果待验证。
 - 上一版 `1.9.3-5b2f4b8`（2026-12-09 20:00，发布目录 `releases/slash-commands-5b2f4b8`，上一版 `1.9.2-cc14173`）：本版新增斜杠命令注册表（`commands.py`）：每个命令在 `main.py` 的「命令表」区块登记一次，分发、权限与私聊提示、`/help`（含快捷菜单）、打错命令和子命令时的建议都读这张表；像命令的消息不再交给 AI（贴 NAS 路径除外），修复 `/todos` 被当成 `/todo` 新建待办、`/statusx` 被当成 `/status`；新增 `/help 命令名` 和 `/命令 help`。发布检查 239 项测试在 Linux 通过，并在线上库副本上跑了两遍 `init_db`；上线后 `live.py` 和公网 `/api/ingest` 均通过，切换前备份 `backups/20261209T120019Z-pre-slash-commands-8g2n46zq`。飞书现场效果待验证。
 - 上一版 `1.9.2-cc14173`（2026-12-09 18:09，发布目录 `releases/org-tree-cc14173`，上一版 `1.9.1-31b479c`）：组织结构改为一棵树：单位 → 部门（可多层）→ 人员，人员加上级 `manager_id`（可跨部门），`/admin org` 新增 `show` / `move` / `rename` / `remove` / `manager` / `title` 且 `list` 完整多层缩进，`query_people` 返回单位、部门、上级、下属；`init_db` 加 `manager_id` 列并把 `client_org` 并入单位。发布检查 216 项测试在 Linux 通过，并在线上库副本上演练了迁移（`ship.py check` 的 `migrate_dry_run`，以本版为模板）；上线后 `live.py` 和公网 `/api/ingest` 均通过。线上 12 名人员都还未归属、未设上级，需用 `/admin org move` / `manager` 补。
 - 上一补丁 `1.9.1-31b479c`（2026-12-08 18:07，发布目录 `releases/wording-31b479c`，上一版 `1.9.1-5cf4e26`）：只改文案：统一「待审建议」「收件箱」「待办」「行动项」的叫法（用词表见「界面用词」），待审建议卡分组改为「新增待办」，洗盘卡改称洗盘建议。发布检查 210 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过。本版起 `ship.py` 按 work 根目录检查挂载。
@@ -745,7 +746,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（2026-12-09 用户要求提前，管理员专用，不等权限修复）、后台权限按项目收口、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
-- [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，1.9.5 开发完成待发布）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
+- [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`
 - [ ] 聊天记录接入（采集端给每条消息编位置索引，按 `pm-chat/1` 上传到历史对话库；微信先由 PC 小上传器直接上传（2026-12-03 确定）：A pm-assist 历史对话库 → B PC 小上传器 → C 事项进候选池；飞书群上传等出现项目群再做），需求见 `docs/项目自动化/聊天记录接入.md`
