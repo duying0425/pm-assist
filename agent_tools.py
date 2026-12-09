@@ -447,9 +447,10 @@ def read_meeting(args, ctx):
 
 
 @tool("query_people",
-      "查询系统注册用户、人员别名和所属团队，以及公司组织、团队、客户和项目相关方。"
-      "可用姓名、别名或团队查询。私聊默认查本人项目，群聊按本群绑定项目查询，公司组织结构通用。",
-      {"name": {"type": "string", "description": "姓名或别名"}, "team": {"type": "string"},
+      "查询系统注册用户、人员别名、所属单位和部门、职务、上级和直接下属，以及单位、部门、团队、客户和项目相关方。"
+      "可用姓名、别名查人，或用单位、部门、团队名查其下所有人。私聊默认查本人项目，群聊按本群绑定项目查询，公司组织结构通用。",
+      {"name": {"type": "string", "description": "姓名或别名"},
+       "team": {"type": "string", "description": "单位、部门或团队名"},
        "project": {"type": "string", "description": "项目名"},
        "limit": {"type": "integer", "description": "人员、团队和组织合计，默认 30，最多 100"}},
       offer=_people_offer)

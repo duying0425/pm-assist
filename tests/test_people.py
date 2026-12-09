@@ -18,7 +18,7 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
         db.add_org_unit("person", "李四", feishu_id="member", parent_id=role,
                         attributes={"aliases": ["老李"], "domain": "样品"})
         db.add_org_unit("person", "目录独立人员", parent_id=team)
-        db.add_org_unit("client_org", "公司目录客户")
+        db.add_org_unit("company", "公司目录客户")
         db.add_fact("team", "719 项目某团队", "联系人李四", project="719")
         db.add_fact("client", "他项目客户", "联系人李四", project="other")
         db.add_fact("risk", "无关风险", "联系人李四", project="719")
@@ -97,4 +97,119 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("样品", attrs["domain"])
         self.assertIn("已清空", main._handle_admin("/admin org alias 李四"))
         self.assertEqual({"李四"}, people.names_for("李四"))
-        self.assertIn("/admin org add person 新人", main._handle_admin("/admin org alias 新人 小新"))
+        self.assertIn("/admin org add 人员 新人", main._handle_admin("/admin org alias 新人 小新"))
+
+
+class OrgTreeTests(unittest.IsolatedAsyncioTestCase):
+    """单位 → 部门（多层）→ 人员，加跨部门的上级；全部经 /admin org 维护。"""
+
+    def setUp(self):
+        setup_world(self)
+        ensure_registered()
+
+    def org(self, args):
+        return main._handle_admin("/admin org " + args)
+
+    def node(self, name):
+        return next(row for row in db.list_org_units() if row["name"] == name)
+
+    def build(self):
+        for args in ("add 单位 本田", "add 部门 采购部 本田", "add 部门 采购一科 采购部", "add 人员 张三 采购一科",
+                     "add 单位 我方公司", "add 部门 项目部 我方公司", "add 人员 赵工 我方公司"):
+            self.assertIn("✓", self.org(args))
+        db.upsert_person("ou_wang", "王五")  # cached from a Feishu mention, not placed yet
+
+    def test_migration_adds_manager_and_folds_client_orgs_into_units(self):
+        db.init_db()
+        with db.get_conn() as conn:
+            conn.execute("ALTER TABLE org_units DROP COLUMN manager_id")
+            conn.execute("INSERT INTO org_units(type, name) VALUES('client_org', '老客户')")
+        db.init_db()
+        self.assertEqual("company", self.node("老客户")["type"])
+        self.assertIsNone(self.node("老客户")["manager_id"])
+        self.assertIn("**老客户**（单位）", self.org("list"))
+
+    def test_tree_lists_every_level_and_keeps_unplaced_people_apart(self):
+        self.build()
+        self.assertIn("✓ 已把未归属的「王五」", self.org("add 人员 王五 采购部"))
+        self.assertEqual(1, sum(row["name"] == "王五" for row in db.list_org_units()))
+        db.upsert_person("ou_new", "新同事")
+        tree = self.org("list")
+        ids = {name: self.node(name)["id"] for name in ("本田", "采购部", "采购一科", "张三", "王五", "新同事")}
+        for line in ("**本田**（单位）#{本田}", "　**采购部**（部门）#{采购部}", "　　**采购一科**（部门）#{采购一科}",
+                     "　　　张三 #{张三}", "　　王五 #{王五}", "　赵工 #"):
+            self.assertIn(line.format(**ids), tree)
+        self.assertIn("**未归属**（1）：新同事 #{}".format(ids["新同事"]), tree)
+        self.assertNotIn("我方公司", self.org("list 本田"))
+        people = self.org("list 人员")
+        self.assertIn("张三 #{}　本田 / 采购部 / 采购一科".format(ids["张三"]), people)
+        self.assertIn("新同事 #{}　未归属".format(ids["新同事"]), people)
+        self.assertIn("「本田 / 采购部」下已有部门「采购一科」", self.org("add 部门 采购一科 采购部"))
+        self.assertIn("没有「科室」这种类型", self.org("add 科室 质量科 本田"))
+
+    def test_manager_crosses_branches_and_refuses_loops(self):
+        self.build()
+        self.org("add 人员 王五 采购部")
+        self.assertIn("✓ 张三 的上级设为 王五", self.org("manager 张三 王五"))
+        self.assertIn("✓ 王五 的上级设为 赵工", self.org("manager 王五 赵工"))
+        self.assertIn("不能再设为其上级", self.org("manager 赵工 张三"))
+        self.assertIn("不能把自己设为上级", self.org("manager 张三 张三"))
+        self.assertIn("没有人员「采购部」", self.org("manager 张三 采购部"))
+        self.assertIn("　　　张三 #{}　上级 王五".format(self.node("张三")["id"]), self.org("list"))
+        show = self.org("show 王五")
+        self.assertIn("所属：本田 / 采购部", show)
+        self.assertIn("上级：赵工", show)
+        self.assertIn("下属：张三", show)
+        self.assertIn("✓ 已清空 王五 的上级", self.org("manager 王五 -"))
+        self.assertIn("上级：未设置", self.org("show 王五"))
+
+    def test_move_rename_title_and_remove(self):
+        self.build()
+        self.org("add 人员 王五 采购部")
+        self.org("manager 张三 王五")
+        self.assertIn("不能把它挂到自己的下级", self.org("move 采购部 采购一科"))
+        self.assertIn("不能挂在人员下面", self.org("move 采购一科 张三"))
+        self.assertIn("已移到 本田", self.org("move 采购一科 本田"))
+        self.assertIn("所属：本田 / 采购一科", self.org("show 张三"))
+        self.assertIn("已移到 顶层", self.org("move 采购一科 -"))
+        self.org("move 采购一科 采购部")
+        self.assertIn("已改名为「采购二科」", self.org("rename 采购一科 采购二科"))
+        self.assertIn("✓ 张三 的职务设为「采购专员」", self.org("title 张三 采购专员"))
+        self.assertIn("职务：采购专员", self.org("show 张三"))
+        self.assertIn("张三 #{}　采购专员 · 上级 王五".format(self.node("张三")["id"]), self.org("list"))
+        self.org("title 张三 -")
+        self.assertNotIn("职务", self.org("show 张三"))
+        self.assertIn("下面还有 1 个节点", self.org("remove 采购二科"))
+        self.assertIn("张三 的上级已清空", self.org("remove 王五"))
+        self.assertNotIn("王五", self.org("list"))
+        self.assertIn("上级：未设置", self.org("show 张三"))
+
+    def test_same_names_ask_for_the_number(self):
+        self.build()
+        self.org("add 人员 张三 项目部")
+        reply = self.org("manager 张三 赵工")
+        self.assertIn("有 2 个「张三」，请改用编号", reply)
+        self.assertIn("（本田 / 采购部 / 采购一科）", reply)
+        first = self.node("张三")["id"]
+        self.assertIn("✓ 张三 的上级设为 赵工", self.org(f"manager #{first} 赵工"))
+        self.assertIn("没有编号 #9999", self.org("show #9999"))
+
+    async def test_query_people_reads_unit_departments_and_reporting_line(self):
+        self.build()
+        self.org("add 人员 王五 采购部")
+        self.org("manager 张三 王五")
+        ctx = agent.Ctx(user=db.get_user("pm"), role="pm", chat_id="chat", chat_type="p2p", project="719",
+                        deadline=time.monotonic() + 60)
+
+        async def call(**args):
+            data = await agent._execute(agent.Call("test", "query_people", json.dumps(args)), ctx)
+            return json.loads(data["content"])
+
+        zhang = (await call(name="张三"))["people"][0]
+        self.assertEqual(("本田", ["采购部", "采购一科"], "王五", []),
+                         (zhang["unit"], zhang["depts"], zhang["manager"], zhang["reports"]))
+        self.assertEqual(["张三"], (await call(name="王五"))["people"][0]["reports"])
+        honda = await call(team="本田")
+        self.assertEqual({"张三", "王五"}, {row["name"] for row in honda["people"]})
+        self.assertIn({"name": "采购一科", "type": "部门", "source": "org_units", "path": "本田 / 采购部"},
+                      honda["organizations"])

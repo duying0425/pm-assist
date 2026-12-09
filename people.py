@@ -1,10 +1,21 @@
-"""Company directory, registered users and project contacts."""
+"""Company directory, registered users and project contacts.
+
+The directory is one tree in `org_units`: 单位 (company) → 部门 (dept, any depth, optional) → 人员 (person).
+A person's 单位 and 部门 are read off the tree, never stored twice. Each person may also have one 上级
+(`manager_id`, another person, any branch) for the reporting line. 职务 stays in `attributes.role`.
+"""
 from __future__ import annotations
 
 import re
 
 import access
 import db
+
+# Stored type -> what people call it. team / role are earlier kinds of group node and still work.
+ORG_TYPES = {"company": "单位", "dept": "部门", "team": "团队", "role": "岗位", "person": "人员"}
+_TYPE_WORDS = {**{key: key for key in ORG_TYPES}, **{label: key for key, label in ORG_TYPES.items()},
+               "公司": "company", "client_org": "company", "小组": "team", "人": "person"}
+_CLEAR = "-"
 
 
 def _aliases(person: dict) -> set[str]:
@@ -69,19 +80,93 @@ def owner_names() -> dict[str, str]:
     return index
 
 
-def _hierarchy(row: dict, units: dict) -> list[dict]:
-    ancestors, seen = [], {row["id"]}
-    while (parent := row["parent_id"]) in units and parent not in seen:
-        row = units[parent]
-        ancestors.append(row)
-        seen.add(parent)
-    return ancestors
+class Org:
+    """One read of the active directory, with placement (单位 / 部门) and reporting lines (上级 / 下属)."""
+
+    def __init__(self, rows: list[dict] | None = None):
+        rows = db.list_org_units() if rows is None else rows
+        self.nodes = {row["id"]: row for row in rows}
+        self.children: dict[int | None, list[int]] = {}
+        self._reports: dict[int, list[int]] = {}
+        for row in rows:
+            parent = row["parent_id"] if row["parent_id"] in self.nodes else None
+            self.children.setdefault(parent, []).append(row["id"])
+            if self.manager(row["id"]):
+                self._reports.setdefault(row["manager_id"], []).append(row["id"])
+
+    def ancestors(self, node_id: int) -> list[dict]:
+        """Nearest first. Stops at a missing or retired parent, or a loop in old data."""
+        row, chain, seen = self.nodes[node_id], [], {node_id}
+        while (parent := row["parent_id"]) in self.nodes and parent not in seen:
+            row = self.nodes[parent]
+            chain.append(row)
+            seen.add(parent)
+        return chain
+
+    def placement(self, node_id: int) -> tuple[dict | None, list[dict]]:
+        """(单位, 部门 from the top down): the nearest 单位 above the node and the 部门 between them."""
+        depts = []
+        for row in self.ancestors(node_id):
+            if row["type"] == "company":
+                return row, depts[::-1]
+            if row["type"] == "dept":
+                depts.append(row)
+        return None, depts[::-1]
+
+    def path(self, node_id: int, *, inclusive: bool = False) -> str:
+        """Names from the top down to the node's parent (or to the node itself when inclusive)."""
+        chain = self.ancestors(node_id)[::-1] + ([self.nodes[node_id]] if inclusive else [])
+        return " / ".join(row["name"] for row in chain)
+
+    def manager(self, node_id: int) -> dict | None:
+        row = self.nodes.get(node_id) or {}
+        boss = self.nodes.get(row.get("manager_id"))
+        return boss if row.get("type") == "person" and boss and boss["type"] == "person" else None
+
+    def reports(self, node_id: int) -> list[dict]:
+        return [self.nodes[child] for child in self._reports.get(node_id, [])]
+
+    def subtree(self, node_id: int) -> set[int]:
+        found, stack = set(), [node_id]
+        while stack:
+            current = stack.pop()
+            if current not in found:
+                found.add(current)
+                stack.extend(self.children.get(current, []))
+        return found
+
+    def describe(self, node_id: int) -> str:
+        row = self.nodes[node_id]
+        if row["type"] != "person":
+            return f"**{row['name']}**（{ORG_TYPES.get(row['type'], row['type'])}）#{row['id']}"
+        extras = [title] if (title := _title(row)) else []
+        if boss := self.manager(node_id):
+            extras.append(f"上级 {boss['name']}")
+        return f"{row['name']} #{row['id']}" + ("　" + " · ".join(extras) if extras else "")
+
+    def render(self, node_id: int, depth: int = 0) -> list[str]:
+        """The node and everything under it, one full-width space of indent per level."""
+        lines, stack, seen = [], [(node_id, depth)], set()
+        while stack:
+            current, level = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            lines.append("　" * level + self.describe(current))
+            stack.extend((child, level + 1) for child in reversed(self.children.get(current, [])))
+        return lines
+
+
+def _title(row: dict) -> str:
+    value = db.org_attributes(row).get("role")
+    return value.strip() if isinstance(value, str) else ""
 
 
 def lookup(user: dict, name: str | None = None, team: str | None = None, project: str | None = None,
            *, limit: int = 30) -> dict:
     project = access.people_project(user, project)
-    units = {row["id"]: row for row in db.list_org_units()}
+    org = Org()
+    units = org.nodes
     registered = db.list_users(project=project)
     by_id = {row["open_id"]: row for row in registered}
     by_name = {}
@@ -112,26 +197,36 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
             if not matches_name(names):
                 continue
             contact_names.update(_name_key(value) for value in names)
-            ancestors = _hierarchy(row, units)
+            ancestors = org.ancestors(row["id"])
             attributes = db.org_attributes(row)
             groups = [parent["name"] for parent in ancestors if parent["type"] == "team"]
             if isinstance(attributes.get("team"), str) and attributes["team"]:
                 groups.append(attributes["team"])
-            if not matches_team(groups):
+            if not matches_team(groups + [parent["name"] for parent in ancestors]):
                 continue
+            unit, depts = org.placement(row["id"])
+            boss = org.manager(row["id"])
             roles = [parent["name"] for parent in ancestors if parent["type"] == "role"]
             if isinstance(attributes.get("role"), str) and attributes["role"]:
                 roles.append(attributes["role"])
             canonical = (account or {}).get("name") or title
             people.append({"name": canonical, "aliases": sorted(names - {canonical}),
+                           "unit": unit["name"] if unit else None,
+                           "depts": [dept["name"] for dept in depts],
                            "teams": list(dict.fromkeys(groups)),
                            "role": (account or {}).get("role") or (roles[0] if roles else None),
                            "org_roles": list(dict.fromkeys(roles)),
+                           "manager": boss["name"] if boss else None,
+                           "reports": [report["name"] for report in org.reports(row["id"])],
                            "project": (account or {}).get("project") or None,
                            "source": ["org_units", "users"] if account else ["org_units"]})
-        elif kind in ("team", "company", "dept", "client_org") and matches_name([title]) and matches_team([title]):
+        elif kind in ("company", "dept", "team") and matches_name([title]) and matches_team(
+                [title] + [parent["name"] for parent in org.ancestors(row["id"])]):
             target = teams if kind == "team" else organizations
-            target.append({"name": title, "type": kind, "source": "org_units"})
+            entry = {"name": title, "type": ORG_TYPES[kind], "source": "org_units"}
+            if path := org.path(row["id"]):
+                entry["path"] = path
+            target.append(entry)
     for account in registered:
         title = account["name"]
         if account["open_id"] not in matched and title and matches_name([title]) and not team_key:
@@ -165,31 +260,196 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
 
 ORG_HELP = (
     "**组织结构**\n\n"
+    "单位 → 部门（可多层，也可不设）→ 人员，另记每人的上级（可跨部门）。"
+    "节点写编号（如 `#12`）或名称；同名时按提示改用编号。\n\n"
     "- `/admin org` 查看用法\n"
-    "- `/admin org list [类型]` 列出组织单元\n"
-    "- `/admin org add 类型 名称 [父ID]` 新增组织单元，"
-    "类型可用 `company|dept|team|role|client_org|person`，父 ID 可省略\n"
+    "- `/admin org list [类型|节点]` 不带参数看整棵树；带类型列出该类全部节点及所属；带节点只看这一支\n"
+    "- `/admin org show 节点` 查看所属、职务、上级和下属\n"
+    "- `/admin org add 类型 名称 [所属节点]` 新增节点，类型可用 `单位|部门|人员`"
+    "（也认 `company|dept|team|role|person`）；人员已在「未归属」里时直接挂过去，不重复建\n"
+    "- `/admin org move 节点 所属节点|-` 改挂到别处，`-` 表示移到顶层\n"
+    "- `/admin org rename 节点 新名称` 改名\n"
+    "- `/admin org remove 节点` 停用；下面还有节点时要先移走\n"
+    "- `/admin org manager 人员 上级|-` 设置汇报上级，`-` 清空\n"
+    "- `/admin org title 人员 职务|-` 设置职务，`-` 清空\n"
     "- `/admin org alias 姓名 [别名1,别名2]` 设置人员别名，省略别名即清空"
 )
 
 
+def org_kind(word: str) -> str:
+    kind = _TYPE_WORDS.get(word.strip().lower())
+    if not kind:
+        raise ValueError(f"没有「{word}」这种类型，可用：{'、'.join(ORG_TYPES.values())}")
+    return kind
+
+
+def _where(org: Org, node_id: int) -> str:
+    return org.path(node_id) or "未归属"
+
+
+def _under(org: Org, parent: dict | None) -> str:
+    return org.path(parent["id"], inclusive=True) if parent else "顶层"
+
+
+def find_node(org: Org, ref: str, kind: str | None = None) -> dict:
+    """One active node by #编号 or name (人员 also by alias). ValueError says how to pick when unclear."""
+    ref = ref.strip()
+    number = ref[1:] if ref.startswith("#") else ref
+    if number.isdigit() and int(number) in org.nodes and (not kind or org.nodes[int(number)]["type"] == kind):
+        return org.nodes[int(number)]
+    if ref.startswith("#"):
+        raise ValueError(f"没有编号 {ref} 的{ORG_TYPES.get(kind, '节点')}，用 /admin org list 查看编号。")
+    rows = [row for row in org.nodes.values() if not kind or row["type"] == kind]
+    found = [row for row in rows if _name_key(row["name"]) == _name_key(ref)]
+    if not found:
+        found = [row for row in rows if row["type"] == "person"
+                 and _name_key(ref) in {_name_key(alias) for alias in _aliases(row)}]
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        raise ValueError(f"组织结构中没有{ORG_TYPES.get(kind, '')}「{ref}」，用 /admin org list 查看。")
+    listing = "\n".join(f"- #{row['id']} {row['name']}（{_where(org, row['id'])}）" for row in found[:10])
+    raise ValueError(f"有 {len(found)} 个「{ref}」，请改用编号：\n{listing}")
+
+
+def _parent(org: Org, ref: str | None, node: dict | None = None) -> dict | None:
+    """The node to hang under; None for the top level. Only group nodes take children, and no loops."""
+    if ref is None or ref.strip() == _CLEAR:
+        return None
+    parent = find_node(org, ref)
+    if parent["type"] == "person":
+        raise ValueError(f"「{parent['name']}」是人员，不能挂在人员下面；汇报关系请用 /admin org manager。")
+    if node and parent["id"] in org.subtree(node["id"]):
+        raise ValueError(f"「{parent['name']}」在「{node['name']}」下面，不能把它挂到自己的下级。")
+    return parent
+
+
+def _check_manager(org: Org, person: dict, boss: dict) -> None:
+    if boss["id"] == person["id"]:
+        raise ValueError("不能把自己设为上级。")
+    current, seen = boss, set()
+    while current and current["id"] not in seen:
+        if current["id"] == person["id"]:
+            raise ValueError(f"{boss['name']} 已直接或间接向 {person['name']} 汇报，不能再设为其上级。")
+        seen.add(current["id"])
+        current = org.manager(current["id"])
+
+
+def _org_list(org: Org, arg: str) -> str:
+    if arg:
+        try:
+            kind = org_kind(arg)
+        except ValueError:
+            return "\n".join(org.render(find_node(org, arg)["id"]))
+        rows = sorted((row for row in org.nodes.values() if row["type"] == kind),
+                      key=lambda row: (not org.path(row["id"]), org.path(row["id"]), row["id"]))
+        lines = [f"- {org.describe(row['id'])}　{_where(org, row['id'])}" for row in rows]
+        return f"**{ORG_TYPES[kind]}**（{len(rows)}）\n" + "\n".join(lines) if rows else f"暂无{ORG_TYPES[kind]}"
+    # Unplaced people (mostly cached from Feishu) go in one line under the tree, as do nodes cut off by a loop.
+    roots = org.children.get(None, [])
+    loose = [node_id for node_id in roots if org.nodes[node_id]["type"] == "person"]
+    tops = [node_id for node_id in roots if node_id not in loose]
+    lines = [line for node_id in tops for line in org.render(node_id)]
+    reached = set(loose).union(*(org.subtree(node_id) for node_id in tops))
+    loose += [node_id for node_id in org.nodes if node_id not in reached]
+    if not lines and not loose:
+        return "暂无组织单元，用 /admin org add 单位 名称 开始建。"
+    counts = [f"{label} {sum(row['type'] == kind for row in org.nodes.values())}"
+              for kind, label in ORG_TYPES.items() if any(row["type"] == kind for row in org.nodes.values())]
+    text = "**组织结构**　" + " · ".join(counts) + ("\n" + "\n".join(lines) if lines else "")
+    if loose:
+        text += (f"\n\n**未归属**（{len(loose)}）：" + "、".join(f"{org.nodes[i]['name']} #{i}" for i in loose)
+                 + "\n用 `/admin org move 人员 所属节点` 挂到单位或部门下。")
+    return text
+
+
+def _org_show(org: Org, node: dict) -> str:
+    node_id = node["id"]
+    lines = [f"**{node['name']}** #{node_id} · {ORG_TYPES.get(node['type'], node['type'])}",
+             f"所属：{_where(org, node_id)}"]
+    if node["type"] != "person":
+        below = org.render(node_id)[1:]
+        return "\n".join(lines + (["下面："] + below if below else ["下面还没有节点"]))
+    if title := _title(node):
+        lines.append(f"职务：{title}")
+    if aliases := sorted(_aliases(node)):
+        lines.append(f"别名：{'、'.join(aliases)}")
+    boss = org.manager(node_id)
+    lines.append(f"上级：{boss['name']} #{boss['id']}" if boss else "上级：未设置")
+    reports = org.reports(node_id)
+    lines.append("下属：" + ("、".join(f"{row['name']} #{row['id']}" for row in reports) if reports else "无"))
+    return "\n".join(lines)
+
+
+def _org_add(org: Org, kind_word: str, name: str, parent_ref: str | None) -> str:
+    kind, name = org_kind(kind_word), name.strip()
+    parent = _parent(org, parent_ref)
+    parent_id = parent["id"] if parent else None
+    where = "未归属" if kind == "person" and not parent else _under(org, parent)
+    same = [row for row in org.nodes.values() if row["type"] == kind and _name_key(row["name"]) == _name_key(name)]
+    for row in same:
+        if (row["parent_id"] if row["parent_id"] in org.nodes else None) == parent_id:
+            return f"「{where}」下已有{ORG_TYPES[kind]}「{name}」#{row['id']}。"
+    loose = [row for row in same if kind == "person" and row["parent_id"] not in org.nodes]
+    if parent and len(loose) == 1:
+        db.update_org_unit(loose[0]["id"], parent_id=parent_id)
+        return f"✓ 已把未归属的「{name}」#{loose[0]['id']} 挂到 {where}（没有新建）"
+    oid = db.add_org_unit(kind, name, parent_id=parent_id)
+    return f"✓ 已添加{ORG_TYPES[kind]}「{name}」#{oid}，所属：{where}"
+
+
 def command(args: list[str]) -> str:
     sub = args[0].lower() if args else ""
-    if sub == "list":
-        rows = db.list_org_units(type_=args[1] if len(args) > 1 else None)
-        return "\n".join(f"{'  ' if row['parent_id'] else ''}#{row['id']} [{row['type']}] {row['name']}"
-                         for row in rows) or "暂无组织单元"
-    if sub == "add" and len(args) >= 3:
-        kind, name = args[1:3]
-        parent_id = int(args[3]) if len(args) >= 4 else None
-        oid = db.add_org_unit(kind, name, parent_id=parent_id)
-        return f"✓ 已添加组织单元 #{oid} [{kind}] {name}"
+    org = Org()
+    try:
+        if sub == "list":
+            return _org_list(org, " ".join(args[1:]))
+        if sub == "show" and len(args) >= 2:
+            return _org_show(org, find_node(org, " ".join(args[1:])))
+        if sub == "add" and len(args) >= 3:
+            return _org_add(org, args[1], args[2], args[3] if len(args) >= 4 else None)
+        if sub == "move" and len(args) >= 3:
+            node = find_node(org, args[1])
+            parent = _parent(org, args[2], node)
+            db.update_org_unit(node["id"], parent_id=parent["id"] if parent else None)
+            return f"✓ 「{node['name']}」#{node['id']} 已移到 {_under(org, parent)}"
+        if sub == "rename" and len(args) >= 3:
+            node, name = find_node(org, args[1]), " ".join(args[2:]).strip()
+            db.update_org_unit(node["id"], name=name)
+            return f"✓ 「{node['name']}」#{node['id']} 已改名为「{name}」"
+        if sub == "remove" and len(args) >= 2:
+            node = find_node(org, " ".join(args[1:]))
+            if org.children.get(node["id"]):
+                return f"「{node['name']}」下面还有 {len(org.children[node['id']])} 个节点，先用 /admin org move 移走。"
+            cleared = db.deactivate_org_unit(node["id"])
+            return f"✓ 已停用「{node['name']}」#{node['id']}" + (
+                f"，{'、'.join(cleared)} 的上级已清空" if cleared else "")
+        if sub == "manager" and len(args) >= 3:
+            person = find_node(org, args[1], "person")
+            if args[2] == _CLEAR:
+                db.update_org_unit(person["id"], manager_id=None)
+                return f"✓ 已清空 {person['name']} 的上级"
+            boss = find_node(org, args[2], "person")
+            _check_manager(org, person, boss)
+            db.update_org_unit(person["id"], manager_id=boss["id"])
+            return f"✓ {person['name']} 的上级设为 {boss['name']}"
+        if sub == "title" and len(args) >= 3:
+            person = find_node(org, args[1], "person")
+            attributes, title = db.org_attributes(person), " ".join(args[2:]).strip()
+            if title == _CLEAR:
+                attributes.pop("role", None)
+            else:
+                attributes["role"] = title
+            db.update_org_unit(person["id"], attributes=attributes)
+            return f"✓ 已清空 {person['name']} 的职务" if title == _CLEAR else f"✓ {person['name']} 的职务设为「{title}」"
+    except ValueError as exc:
+        return str(exc)
     if sub == "alias" and len(args) >= 2:
         name = args[1]
         aliases = list(dict.fromkeys(value.strip() for value in re.split("[,，]", " ".join(args[2:]))
                                      if value.strip() and _name_key(value) != _name_key(name)))
         if not db.set_person_aliases(name, aliases):
-            return f"组织结构中没有人员「{name}」，请先用 /admin org add person {name} 创建。"
+            return f"组织结构中没有人员「{name}」，请先用 /admin org add 人员 {name} 创建。"
         return f"✓ {name} 的别名已更新为 {'、'.join(aliases)}" if aliases else f"✓ 已清空 {name} 的别名"
     return ORG_HELP
 

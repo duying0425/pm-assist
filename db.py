@@ -98,6 +98,7 @@ def init_db():
                 type        TEXT    NOT NULL,
                 name        TEXT    NOT NULL,
                 parent_id   INTEGER DEFAULT NULL,
+                manager_id  INTEGER DEFAULT NULL,
                 feishu_id   TEXT    NOT NULL DEFAULT '',
                 attributes  TEXT    NOT NULL DEFAULT '{}',
                 active      INTEGER NOT NULL DEFAULT 1,
@@ -405,6 +406,11 @@ def init_db():
             conn.execute("UPDATE projects SET updated_at=created_at")
         if "aliases" not in project_columns:
             conn.execute("ALTER TABLE projects ADD COLUMN aliases TEXT NOT NULL DEFAULT ''")
+        # v1.9.2: org tree = 单位 → 部门 → 人员; a person's 上级 (manager_id) may sit in another branch.
+        org_columns = {r["name"] for r in conn.execute("PRAGMA table_info(org_units)")}
+        if "manager_id" not in org_columns:
+            conn.execute("ALTER TABLE org_units ADD COLUMN manager_id INTEGER DEFAULT NULL")
+        conn.execute("UPDATE org_units SET type='company' WHERE type='client_org'")  # 客户单位并入「单位」
         meeting_columns = {r["name"] for r in conn.execute("PRAGMA table_info(meetings)")}
         if "transcript_source_id" not in meeting_columns:
             conn.execute("ALTER TABLE meetings ADD COLUMN transcript_source_id INTEGER DEFAULT NULL")
@@ -858,14 +864,46 @@ def list_assumptions(scope: str | None = None, scope_ref: str | None = None,
 # ── 组织单元 CRUD ──────────────────────────────────────────
 
 def add_org_unit(type_: str, name: str, parent_id: int | None = None,
-                 feishu_id: str = "", attributes: dict | None = None) -> int:
+                 feishu_id: str = "", attributes: dict | None = None, *, conn=None) -> int:
     attrs = _json.dumps(attributes or {}, ensure_ascii=False)
-    with get_conn() as conn:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         cur = conn.execute(
             "INSERT INTO org_units(type,name,parent_id,feishu_id,attributes) VALUES(?,?,?,?,?)",
             (type_, name, parent_id, feishu_id, attrs),
         )
         return cur.lastrowid
+
+
+def get_org_unit(unit_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM org_units WHERE id=?", (unit_id,)).fetchone()
+        return dict(row) if row else None
+
+
+_ORG_UNIT_FIELDS = ("name", "parent_id", "manager_id", "attributes")
+
+
+def update_org_unit(unit_id: int, *, conn=None, **fields) -> None:
+    """Change name / parent_id / manager_id / attributes (a dict). Callers check the tree rules (people.py)."""
+    unknown = set(fields) - set(_ORG_UNIT_FIELDS)
+    if unknown or not fields:
+        raise ValueError(f"org_units 只能改 {'、'.join(_ORG_UNIT_FIELDS)}")
+    if isinstance(fields.get("attributes"), dict):
+        fields["attributes"] = _json.dumps(fields["attributes"], ensure_ascii=False)
+    columns = ", ".join(f"{key}=?" for key in fields)
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        conn.execute(f"UPDATE org_units SET {columns} WHERE id=?", (*fields.values(), unit_id))
+
+
+def deactivate_org_unit(unit_id: int) -> list[str]:
+    """Retire one node and clear it as anyone's 上级. Returns the names whose 上级 was cleared."""
+    with _write_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        reports = [row["name"] for row in conn.execute(
+            "SELECT name FROM org_units WHERE manager_id=? AND active=1 ORDER BY id", (unit_id,))]
+        conn.execute("UPDATE org_units SET manager_id=NULL WHERE manager_id=?", (unit_id,))
+        conn.execute("UPDATE org_units SET active=0 WHERE id=?", (unit_id,))
+        return reports
 
 
 def list_org_units(type_: str | None = None, active_only: bool = True) -> list:

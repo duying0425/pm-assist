@@ -75,7 +75,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.1`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.2`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -148,16 +148,19 @@ created_at / updated_at
 
 ```
 id          INTEGER PRIMARY KEY
-type        TEXT    -- company|dept|team|role|client_org|person
+type        TEXT    -- company（单位）|dept（部门）|team（团队）|role（岗位）|person（人员）
 name        TEXT
-parent_id   INTEGER -- 父节点 ID，NULL 表示根节点
+parent_id   INTEGER -- 所属节点 ID，NULL 表示顶层
+manager_id  INTEGER -- 仅人员：上级（另一个人员的 id），可跨部门、跨单位（v1.9.2）
 feishu_id   TEXT    -- 飞书 open_id 或 group_id（可选）
-attributes  TEXT    -- JSON，存储额外属性（如 lead、domain）
+attributes  TEXT    -- JSON：aliases（别名）、role（职务）等
 active      INTEGER -- 1=启用, 0=停用
 created_at  TEXT
 ```
 
-`type=person` 由系统自动写入：飞书消息中 @某人 时，open_id ↔ 姓名自动缓存至此表。
+一棵树：**单位 → 部门（可多层，不强制）→ 人员**，人员也可直接挂单位。人的单位和部门顺着 `parent_id` 往上推导（`people.Org.placement`），不另存字段；人员只能是叶子。汇报线只看 `manager_id`，与树无关；`people` 设置时拒绝自己或成环。`team`、`role` 是早期的分组类型，照常可用；`client_org` 在 v1.9.2 的 `init_db` 中并入 `company`。
+
+`type=person` 由系统自动写入：飞书消息中 @某人 时，open_id ↔ 姓名自动缓存至此表，`parent_id` 为空，在 `/admin org list` 中列为「未归属」，用 `move` 或 `add 人员 同名 所属` 挂进树里（后者不会新建重复人员）。
 
 ### Layer 2：项目事项 `facts` 表
 
@@ -307,7 +310,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **assumptions CRUD**：`add_assumption / update_assumption / list_assumptions`
 
-**org_units CRUD** 使用 `add_org_unit / list_org_units / upsert_person(open_id, name) / set_person_aliases`。`people.lookup` 合并组织结构、注册用户和人员相关台账，`people.names_for` 统一解析系统姓名和别名。
+**org_units CRUD** 使用 `add_org_unit / get_org_unit / update_org_unit / deactivate_org_unit / list_org_units / upsert_person(open_id, name) / set_person_aliases`。树的规则（所属不能是人员、不能挂到自己下级、上级不成环、同名要求编号）只在 `people.py` 判断；`people.Org` 一次读出启用节点，给出所属路径、单位和部门、上级、直接下属和多层渲染，`/admin org` 和 `query_people` 共用。`people.lookup` 合并组织结构、注册用户和人员相关台账，人员带 `unit`、`depts`、`manager`、`reports`，`team` 参数按单位、部门、团队名匹配其下所有人；`people.names_for` 统一解析系统姓名和别名。
 
 **用户会话统计**：
 - `get_user_conv_stats()` → `{open_id: {chat_count, msg_count}}`，Web 管理后台 `/api/users` 用此为每个用户附加会话统计
@@ -513,10 +516,16 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /admin assumption update [ID] [field] [值]
 /admin assumption archive [ID]  /admin assumption delete [ID]
 
-# 组织结构管理
-/admin org list [type?]
-/admin org add [type] [名称] [父节点ID?]
-  type: company|dept|team|role|client_org|person
+# 组织结构管理（节点写 #编号 或名称，同名时要求编号）
+/admin org list [类型|节点]        # 整棵树多层缩进；类型=该类全部节点及所属；节点=只看这一支
+/admin org show 节点               # 所属、职务、别名、上级、下属
+/admin org add 类型 名称 [所属节点]
+  类型: 单位|部门|团队|岗位|人员（或 company|dept|team|role|person；client_org 视为单位）
+/admin org move 节点 所属节点|-    # - 移到顶层
+/admin org rename 节点 新名称
+/admin org remove 节点             # 停用；有下级时拒绝，同时清空以他为上级的记录
+/admin org manager 人员 上级|-
+/admin org title 人员 职务|-       # 写 attributes.role
 /admin org alias 姓名 [别名1,别名2]  # 省略别名即清空
 ```
 
