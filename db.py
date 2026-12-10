@@ -2448,25 +2448,41 @@ def meeting_ids_and_source_count(conn) -> tuple[list[int], int]:
 
 # ── 系统统计 ──────────────────────────────────────────────
 
-def get_system_stats() -> dict:
+def get_system_stats(projects: list[str] | None = None) -> dict:
+    """后台概览。projects 为 None 时统计全部；给了项目清单（PM）时只统计这些项目，会话数是全局的，不给。"""
+    if projects is None:
+        scope, args, users_scope, users_args = "1=1", [], "1=1", []
+    else:
+        marks = ",".join("?" * len(projects)) or "NULL"
+        scope, args = f"project IN ({marks})", list(projects)
+        users_scope = f"(project IN ({marks}) OR open_id IN (SELECT open_id FROM user_projects WHERE project IN ({marks})))"
+        users_args = [*projects, *projects]
     with get_conn() as conn:
-        user_rows = conn.execute("SELECT role, status, COUNT(*) as cnt FROM users GROUP BY role, status").fetchall()
-        project_count = conn.execute("SELECT COUNT(*) FROM projects WHERE active=1").fetchone()[0]
+        user_rows = conn.execute(
+            f"SELECT role, status, COUNT(*) as cnt FROM users WHERE {users_scope} GROUP BY role, status", users_args
+        ).fetchall()
+        project_count = conn.execute(
+            f"SELECT COUNT(*) FROM projects WHERE active=1 AND {scope.replace('project IN', 'name IN')}", args
+        ).fetchone()[0]
         fact_rows = conn.execute(
-            "SELECT type, COUNT(*) as cnt FROM facts WHERE status='active' AND type NOT IN ('report', 'morning_status') GROUP BY type"
+            "SELECT type, COUNT(*) as cnt FROM facts WHERE status='active' AND type NOT IN ('report', 'morning_status')"
+            f" AND {scope} GROUP BY type", args
         ).fetchall()
         todo_rows = conn.execute(
-            "SELECT status, COUNT(*) as cnt FROM todos GROUP BY status"
+            f"SELECT status, COUNT(*) as cnt FROM todos WHERE {scope} GROUP BY status", args
         ).fetchall()
         review_row = conn.execute(
-            "SELECT created_at FROM facts WHERE type='report' ORDER BY id DESC LIMIT 1"
+            f"SELECT created_at FROM facts WHERE type='report' AND {scope} ORDER BY id DESC LIMIT 1", args
         ).fetchone()
-        conv_chat_count = conn.execute(
-            "SELECT COUNT(DISTINCT chat_id) FROM conversations"
-        ).fetchone()[0]
-        conv_msg_count = conn.execute(
-            "SELECT COUNT(*) FROM conversations"
-        ).fetchone()[0]
+        if projects is None:
+            conv_chat_count = conn.execute(
+                "SELECT COUNT(DISTINCT chat_id) FROM conversations"
+            ).fetchone()[0]
+            conv_msg_count = conn.execute(
+                "SELECT COUNT(*) FROM conversations"
+            ).fetchone()[0]
+        else:
+            conv_chat_count = conv_msg_count = None
     return {
         "users": [dict(r) for r in user_rows],
         "project_count": project_count,

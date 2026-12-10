@@ -13,6 +13,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+import access
 import db
 import people
 import settings
@@ -68,11 +69,59 @@ def require_auth(request: Request) -> dict:
     return session
 
 
-def require_super_admin(session: dict = Depends(require_auth)) -> dict:
-    """API dependency：非 super_admin 返回 403。"""
-    if session.get("role") != "super_admin":
-        raise HTTPException(status_code=403, detail="需要管理员权限")
-    return session
+def staff_user(session: dict = Depends(require_auth)) -> dict:
+    """数据接口的边界：会话只证明登录过，角色和状态每次按库里的账号判断，停用或降为成员后立即失效。
+    管理员看全部项目；PM 只看自己负责的项目（当前项目和另外加入的项目，access.projects_of）。"""
+    user = db.get_user(session["open_id"]) or {}
+    if not access.is_active_staff(user):
+        raise HTTPException(status_code=403, detail="需要已启用的 PM 或管理员账号")
+    return user
+
+
+def active_admin(user: dict = Depends(staff_user)) -> dict:
+    """管理员专用接口：按库里的角色判断，降级的管理员在会话过期前也不能再改。"""
+    if not access.is_active_admin(user):
+        raise HTTPException(status_code=403, detail="需要已启用的管理员账号")
+    return user
+
+
+_NOT_YOURS = "只能查看和修改你负责的项目"
+
+
+def visible_projects(user: dict) -> set[str] | None:
+    """None 表示全部项目（管理员）。"""
+    return None if access.is_active_admin(user) else set(access.projects_of(user))
+
+
+def _sees(user: dict, project: str | None) -> bool:
+    allowed = visible_projects(user)
+    return allowed is None or project in allowed
+
+
+def _project_to_write(user: dict, name) -> str:
+    """新建条目的项目：必须是启用的项目，PM 还必须负责它（access.check_project）。"""
+    name = str(name or "").strip()
+    try:
+        access.check_project(user, name)
+    except access.ProjectAccessError as exc:
+        if exc.reason == "no_permission":
+            raise HTTPException(status_code=403, detail=f"{_NOT_YOURS}，「{name}」不在其中。") from exc
+        detail = "请选择项目。" if exc.reason == "invalid_argument" else f"项目「{name}」不存在或已关闭。"
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return name
+
+
+def _same_project(item: dict, data: dict):
+    """条目所属项目不在这里改（库里的更新函数也不收 project）；传来的项目和原来不同就明说，不悄悄忽略。"""
+    if "project" in data and str(data["project"] or "") != (item.get("project") or ""):
+        raise HTTPException(status_code=400, detail="条目所属的项目不能在后台改。")
+
+
+def _required(data: dict, key: str, label: str) -> str:
+    value = str(data.get(key) or "").strip()
+    if not value:
+        raise HTTPException(status_code=400, detail=f"{label}不能为空。")
+    return value
 
 
 # ── Auth routes ─────────────────────────────────────────────
@@ -152,8 +201,10 @@ def admin_index(request: Request):
 
 
 @router.get("/api/me")
-def api_me(session: dict = Depends(require_auth)):
-    return {"open_id": session["open_id"], "name": session["name"], "role": session["role"]}
+def api_me(session: dict = Depends(require_auth), user: dict = Depends(staff_user)):
+    """角色和项目按库里的账号给（会话里的角色是登录那一刻的）。"""
+    return {"open_id": user["open_id"], "name": session.get("name") or user.get("name", ""), "role": user["role"],
+            "projects": access.projects_of(user)}
 
 
 @router.get("/api/version")
@@ -168,20 +219,14 @@ def api_version(session: dict = Depends(require_auth)):
 # ── Stats ─────────────────────────────────────────────────────
 
 @router.get("/api/stats")
-def api_stats(session: dict = Depends(require_auth)):
-    return db.get_system_stats()
+def api_stats(user: dict = Depends(staff_user)):
+    """PM 只统计自己负责的项目，会话数是全局的，不给 PM。"""
+    allowed = visible_projects(user)
+    return db.get_system_stats(None if allowed is None else sorted(allowed))
 
 
 # ── Settings ──────────────────────────────────────────────────
 # 配置项来自各模块的 settings.define 声明（见 settings.py），这里不再维护元数据。
-
-
-def active_admin(session: dict = Depends(require_super_admin)) -> dict:
-    """写操作的边界：会话之外再查一次库，降级或停用的管理员在会话过期前也不能再改。"""
-    user = db.get_user(session["open_id"]) or {}
-    if user.get("status") != "active" or user.get("role") != "super_admin":
-        raise HTTPException(status_code=403, detail="需要已启用的管理员账号")
-    return user
 
 
 class SettingValue(BaseModel):
@@ -308,103 +353,162 @@ def api_workspace_directories(path: str = "", user: dict = Depends(workspace_adm
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.get("/api/projects")
-def api_list_projects(session: dict = Depends(require_auth)):
-    return [dict(r) for r in db.list_projects(active_only=False)]
+def api_list_projects(user: dict = Depends(staff_user)):
+    allowed = visible_projects(user)
+    return [dict(r) for r in db.list_projects(active_only=False) if allowed is None or r["name"] in allowed]
 
 
 @router.post("/api/projects")
-def api_create_project(data: dict, session: dict = Depends(require_super_admin)):
+def api_create_project(data: dict, user: dict = Depends(active_admin)):
     try:
-        pid = db.add_project(data["name"], data.get("description", ""))
+        pid = db.add_project(_required(data, "name", "项目名"), data.get("description", ""))
         return {"id": pid}
+    except HTTPException:
+        raise
     except Exception:
         return {"error": "项目名已存在"}
 
 
 # ── Facts ────────────────────────────────────────────────────
+# PM 只看、只改自己负责的项目；新建时项目必填（不再默认写进已关闭的「默认」）。
+
+_FACT_TYPES = tuple(t for t in db.TYPE_TO_DIMENSION if t != "report")
+
+
+def _fact(user: dict, fact_id: int) -> dict:
+    fact = db.get_fact(fact_id)
+    if not fact or fact["type"] not in _FACT_TYPES:
+        raise HTTPException(status_code=404, detail=f"没有编号 #{fact_id} 的条目。")
+    if not _sees(user, fact["project"]):
+        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
+    return fact
+
+
+def _fact_type(data: dict):
+    if "type" in data and data["type"] not in _FACT_TYPES:
+        raise HTTPException(status_code=400, detail=f"类型只能是：{'、'.join(_FACT_TYPES)}。")
+
 
 @router.get("/api/facts")
 def api_list_facts(
     fact_type: str = Query(default="", alias="type"),
     status: str = Query(default="active"),
     project: str = Query(default=""),
-    session: dict = Depends(require_auth),
+    user: dict = Depends(staff_user),
 ):
-    rows = db.list_facts(
-        type_=fact_type or None,
-        status=status or None,
-        project=project or None,
-    )
-    return [dict(r) for r in rows]
+    if project and not _sees(user, project):
+        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
+    rows = db.list_facts(type_=fact_type or None, status=status or None, project=project or None)
+    allowed = visible_projects(user)
+    return [dict(r) for r in rows if allowed is None or r["project"] in allowed]
 
 
 @router.post("/api/facts")
-def api_create_fact(data: dict, session: dict = Depends(require_auth)):
+def api_create_fact(data: dict, user: dict = Depends(staff_user)):
+    project = _project_to_write(user, data.get("project"))
+    title = _required(data, "title", "标题")
+    _fact_type({"type": data.get("type")})
     fid = db.add_fact(
-        data["type"], data["title"], data.get("body", ""),
+        data["type"], title, data.get("body", ""),
         status=data.get("status", "active"),
         priority=data.get("priority", ""),
         owner=data.get("owner", ""),
         due_date=data.get("due_date", ""),
-        project=data.get("project", "默认"),
+        project=project,
         source="manual",
     )
     return {"id": fid}
 
 
 @router.patch("/api/facts/{fact_id}")
-def api_update_fact(fact_id: int, data: dict, session: dict = Depends(require_auth)):
+def api_update_fact(fact_id: int, data: dict, user: dict = Depends(staff_user)):
+    fact = _fact(user, fact_id)
+    _same_project(fact, data)
+    _fact_type(data)
+    if "title" in data:
+        _required(data, "title", "标题")
     db.update_fact(fact_id, **data)
     return {"ok": True}
 
 
 @router.delete("/api/facts/{fact_id}")
-def api_archive_fact(fact_id: int, session: dict = Depends(require_auth)):
+def api_archive_fact(fact_id: int, user: dict = Depends(staff_user)):
+    _fact(user, fact_id)
     db.update_fact(fact_id, status="archived")
     return {"ok": True}
 
 
 # ── Todos ─────────────────────────────────────────────────────
 
+def _todo(user: dict, todo_id: int) -> dict:
+    todo = db.get_todo(todo_id)
+    if not todo:
+        raise HTTPException(status_code=404, detail=f"没有待办 #T{todo_id}。")
+    if not _sees(user, todo["project"]):
+        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
+    return todo
+
+
 @router.get("/api/todos")
 def api_list_todos(
     status: str = Query(default="open"),
     project: str = Query(default=""),
-    session: dict = Depends(require_auth),
+    user: dict = Depends(staff_user),
 ):
+    if project and not _sees(user, project):
+        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
     rows = db.list_todos(status=status or None, project=project or None)
-    return [dict(r) for r in rows]
+    allowed = visible_projects(user)
+    return [dict(r) for r in rows if allowed is None or r["project"] in allowed]
 
 
 @router.post("/api/todos")
-def api_create_todo(data: dict, session: dict = Depends(require_auth)):
+def api_create_todo(data: dict, user: dict = Depends(staff_user)):
+    project = _project_to_write(user, data.get("project"))
     tid = db.add_todo(
-        data["title"],
+        _required(data, "title", "标题"),
         body=data.get("body", ""),
         priority=data.get("priority", "medium"),
         owner=data.get("owner", ""),
         due_date=data.get("due_date", ""),
-        project=data.get("project", "默认"),
+        project=project,
         source="manual",
     )
     return {"id": tid}
 
 
 @router.patch("/api/todos/{todo_id}")
-def api_update_todo(todo_id: int, data: dict, session: dict = Depends(require_auth)):
+def api_update_todo(todo_id: int, data: dict, user: dict = Depends(staff_user)):
+    todo = _todo(user, todo_id)
+    _same_project(todo, data)
+    if "title" in data:
+        _required(data, "title", "标题")
     db.update_todo(todo_id, **data)
     return {"ok": True}
 
 
 # ── Users ─────────────────────────────────────────────────────
+# PM 看得到自己项目里的人（含另外加入的），改用户只给管理员。
+
+_ROLES = ("super_admin", "pm", "member")
+_USER_STATUSES = ("active", "pending", "rejected", "inactive")
+
 
 @router.get("/api/users")
 def api_list_users(
     role: str = Query(default=""),
     status: str = Query(default=""),
-    session: dict = Depends(require_auth),
+    user: dict = Depends(staff_user),
 ):
-    rows = db.list_users(role=role or None, status=status or None)
+    allowed = visible_projects(user)
+    if allowed is None:
+        rows = db.list_users(role=role or None, status=status or None)
+    else:
+        seen = {}
+        for project in sorted(allowed):
+            for row in db.list_users(role=role or None, status=status or None, project=project):
+                seen.setdefault(row["open_id"], row)
+        rows = sorted(seen.values(), key=lambda r: (r.get("role") or "", r.get("name") or ""))
     conv_stats = db.get_user_conv_stats()
     result = []
     for r in rows:
@@ -412,58 +516,115 @@ def api_list_users(
         stats = conv_stats.get(u["open_id"], {"chat_count": 0, "msg_count": 0})
         u["conv_chat_count"] = stats["chat_count"]
         u["conv_msg_count"] = stats["msg_count"]
+        u["projects"] = access.projects_of(u)
         result.append(u)
     return result
 
 
 @router.patch("/api/users/{open_id}")
-def api_update_user(open_id: str, data: dict, session: dict = Depends(require_super_admin)):
+def api_update_user(open_id: str, data: dict, user: dict = Depends(active_admin)):
+    if not db.get_user(open_id):
+        raise HTTPException(status_code=404, detail="没有这个用户。")
+    if "role" in data and data["role"] not in _ROLES:
+        raise HTTPException(status_code=400, detail=f"角色只能是：{'、'.join(_ROLES)}。")
+    if "status" in data and data["status"] not in _USER_STATUSES:
+        raise HTTPException(status_code=400, detail=f"状态只能是：{'、'.join(_USER_STATUSES)}。")
+    if open_id == user["open_id"] and any(data.get(k, user[k]) != user[k] for k in ("role", "status")):
+        raise HTTPException(status_code=400, detail="不能在后台改自己的角色或状态，请另一位管理员操作。")
+    if data.get("project"):
+        project = db.get_project_by_name(data["project"])
+        if not project or not project["active"] or access.is_unbound(data["project"]):
+            raise HTTPException(status_code=400, detail=f"项目「{data['project']}」不存在或已关闭。")
     db.update_user(open_id, **data)
+    log.info("user %s changed by %s: %s", open_id, user["open_id"],
+             {k: v for k, v in data.items() if k in ("name", "role", "status", "project")})
     return {"ok": True}
 
 
 # ── Assumptions ───────────────────────────────────────────────
+# 部门、全局、客户范围的预设是大家共用的：PM 能看、只有管理员能改；项目范围的只给负责该项目的人。
+
+_SCOPES = ("dept", "project", "client", "global")
+_CONFIDENCES = ("universal", "common", "assumed")
+
+
+def _assumption_visible(user: dict, row) -> bool:
+    return row["scope"] != "project" or _sees(user, row["scope_ref"])
+
+
+def _assumption_writable(user: dict, scope: str, scope_ref: str):
+    if scope not in _SCOPES:
+        raise HTTPException(status_code=400, detail=f"范围只能是：{'、'.join(_SCOPES)}。")
+    if scope == "project":
+        if access.is_active_admin(user):
+            if not str(scope_ref or "").strip():
+                raise HTTPException(status_code=400, detail="项目范围的预设要写项目名。")
+        else:
+            _project_to_write(user, scope_ref)
+    elif not access.is_active_admin(user):
+        raise HTTPException(status_code=403, detail="部门、全局和客户范围的预设只有管理员能改；你可以加自己项目范围的预设。")
+
+
+def _assumption(user: dict, assumption_id: int) -> dict:
+    row = db.get_assumption(assumption_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"没有编号 #{assumption_id} 的预设。")
+    if not _assumption_visible(user, row):
+        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
+    return row
+
 
 @router.get("/api/assumptions")
 def api_list_assumptions(
     scope: str = Query(default=""),
     active_only: bool = Query(default=True),
-    session: dict = Depends(require_auth),
+    user: dict = Depends(staff_user),
 ):
     rows = db.list_assumptions(scope=scope or None, active_only=active_only)
-    return [dict(r) for r in rows]
+    return [dict(r) for r in rows if _assumption_visible(user, r)]
 
 
 @router.post("/api/assumptions")
-def api_create_assumption(data: dict, session: dict = Depends(require_auth)):
-    aid = db.add_assumption(
-        data["title"], data.get("body", ""),
-        scope=data.get("scope", "dept"),
-        scope_ref=data.get("scope_ref", ""),
-        confidence=data.get("confidence", "common"),
-    )
+def api_create_assumption(data: dict, user: dict = Depends(staff_user)):
+    scope, scope_ref = data.get("scope", "dept"), str(data.get("scope_ref") or "").strip()
+    _assumption_writable(user, scope, scope_ref)
+    confidence = data.get("confidence", "common")
+    if confidence not in _CONFIDENCES:
+        raise HTTPException(status_code=400, detail=f"置信度只能是：{'、'.join(_CONFIDENCES)}。")
+    aid = db.add_assumption(_required(data, "title", "标题"), data.get("body", ""),
+                            scope=scope, scope_ref=scope_ref, confidence=confidence)
     return {"id": aid}
 
 
 @router.patch("/api/assumptions/{assumption_id}")
-def api_update_assumption(assumption_id: int, data: dict, session: dict = Depends(require_auth)):
+def api_update_assumption(assumption_id: int, data: dict, user: dict = Depends(staff_user)):
+    row = _assumption(user, assumption_id)
+    _assumption_writable(user, row["scope"], row["scope_ref"])
+    _assumption_writable(user, data.get("scope", row["scope"]), data.get("scope_ref", row["scope_ref"]))
+    if "confidence" in data and data["confidence"] not in _CONFIDENCES:
+        raise HTTPException(status_code=400, detail=f"置信度只能是：{'、'.join(_CONFIDENCES)}。")
+    if "title" in data:
+        _required(data, "title", "标题")
     db.update_assumption(assumption_id, **data)
     return {"ok": True}
 
 
 @router.delete("/api/assumptions/{assumption_id}")
-def api_archive_assumption(assumption_id: int, session: dict = Depends(require_auth)):
+def api_archive_assumption(assumption_id: int, user: dict = Depends(staff_user)):
+    row = _assumption(user, assumption_id)
+    _assumption_writable(user, row["scope"], row["scope_ref"])
     db.update_assumption(assumption_id, active=0)
     return {"ok": True}
 
 
 # ── Logs ──────────────────────────────────────────────────────
+# 应用日志含所有项目的消息摘要和 open_id，只给管理员。
 
 _LOG = Path(__file__).parent / "logs" / "app.log"
 
 
 @router.get("/api/logs")
-def api_get_logs(lines: int = Query(default=100, le=500), session: dict = Depends(require_auth)):
+def api_get_logs(lines: int = Query(default=100, le=500), user: dict = Depends(active_admin)):
     if not _LOG.exists():
         return {"lines": [], "total": 0, "size": 0, "exists": False}
     with _LOG.open(encoding="utf-8", errors="replace") as f:

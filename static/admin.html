@@ -364,8 +364,12 @@ function rbdg(r){return bdg(ROLE_ZH[r]||r,'#e0e7ff','#3730a3');}
 const fd=s=>s?String(s).slice(0,10):'—';
 
 function projOpts(cur='',all=false){
-  return(all?'<option value="">全部项目</option>':'')+projects.filter(p=>p.active).map(p=>`<option value="${escA(p.name)}"${p.name===cur?' selected':''}>${esc(p.name)}</option>`).join('');
+  const names=projects.filter(p=>p.active).map(p=>p.name);
+  if(cur&&!names.includes(cur))names.unshift(cur);  // 条目所在的项目已关闭时也照样显示
+  return(all?'<option value="">全部项目</option>':'')+names.map(n=>`<option value="${escA(n)}"${n===cur?' selected':''}>${esc(n)}</option>`).join('');
 }
+const isAdmin=()=>currentUser.role==='super_admin';
+const mine=name=>isAdmin()||(currentUser.projects||[]).includes(name);
 function updateProjSelects(){
   document.querySelectorAll('.project-filter').forEach(el=>{const v=el.value;el.innerHTML='<option value="">全部项目</option>'+projects.filter(p=>p.active).map(p=>`<option value="${escA(p.name)}">${esc(p.name)}</option>`).join('');if(v)el.value=v;});
 }
@@ -402,11 +406,11 @@ async function loadStats(){
   const ftotal=stats.facts.reduce((s,r)=>s+r.cnt,0);
   document.getElementById('stats-content').innerHTML=`
     <div class="stats-grid">
-      <div class="stat-card"><div class="stat-val">${stats.project_count}</div><div class="stat-lbl">活跃项目</div></div>
+      <div class="stat-card"><div class="stat-val">${stats.project_count}</div><div class="stat-lbl">${isAdmin()?'活跃项目':'我负责的项目'}</div></div>
       <div class="stat-card"><div class="stat-val">${ftotal}</div><div class="stat-lbl">知识库条目</div></div>
       <div class="stat-card"><div class="stat-val">${tm.open||0}</div><div class="stat-lbl">待办进行中</div></div>
       <div class="stat-card" style="${pending?'border-color:#f59e0b':''}"><div class="stat-val">${active}</div><div class="stat-lbl">活跃用户${pending?` <span style="color:#d97706;font-size:12px">(${pending}待审)</span>`:''}</div></div>
-      <div class="stat-card"><div class="stat-val">${stats.conv_chat_count||0}</div><div class="stat-lbl">活跃会话<span style="font-size:11px;color:var(--muted);display:block">${stats.conv_msg_count||0} 条消息</span></div></div>
+      ${stats.conv_chat_count==null?'':`<div class="stat-card"><div class="stat-val">${stats.conv_chat_count||0}</div><div class="stat-lbl">活跃会话<span style="font-size:11px;color:var(--muted);display:block">${stats.conv_msg_count||0} 条消息</span></div></div>`}
     </div>
     <div class="mini-grid">
       <div class="mini-card"><h4>知识库分布</h4>${Object.entries(TYPE_ZH).filter(([t])=>fm[t]).map(([t])=>`<div class="mini-row">${tbdg(t)}<span>${fm[t]} 条</span></div>`).join('')||'<span style="color:var(--muted)">暂无</span>'}</div>
@@ -444,7 +448,7 @@ function openAddFact(){
 function editFact(id){
   const f=lastFacts.find(x=>x.id===id);if(!f)return;
   if(!_noPush) history.pushState({tab:'facts',edit:id}, '', `?tab=facts&edit=${id}`);
-  openModal('编辑条目 #'+id,factForm(f),async()=>{await api('PATCH',`/facts/${id}`,collectFact());loadFacts();});
+  openModal('编辑条目 #'+id,factForm(f),async()=>{const d=collectFact();delete d.project;await api('PATCH',`/facts/${id}`,d);loadFacts();});
 }
 async function archiveFact(id){if(!confirm('确认归档此条目？'))return;await api('DELETE',`/facts/${id}`);loadFacts();}
 function factForm(f={}){
@@ -461,7 +465,7 @@ function factForm(f={}){
   </div>
   <div class="form-row">
     <div class="fg"><label>状态</label><select id="f-status">${['active','resolved','archived'].map(s=>`<option value="${s}"${f.status===s?' selected':''}>${STATUS_ZH[s]}</option>`).join('')}</select></div>
-    <div class="fg"><label>项目</label><select id="f-project">${projOpts(f.project)}</select></div>
+    <div class="fg"><label>项目</label><select id="f-project"${f.id?' disabled title="条目所属的项目不能在这里改"':''}>${projOpts(f.project)}</select></div>
   </div>`;
 }
 function collectFact(){return{type:document.getElementById('f-type').value,title:document.getElementById('f-title').value.trim(),body:document.getElementById('f-body').value.trim(),priority:document.getElementById('f-priority').value,status:document.getElementById('f-status').value,owner:document.getElementById('f-owner').value.trim(),due_date:document.getElementById('f-due').value,project:document.getElementById('f-project').value};}
@@ -490,7 +494,7 @@ function openAddTodo(){
 function editTodo(id){
   const t=lastTodos.find(x=>x.id===id);if(!t)return;
   if(!_noPush) history.pushState({tab:'todos',edit:id}, '', `?tab=todos&edit=${id}`);
-  openModal('编辑待办 #T'+id,todoForm(t),async()=>{await api('PATCH',`/todos/${id}`,collectTodo());loadTodos();});
+  openModal('编辑待办 #T'+id,todoForm(t),async()=>{const d=collectTodo();delete d.project;await api('PATCH',`/todos/${id}`,d);loadTodos();});
 }
 async function doneTodo(id){await api('PATCH',`/todos/${id}`,{status:'done'});loadTodos();}
 function todoForm(t={}){return`
@@ -504,7 +508,7 @@ function todoForm(t={}){return`
     <div class="fg"><label>优先级</label><select id="t-priority">${['high','medium','low'].map(p=>`<option value="${p}"${t.priority===p?' selected':''}>${PRIO_ZH[p]}</option>`).join('')}</select></div>
     <div class="fg"><label>状态</label><select id="t-status">${['open','done','cancelled'].map(s=>`<option value="${s}"${t.status===s?' selected':''}>${TODO_STATUS_ZH[s]}</option>`).join('')}</select></div>
   </div>
-  <div class="fg"><label>项目</label><select id="t-project">${projOpts(t.project)}</select></div>`;}
+  <div class="fg"><label>项目</label><select id="t-project"${t.id?' disabled title="待办所属的项目不能在这里改"':''}>${projOpts(t.project)}</select></div>`;}
 function collectTodo(){return{title:document.getElementById('t-title').value.trim(),body:document.getElementById('t-body').value.trim(),owner:document.getElementById('t-owner').value.trim(),due_date:document.getElementById('t-due').value,priority:document.getElementById('t-priority').value,status:document.getElementById('t-status').value,project:document.getElementById('t-project').value};}
 
 // ── Users ─────────────────────────────────────────────────
@@ -516,7 +520,7 @@ async function loadUsers(){
   document.getElementById('users-tbody').innerHTML=lastUsers.map(u=>`<tr style="${u.status==='pending'?'background:#fffbeb':''}">
     <td><div class="title-cell">${esc(u.name||'(未知)')}</div><div class="body-preview" style="font-family:monospace;font-size:11px">${esc(u.open_id)}</div></td>
     <td>${rbdg(u.role)}</td>
-    <td>${esc(u.project||'—')}</td>
+    <td>${esc((u.projects&&u.projects.length?u.projects:[u.project||'—']).join('、'))}</td>
     <td>${usbdg(u.status)}</td>
     <td class="date" style="text-align:center">${u.conv_msg_count?`<span title="${u.conv_chat_count}个会话·${u.conv_msg_count}条消息" style="cursor:default">${u.conv_msg_count}</span>`:'—'}</td>
     <td class="date">${fd(u.created_at)}</td>
@@ -554,16 +558,23 @@ async function loadAssumptions(){
     <td>${scbdg(a.scope,a.scope_ref)}</td>
     <td>${cfbdg(a.confidence)}</td>
     <td><div class="title-cell">${esc(a.title)}</div><div class="body-preview">${esc((a.body||'').slice(0,60))}${(a.body||'').length>60?'…':''}</div></td>
-    <td><div class="actions"><button class="btn btn-sm" onclick="editAssumption(${a.id})">编辑</button>${a.active?`<button class="btn btn-sm btn-danger-ghost" onclick="archiveAssumption(${a.id})">归档</button>`:''}</div></td>
+    <td><div class="actions">${canEditAssumption(a)?`<button class="btn btn-sm" onclick="editAssumption(${a.id})">编辑</button>${a.active?`<button class="btn btn-sm btn-danger-ghost" onclick="archiveAssumption(${a.id})">归档</button>`:''}`:'<span class="date" title="部门、全局和客户范围的预设只有管理员能改">只读</span>'}</div></td>
   </tr>`).join('');
 }
 function openAddAssumption(){openModal('新增预设假设',assumptionForm(),async()=>{await api('POST','/assumptions',collectAssumption());loadAssumptions();});}
-function editAssumption(id){const a=lastAssumptions.find(x=>x.id===id);if(!a)return;if(!_noPush)history.pushState({tab:'assumptions',edit:id},'',`?tab=assumptions&edit=${id}`);openModal('编辑预设 #'+id,assumptionForm(a),async()=>{await api('PATCH',`/assumptions/${id}`,collectAssumption());loadAssumptions();});}
+function canEditAssumption(a){return isAdmin()||(a.scope==='project'&&mine(a.scope_ref));}
+function editAssumption(id){const a=lastAssumptions.find(x=>x.id===id);if(!a||!canEditAssumption(a))return;if(!_noPush)history.pushState({tab:'assumptions',edit:id},'',`?tab=assumptions&edit=${id}`);openModal('编辑预设 #'+id,assumptionForm(a),async()=>{await api('PATCH',`/assumptions/${id}`,collectAssumption());loadAssumptions();});}
 async function archiveAssumption(id){if(!confirm('确认归档此预设？'))return;await api('DELETE',`/assumptions/${id}`);loadAssumptions();}
-function assumptionForm(a={}){return`
+function assumptionForm(a={}){
+  // PM 只能加、改自己项目范围的预设：范围固定为项目，项目从自己负责的里选
+  const scopes=isAdmin()?['dept','project','client','global']:['project'];
+  const ref=isAdmin()
+    ?`<div class="fg"><label>范围参考（项目/客户名）</label><input id="a-ref" value="${escA(a.scope_ref||'')}"></div>`
+    :`<div class="fg"><label>项目</label><select id="a-ref">${(currentUser.projects||[]).map(n=>`<option value="${escA(n)}"${a.scope_ref===n?' selected':''}>${esc(n)}</option>`).join('')}</select></div>`;
+  return`
   <div class="form-row">
-    <div class="fg"><label>范围</label><select id="a-scope">${['dept','project','client','global'].map(s=>`<option value="${s}"${a.scope===s?' selected':''}>${SCOPE_ZH[s]}</option>`).join('')}</select></div>
-    <div class="fg"><label>范围参考（项目/客户名）</label><input id="a-ref" value="${escA(a.scope_ref||'')}"></div>
+    <div class="fg"><label>范围</label><select id="a-scope">${scopes.map(s=>`<option value="${s}"${(a.scope||scopes[0])===s?' selected':''}>${SCOPE_ZH[s]}</option>`).join('')}</select></div>
+    ${ref}
   </div>
   <div class="fg"><label>置信度</label><select id="a-conf">${['universal','common','assumed'].map(c=>`<option value="${c}"${a.confidence===c?' selected':''}>${CONF_ZH[c]}</option>`).join('')}</select></div>
   <div class="fg"><label>标题</label><input id="a-title" value="${escA(a.title||'')}"></div>
@@ -918,6 +929,10 @@ function bindOrgDrag(){
 let logRefreshTimer=null;
 
 async function loadLogs(){
+  if(!isAdmin()){
+    document.getElementById('log-output').textContent='应用日志含所有项目的消息，仅管理员可查看';
+    return;
+  }
   const n=document.getElementById('log-lines')?.value||100;
   const data=await api('GET',`/logs?lines=${n}`);
   const meta=document.getElementById('log-meta');
@@ -970,9 +985,9 @@ window.addEventListener('popstate', async () => {
 async function init(){
   const [me, ver]=await Promise.all([api('GET','/me'), api('GET','/version')]);
   currentUser=me;
-  document.getElementById('header-user').textContent=`${me.name}（${me.role==='super_admin'?'管理员':'PM'}）`;
+  document.getElementById('header-user').textContent=`${me.name}（${me.role==='super_admin'?'管理员':'PM · '+((me.projects||[]).join('、')||'未加入项目')}）`;
   document.getElementById('header-version').textContent=`v${ver.version}`;
-  if(me.role!=='super_admin') for(const t of ['settings','org']) document.querySelector(`[data-tab="${t}"]`).style.display='none';
+  if(me.role!=='super_admin') for(const t of ['settings','org','logs']) document.querySelector(`[data-tab="${t}"]`).style.display='none';
   const p=new URLSearchParams(window.location.search);
   const tab=p.get('tab')||'stats';
   const editId=parseInt(p.get('edit')||'0');
