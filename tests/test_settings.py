@@ -29,6 +29,7 @@ EXPECTED = {
     "intake_receipt", "workspace_model_read_default", "source_scan_seconds", "source_scan_entries",
     "absorb_mode", "absorb_settle_hours", "absorb_batch_chars", "absorb_daily_calls", "absorb_daily_chars",
     "absorb_memory_chars", "absorb_max_tokens", "absorb_timeout", "absorb_recent_days",
+    "absorb_extract_include", "absorb_extract_exclude", "absorb_max_changes",
 }
 
 
@@ -77,6 +78,18 @@ class DeclarationTests(unittest.TestCase):
                 quiet.parse(bad)
         with self.assertRaises(settings.SettingError):
             settings.lookup("ai_model").parse("deepseek chat")
+
+    def test_lines_are_one_item_per_line(self):
+        scope = settings.lookup("absorb_extract_exclude")
+        self.assertEqual(("会议  寒暄".replace("  ", " "), "目录"), scope.parse(" 会议   寒暄 \r\n\n 目录 \n"))
+        self.assertEqual("a\nb", scope.text(("a", "b")))
+        self.assertEqual("a\nb", scope.label_of(scope.parse("a\nb")))
+        for bad, message in (("", "至少写一行"), (" \n \n", "至少写一行"),
+                             ("\n".join(str(n) for n in range(settings.LINES_MAX + 1)), "最多"),
+                             ("长" * (settings.LINE_CHARS + 1), "每行不超过")):
+            with self.subTest(bad=bad[:10]), self.assertRaisesRegex(settings.SettingError, message):
+                scope.parse(bad)
+        self.assertIsInstance(scope.default, tuple)
 
 
 class StoredValueTests(unittest.TestCase):
@@ -135,6 +148,13 @@ class StoredValueTests(unittest.TestCase):
                           ("默认值 4 小时", "2.5 小时", "管理员")],
                          [(c["old"], c["new"], c["actor"]) for c in changes])
         self.assertRegex(changes[0]["at"], r"^\d{4}-\d\d-\d\d \d\d:\d\d$")
+
+    def test_lines_round_trip_through_the_page(self):
+        item = settings.update("absorb_extract_include", "里程碑\n\n风险  和问题\n", actor="admin")
+        self.assertEqual(("lines", "里程碑\n风险 和问题", True), (item["kind"], item["value"], item["overridden"]))
+        self.assertEqual(("里程碑", "风险 和问题"), settings.get("absorb_extract_include"))
+        self.assertEqual("里程碑\n风险 和问题", db.get_setting("absorb_extract_include"))
+        self.assertIn("里程碑\n风险 和问题", settings.history("absorb_extract_include")[0]["new"])
 
     def test_describe_flags_invalid_and_out_of_range_values(self):
         db.set_setting("chat_timeout", "abc")

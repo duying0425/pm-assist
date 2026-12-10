@@ -246,25 +246,38 @@ def handle_card(value: dict, actor: str) -> dict:
         if not card:
             return {"toast": {"type": "info", "content": "没有更多待审建议"}}
         return {"toast": {"type": "info", "content": "已加载下一批"}, "card": {"type": "raw", "data": card}}
+    bulk = action in ("candidate_approve_all", "candidate_ignore_all")
+    handled_before = 0
     if action in ("candidate_approve", "candidate_ignore"):
         targets = [int(value.get("id", 0))]
-    elif action in ("candidate_approve_all", "candidate_ignore_all"):
-        targets = [c["id"] for c in db.get_candidates(ids) if c["status"] == "pending"]
+    elif bulk:
+        rows = db.get_candidates(ids)
+        targets = [c["id"] for c in rows if c["status"] == "pending"]
+        handled_before = len(rows) - len(targets)
     else:
         return {"toast": {"type": "info", "content": "该按钮已失效"}}
     approve = action.startswith("candidate_approve")
+    verb = "入库" if approve else "忽略"
     results = [review(candidate_id, actor, approve=approve) for candidate_id in targets]
     failed = [r for r in results if not r["ok"]]
-    if len(results) == 1:
+    if not bulk:
         toast = {"type": "success" if results[0]["ok"] else "error", "content": results[0]["message"][:60]}
+    elif not results:
+        # 本页已没有待审的（比如卡片还没刷新又点了一次）：说清楚，不报「已忽略 0 项」
+        toast = {"type": "info", "content": f"这一页的 {handled_before} 项都处理过了，没有要{verb}的"}
     else:
         done = len(results) - len(failed)
-        verb = "入库" if approve else "忽略"
-        content = f"已{verb} {done} 项" + (f"，{len(failed)} 项未处理：{failed[0]['message'][:30]}" if failed else "")
+        content = f"已{verb} {done} 项" + (f"，另外 {handled_before} 项之前已处理" if handled_before else "")
+        content += f"，{len(failed)} 项未处理：{failed[0]['message'][:30]}" if failed else ""
         toast = {"type": "error" if failed else "success", "content": content}
     import feishu
     shown = ids or targets
-    return {"toast": toast, "card": {"type": "raw", "data": feishu.build_candidates_card(db.get_candidates(shown))}}
+    remaining = None
+    if value.get("inbox"):
+        user = db.get_user(actor) if actor else None
+        remaining = sum(1 for c in _reviewable(user) if c["id"] not in set(shown) and not _stale(c))
+    card = feishu.build_candidates_card(db.get_candidates(shown), remaining=remaining)
+    return {"toast": toast, "card": {"type": "raw", "data": card}}
 
 
 def chat_batch(chat_id: str) -> list[dict]:

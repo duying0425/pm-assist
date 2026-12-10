@@ -68,7 +68,7 @@ PUSH_GAP = settings.define("candidate_push_gap_hours", group="待审建议", lab
                            default=4, minimum=0.5, maximum=168, unit="小时", description="……")
 gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 ```
-- 类型 `int` / `float` / `bool` / `choice`（`choices=((值, 名称), …)`）/ `text`（可带 `check=` 格式检查，如 `settings.hour_range`）。声明有误（类型、默认值越界、同名不同义）在导入时就报错。分组顺序见 `settings.GROUP_ORDER`，新分组排在后面。
+- 类型 `int` / `float` / `bool` / `choice`（`choices=((值, 名称), …)`）/ `text`（可带 `check=` 格式检查，如 `settings.hour_range`）/ `lines`（多行清单，每行一条，读出来是字符串元组，最多 20 行、每行 200 字，配置页用多行输入框）。声明有误（类型、默认值越界、同名不同义）在导入时就报错。分组顺序见 `settings.GROUP_ORDER`，新分组排在后面。
 - 读取用 `X.get()`，不要再直接 `db.get_setting("键", "默认")`。库里的值类型不对时记一次日志并回落到默认值；数字越界照用（直接写库的测试和排障值），范围只在后台修改时检查。
 - 写入：后台 `PATCH /admin/api/settings/{key}`（`settings.update`）校验后写库；`DELETE` 恢复默认（删掉这一行）；`GET /admin/api/settings/history` 看修改记录。`db.set_setting(key, value, actor=)` / `db.delete_setting` 在同一事务里写 `setting_changes`，飞书命令（如 `/admin review mode`）改的也有记录，修改人显示为「命令或系统」。接口只给库里仍是 active 的 super_admin（`web_admin.active_admin`）。
 - 守护测试 `tests/test_settings.py`：代码里直接 `get_setting` / `set_setting` 的键必须已声明，字面默认值必须与声明一致。`main.py` 的洗盘模式、历史条数和轨迹保留天数已改走注册表（声明在 `ai_client.py` / `agent.py`）；`/admin review mode` 仍直接写库，修改记录里显示为「命令或系统」。
@@ -88,7 +88,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.6`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.7`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -281,7 +281,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
-**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。v1.9.4 起每个键都由读它的模块用 `settings.define` 声明（1.9.5 加「资料吸收」组 9 项后共 34 项，以注册表为准，见「运行参数注册表」），后台「配置」页全部可改。
+**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。v1.9.4 起每个键都由读它的模块用 `settings.define` 声明（1.9.5 加「资料吸收」组 9 项后共 34 项，1.9.7 加提取范围 3 项后共 37 项，以注册表为准，见「运行参数注册表」），后台「配置」页全部可改。
 
 **setting_changes**（v1.9.4）：`id / key / old_value / new_value / actor(open_id，飞书命令或系统写入为空) / created_at(UTC)`，运行参数的修改记录；`old_value` / `new_value` 为 NULL 表示当时库里没有这一行，即默认值。由 `db.set_setting` / `db.delete_setting` 在同一事务里写，只追加。
 
@@ -293,7 +293,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **source_scans**：`id / project / started_at / finished_at / seen / added / changed / removed / changed_chars / complete / note / triggered_by(schedule 或 open_id)`，每次扫描一行，`/absorb` 用它统计最近 7 天每天的改动量。设置项：`source_scan_seconds`（默认 120）、`source_scan_entries`（默认 200000），超出时本次不完整，不标删除。
 
-**absorb_runs**（温故知新 2b 资料吸收，规格见 `docs/项目自动化/温故知新.md` 10.5–10.9）：`id / project / status(pending|queued|running|done|declined|expired|failed) / refs(JSON 计划的文件) / planned_files / planned_chars / include_history / requested_by(/absorb run 的人) / decided_by / message_id(确认卡，完成后原地更新) / day(北京时间，额度按它累计) / pushed_at / decided_at / started_at / finished_at / calls / chars / prompt_tokens / completion_tokens / files_done / deferred / proposed / confirmed / conflicts / dropped / error / created_at`，时间列 UTC。每次吸收一行；今日用量 = 当天各行 `calls`、`chars` 之和，每次模型调用后立即写入。设置项（后台「资料吸收」组）：`absorb_mode`（confirm 默认 | auto | off）、`absorb_settle_hours`（2）、`absorb_batch_chars`（20000）、`absorb_daily_calls`（10）、`absorb_daily_chars`（200000）、`absorb_memory_chars`（12000）、`absorb_max_tokens`（8000）、`absorb_timeout`（180）、`absorb_recent_days`（30，首次建档天数，声明在 `sources.py`）。
+**absorb_runs**（温故知新 2b 资料吸收，规格见 `docs/项目自动化/温故知新.md` 10.5–10.9）：`id / project / status(pending|queued|running|done|declined|expired|failed) / refs(JSON 计划的文件) / planned_files / planned_chars / include_history / requested_by(/absorb run 的人) / decided_by / message_id(确认卡，完成后原地更新) / day(北京时间，额度按它累计) / pushed_at / decided_at / started_at / finished_at / calls / chars / prompt_tokens / completion_tokens / files_done / deferred / proposed / confirmed / conflicts / dropped / error / created_at`，时间列 UTC。每次吸收一行；今日用量 = 当天各行 `calls`、`chars` 之和，每次模型调用后立即写入。设置项（后台「资料吸收」组）：`absorb_mode`（confirm 默认 | auto | off）、`absorb_settle_hours`（2）、`absorb_batch_chars`（20000）、`absorb_daily_calls`（10）、`absorb_daily_chars`（200000）、`absorb_memory_chars`（12000）、`absorb_max_tokens`（8000）、`absorb_timeout`（180）、`absorb_recent_days`（30，首次建档天数，声明在 `sources.py`）、`absorb_extract_include` / `absorb_extract_exclude`（提取范围：该提的、不该提的，`lines` 类型）、`absorb_max_changes`（8，每次最多提几条，印证不算）。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
@@ -377,7 +377,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **资料登记（温故知新 2a）**：`sources.scan(project)` 走 `workspace.service_scope`（已绑定且开启模型读取）和 `workspace.walk_files`，只登记有读取器的文件（`sources.register_reader(扩展名, fn)`，目前 `.md`/`.markdown` 按标题切节、`.txt` 按内容切段，每段不超过 3000 字）。大小和修改时间都没变就不读；读了以后按段落指纹比对，指纹忽略空白、标点、符号和大小写，只改排版不算改动；新增或改动字数只算指纹变了的段落。扫描不完整（超时或条目上限）时不标删除；新加的排除规则命中已登记的文件标为 `excluded`；`absorb_skips` 命中标为 `skipped`；读不了（超过 `TEXT_BYTES`、解码失败）标为 `error`，文件再变才重读。写库每 200 个文件一个事务。`scan_all` 每天北京时间 06:30 在线程里运行（`main._scan_sources`），`/absorb` 命令也在线程里执行。资料日期 `material_date`：路径中的日期（含文件名，如 `周报/1126.md`）优先，其次正文前 500 字中的日期，最后用修改时间。
 
-**资料吸收（温故知新 2b）**：形状固定，在 `absorb.py` 里编排，不进对话工具循环。06:30 扫描后 `absorb.plan_all` 为有待吸收资料（`pending_items`：有新指纹、已静置、不是从没读过的 30 天前历史资料）的项目建一行 `absorb_runs`；`confirm` 模式下 `push_requests`（每 10 分钟，避开免打扰时段）把确认卡私聊发给项目 PM 和管理员，`absorb.handle_card` 处理「开始吸收」「今天不吸收」（`access.can_manage_absorb`，经 `main._answer_in_time`）。`absorb.run_next` 每 20 秒取一个排队的执行（`execute`）：`_load` 重读文件、只取未读段落，`_pack` 按约 `absorb_batch_chars` 字打包并受当日额度限制，每批 `memory_context` 挑相关记忆（待办、事项、待审建议、人员、组织、缺口标记），`call_model`（OpenRouter 兼容，温度 0，JSON）后 `judge` 做旧不盖新、印证、过期行动项和冲突分拣，`candidates.queue(project, "file", proposals)` 入队（模型输出也经 `ledger.from_proposal`），印证调 `db.mark_verified`，读过的段落 `_save_absorbed` 写回 `source_items`。冲突 `resolve_conflicts` 先 `workspace.grep` 找旧说法依据，分不出先后的合成一次调用核对。完成后结果卡原地更新，点「开始吸收」的人立即收到这批待审建议（`candidates.send_to`）。重启时 `absorb.recover` 把进行中的标为失败。`/absorb run 项目 [目录或文件]` 不等静置，点名目录时连历史资料一起读。
+**资料吸收（温故知新 2b）**：形状固定，在 `absorb.py` 里编排，不进对话工具循环。06:30 扫描后 `absorb.plan_all` 为有待吸收资料（`pending_items`：有新指纹、已静置、不是从没读过的 30 天前历史资料）的项目建一行 `absorb_runs`；`confirm` 模式下 `push_requests`（每 10 分钟，避开免打扰时段）把确认卡私聊发给项目 PM 和管理员，`absorb.handle_card` 处理「开始吸收」「今天不吸收」（`access.can_manage_absorb`，经 `main._answer_in_time`）。`absorb.run_next` 每 20 秒取一个排队的执行（`execute`）：`_load` 重读文件、只取未读段落，`_pack` 按约 `absorb_batch_chars` 字打包并受当日额度限制，每批 `memory_context` 挑相关记忆（待办、事项、待审建议、人员、组织、缺口标记），`call_model`（OpenRouter 兼容，温度 0，JSON；系统提示由 `extract_system()` 拼出，提取范围和条数上限来自后台设置，格式和安全规则固定；输出被截断时 `salvage` 取已完整的变更，`_cap` 截掉超出条数的）后 `judge` 做旧不盖新、印证、过期行动项和冲突分拣，`candidates.queue(project, "file", proposals)` 入队（模型输出也经 `ledger.from_proposal`），印证调 `db.mark_verified`，读过的段落 `_save_absorbed` 写回 `source_items`。冲突 `resolve_conflicts` 先 `workspace.grep` 找旧说法依据，分不出先后的合成一次调用核对。完成后结果卡原地更新，点「开始吸收」的人立即收到这批待审建议（`candidates.send_to`）。重启时 `absorb.recover` 把进行中的标为失败。`/absorb run 项目 [目录或文件]` 不等静置，点名目录时连历史资料一起读。
 
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 

@@ -122,6 +122,36 @@ class ChatQueueTests(IntakeTestCase):
         self.assertIn("本项目不存在", db.get_candidate(ids[0])["error"])
         self.assertIn("未入库", str(out["card"]))
 
+    def test_bulk_click_says_what_it_did_and_a_repeat_click_says_nothing_is_left(self):
+        self.submit("整理纪要", "发报告", "约评审")
+        ids = [c["id"] for c in candidates.chat_batch("chat")]
+        candidates.handle_card({"action": "candidate_ignore", "id": ids[0], "ids": ids}, "pm")
+        out = candidates.handle_card({"action": "candidate_ignore_all", "ids": ids}, "pm")
+        self.assertEqual("已忽略 2 项，另外 1 项之前已处理", out["toast"]["content"])
+        # the card had not refreshed yet and the button is pressed again: say so, not 「已忽略 0 项」
+        again = candidates.handle_card({"action": "candidate_ignore_all", "ids": ids}, "pm")
+        self.assertEqual("info", again["toast"]["type"])
+        self.assertEqual("这一页的 3 项都处理过了，没有要忽略的", again["toast"]["content"])
+        self.assertEqual({"ignored"}, {db.get_candidate(i)["status"] for i in ids})
+
+    def test_inbox_card_keeps_the_next_batch_after_a_click_and_chat_cards_do_not_count_the_inbox(self):
+        queued, _ = candidates.queue("719", "file", [{"kind": "new_todo", "title": f"资料里的事{n}"}
+                                                     for n in range(candidates.PAGE + 3)])
+        card = candidates.inbox_card(db.get_user("pm"))
+        self.assertIn("还有 3 条", str(card))
+        self.assertIn("'inbox': 1", str(card))
+        page = queued[:candidates.PAGE]
+        out = candidates.handle_card({"action": "candidate_ignore_all", "ids": page, "inbox": 1}, "pm")
+        self.assertEqual("已忽略 10 项", out["toast"]["content"])
+        self.assertIn("还有 3 条", str(out["card"]))
+        self.assertIn("candidate_more", str(out["card"]))
+        self.submit("整理纪要")
+        chat = [c["id"] for c in candidates.chat_batch("chat")]
+        self.assertNotIn("'inbox'", str(candidates.handle_card({"action": "candidate_ignore", "id": chat[0],
+                                                                  "ids": chat}, "pm")["card"]))
+        self.assertNotIn("收件箱里还有", str(candidates.handle_card({"action": "candidate_ignore", "id": chat[0],
+                                                                       "ids": chat}, "pm")["card"]))
+
     def test_expired_changes_are_not_written_and_not_proposed_again(self):
         self.submit("整理纪要")
         queued = candidates.chat_batch("chat")[0]["id"]
