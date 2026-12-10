@@ -23,7 +23,7 @@
 - 镜像：`pm-assist:<版本>-<提交>`，每版 `FROM` 上一版镜像，只复制变化的文件；离线构建（`--network=none`），新增 Python 依赖用固定哈希的 wheel 放进发布目录
 - 公网：`https://pm.tmhcorps.cn` → Cloudflare → NAS 反向代理 → `127.0.0.1:18080` gateway
 - 飞书 Webhook：`https://pm.tmhcorps.cn/webhook/feishu`；统一收件：`https://pm.tmhcorps.cn/api/ingest`
-- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），以它为模板；更早的模板仍断言单独的 719 挂载，不要再用
+- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），更早的模板仍断言单独的 719 挂载，不要再用。`releases/admin-scope-93ed8ce/ship.py` 起切换后等网关就绪最长 240 秒（原 55 秒，NAS 磁盘慢时冷启动要 1–2 分钟，见「已知坑」），以它为模板
 
 ## AI 调用规范
 **必须用 OpenRouter 兼容接口，不得使用 anthropic 包。**
@@ -88,7 +88,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.7`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.8`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -337,6 +337,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **用户会话统计**：
 - `get_user_conv_stats()` → `{open_id: {chat_count, msg_count}}`，Web 管理后台 `/api/users` 用此为每个用户附加会话统计
 - `/admin stats` 输出末行：「会话：X 个会话 / Y 条消息」（全局汇总）
+- `get_system_stats(projects=None)` → Web 后台概览；给项目清单（PM）时只统计这些项目，`conv_chat_count` / `conv_msg_count` 为 None（会话数是全局的，不给 PM）
 
 **洗盘相关**：
 - `save_nightly_review(content, project)` / `get_latest_nightly_review(project=None)` → 按项目存取洗盘报告；`project=None` 时返回全局最新一条（兜底）
@@ -403,6 +404,13 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 | /review run（洗盘执行） | ✗ | ✗ | ✓ | ✓ |
 | /status run（状态汇报） | ✗ | ✗ | ✓ | ✓ |
 | /admin 系列 | ✗ | ✗ | ✗ | ✓ |
+
+### Web 后台权限（v1.9.8）
+- 数据接口每次按库里的账号判断（`web_admin.staff_user`：active 的 pm 或 super_admin；`web_admin.active_admin`：active 的 super_admin），会话 cookie 只证明登录过，停用或降级后下一次请求即 403。`/api/me` 返回库里的角色和 `projects`。
+- 管理员看全部项目；PM 只看、只改自己负责的项目（`access.projects_of`，含另外加入的项目）：知识库、待办、项目范围的预设、用户列表、概览统计。点名别的项目或改别的项目的条目返回 403。
+- 新建事项、待办时项目必填，经 `access.check_project` 检查（「默认」和关闭的项目返回 400）；条目所属的项目不能在后台改（传了不同的 `project` 返回 400）。
+- 部门、全局、客户范围的预设 PM 只读；应用日志、组织、配置、新建项目、改用户只给管理员。改用户检查角色、状态和项目，不能在后台改自己的角色或状态。
+- 测试：`tests/test_admin_scope.py`。新增后台接口时用 `Depends(staff_user)` 并按项目过滤，或 `Depends(active_admin)`；不要再用只看会话的 `require_auth` 取数据。
 
 ### 注册与加入项目
 1. 用户发 `/start` 查看项目列表
@@ -703,12 +711,14 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **同步阻塞的工具 handler 会被放进线程执行**（`asyncio.to_thread`），不要在 handler 里调用依赖事件循环的代码；需要异步时把 handler 写成 `async def`。
 - **部署要带上 `agent.py`、`agent_tools.py`、`skills/`**：缺少 `skills/` 时只是没有可加载的方法，缺少前两个文件服务无法启动。
 - **回退到 v1.7.1**：直接运行旧镜像即可，v1.8.0 的表和列都是新增；只想恢复整份台账注入时设 `agent_context=full`。
+- **NAS 磁盘慢时容器冷启动慢**：2026-12-10 实测 `import main` 约 33 秒，business 从启动到就绪约 1 分 50 秒（同日另一次 32 秒）。`ship.py switch` 的就绪等待原为 55 秒，曾因此误判失败并回退（回退的容器同样慢，服务中断约 5 分钟）；`releases/admin-scope-93ed8ce/ship.py` 起放宽到 240 秒。切换前可先用 `docker run --rm … python -X importtime -c "import main"` 估一下冷启动时间。
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 - **线上表结构可能与 `init_db` 的建表语句不同**：`CREATE TABLE IF NOT EXISTS` 不改旧表，测试用的新库与线上库的列默认值会不一致。时间列尤其注意：`conversations`、`processed_events`、`agent_continuations` 默认 `CURRENT_TIMESTAMP`（UTC），facts、todos、meetings、agent_traces 等默认 `datetime('now','localtime')`，随容器 `TZ`。business 自 2026-12-02 起设 `TZ: Asia/Shanghai`；2026-11-28 迁入 NAS 至 12-02 09:34 之间，按本地时间写的列实为 UTC。读写时间前用 `sqlite_master` 查线上实际定义。
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.9.7，镜像 `pm-assist:1.9.7-2509383`（2026-12-10 09:43 切换，发布目录 `releases/extract-scope-2509383`，上一版 `1.9.6-2534009`）**；以飞书 `/version` 为准。本版收紧资料吸收的提取范围并做成后台设置（「资料吸收」组新增「提取范围：该提的」「提取范围：不该提的」「每次最多提几条」，注册表新增 `lines` 多行类型，共 37 项），输出被截断时取已完整的变更不再拆批；待审建议卡批量按钮写明处理了几项、之前已处理几项，收件箱式卡片点完后保留「下一批」。起因是首日用户看过的 20 条建议全部忽略，且约 6 次调用因思考加输出超过 8000 token 被截断。发布检查 279 项测试在 Linux 通过，线上库副本上演练了改提取范围和批量忽略；上线后 `live.py`、公网 `/api/ingest` 和 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261210T014315Z-pre-extract-scope-tkc6r2uq`。下次发版以 `releases/extract-scope-2509383/ship.py` 为模板。
+- **线上版本：v1.9.8，镜像 `pm-assist:1.9.8-93ed8ce`（2026-12-10 12:05 切换，发布目录 `releases/admin-scope-93ed8ce`，上一版 `1.9.7-2509383`）**；以飞书 `/version` 为准。本版后台按项目收权限（见「Web 后台权限（v1.9.8）」）：PM 只看、只改自己负责的项目，共用预设只读，日志、组织、配置、改用户只给管理员，角色每次按库里的账号判断。发布检查 286 项测试在 Linux 通过，在线上库副本上以管理员和每个 PM 调后台接口核对范围；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/facts`、`/admin/api/me`（401）均通过，切换前备份 `backups/20261210T040528Z-pre-admin-scope-e1xgvtk2`。第一次切换（09:52）因新容器 55 秒内没就绪自动回退，服务中断约 5 分钟；就绪等待放宽到 240 秒后第二次切换成功。
+- 上一版 `1.9.7-2509383`（2026-12-10 09:43 切换，发布目录 `releases/extract-scope-2509383`，上一版 `1.9.6-2534009`）：本版收紧资料吸收的提取范围并做成后台设置（「资料吸收」组新增「提取范围：该提的」「提取范围：不该提的」「每次最多提几条」，注册表新增 `lines` 多行类型，共 37 项），输出被截断时取已完整的变更不再拆批；待审建议卡批量按钮写明处理了几项、之前已处理几项，收件箱式卡片点完后保留「下一批」。起因是首日用户看过的 20 条建议全部忽略，且约 6 次调用因思考加输出超过 8000 token 被截断。发布检查 279 项测试在 Linux 通过，线上库副本上演练了改提取范围和批量忽略；上线后 `live.py`、公网 `/api/ingest` 和 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261210T014315Z-pre-extract-scope-tkc6r2uq`。下次发版以 `releases/extract-scope-2509383/ship.py` 为模板。
 - 上一补丁 `1.9.6-2534009`（2026-12-10 09:19 切换，发布目录 `releases/absorb-fix-2534009`，上一版 `1.9.6-192139e`）：本补丁只换 `absorb.py`：解绑或关掉模型读取的项目不再出吸收计划，发确认卡、点「开始吸收」和 `/absorb run` 也先确认项目可读（`absorb.unreadable`）。发布检查 271 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过，切换前备份 `backups/20261210T011937Z-pre-absorb-fix-tfa7u0bj`。本版 `ship.py` 起切换前先检查没有排队或进行中的资料吸收（重启会把进行中的标为失败），迁移演练的沙箱也带 work 根目录的只读挂载；下次发版以它为模板。
 - 上一版 `1.9.6-192139e`（2026-12-09 22:55 切换，发布目录 `releases/org-admin-192139e`，上一版 `1.9.5-ab77da8`）：本版新增后台「组织」页（仅管理员）：多层树、拖动改挂、编辑名称/所属/职务/上级/别名、加下级、停用；`people.py` 的 `add_node` / `change_node` / `remove_node` / `tree` 由 `/admin org` 命令和 `/admin/api/org` 接口共用同一套规则。发布检查 270 项测试在 Linux 通过，并在线上库副本上做了一次组织改动往返；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/org`（401）均通过，切换前备份 `backups/20261209T145455Z-pre-org-admin-1relz2z5`。线上 12 名人员仍未归属、未设上级，可在后台「组织」页拖进树里。
 - 上一版 `1.9.5-ab77da8`（2026-12-09 22:31 切换，发布目录 `releases/absorb-2b-ab77da8`，上一版 `1.9.4-b8d6391`）：本版新增温故知新 2b 资料吸收（`absorb.py`，见「资料吸收（温故知新 2b）」）：每天 06:30 扫描后给有改动资料的项目发「📚 资料吸收」确认卡，点「开始吸收」才调模型，结果进待审建议；新表 `absorb_runs`，facts/todos 加 `last_verified_at`，后台「资料吸收」组 9 项设置，`/absorb run`。发布检查 266 项测试在 Linux 通过，线上库副本迁移两遍正常；上线后 `live.py`、公网 `/api/ingest` 和 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261209T143124Z-pre-absorb-2b-ij1cuea5`。上线时 719 待读 221 份约 68 万字（约 35 次调用，按默认上限约 4 天）、本田 6 份约 5.3 万字。2026-12-10 杜莹芳点卡完成两个项目的首次吸收：719 用满当天 10 次调用读约 7.1 万字、提出 29 条，本田 10 次约 9.4 万字、24 条（记有一批模型输出被截断）；提取质量（准确率 ≥70%、召回 ≥60%）待验收。本版起上传发布包改用 `cat 包 | ssh nas-cf 'cat > …'` 并核对 md5（`< 包` 重定向曾传成空文件）。
@@ -723,7 +733,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 上一补丁 `1.8.2-b0079e4`（2026-12-02 11:21）：关闭「默认」项目，未绑定用户解析为已关闭的保留项目；分拣只给本人项目；修复 `projects.updated_at` 缺列；164 项测试通过。
 - 上一补丁 `1.8.2-6e35b7f`（2026-12-02 09:50）：回放给模型的用户消息带北京时间的发送时间，business 加 `TZ: Asia/Shanghai`；161 项测试通过。`1.8.2-588a674`（2026-12-01 17:26）：模型判断与工作无关的资料转人工分拣，待分拣卡去掉「私人」；158 项测试通过。`1.8.2-b2b9929`（16:34）：模型分拣结束后原地更新登记回执。`1.8.2-15b691d`（15:58）：管理员在对话中按本人项目的 PM 取数。飞书现场效果待验证。
 - 上一版 v1.8.2（`1.8.2-e44fd0d`，2026-12-01 14:38）：发布检查 146 项测试通过；真实模型回放 v1.8.0 与 v1.8.2 两套题集 19 题全部达标且无泄露，答复规范符合率 47/69。
-- Web 后台地址：`https://pm.tmhcorps.cn/admin/`（飞书 OAuth 认证，super_admin / pm 可访问）
+- Web 后台地址：`https://pm.tmhcorps.cn/admin/`（飞书 OAuth 认证，super_admin / pm 可访问；v1.9.8 起 PM 只看、只改自己负责的项目）
 - Web 后台头部显示当前版本号（`/api/version` 接口读取 VERSION 文件）
 - Web 后台支持完整 URL 路由：tab 切换和编辑框均同步地址栏，支持浏览器前进/后退，可直接分享 `?tab=facts&edit=82` 深链
 - `init_db()` 自动创建所有表、索引、幂等执行种子数据，**无需手动迁移**（seed.py / seed_yadi.py / migrate_v2.py 均已内化删除）
@@ -748,7 +758,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
-- [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
+- [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口（v1.9.8）、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`
