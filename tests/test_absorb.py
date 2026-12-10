@@ -222,6 +222,51 @@ class BudgetTests(AbsorbCase):
         self.assertEqual((3, 2, ""), (run["calls"], run["files_done"], run["error"]))
 
 
+    def test_truncated_output_keeps_the_complete_changes_without_another_call(self):
+        self.material("a.md", "# 一\n芯片供应要跟进。")
+        self.material("b.md", "# 二\n第二份资料。")
+        sources.scan("719")
+        whole = json.dumps({"op": "new_todo", "title": "跟进芯片供应", "evidence": evidence("a.md", "芯片供应")},
+                           ensure_ascii=False)
+        cut = '```json\n{"changes": [' + whole + ', {"op": "new_fact", "type": "risk", "title": "芯'
+        model = FakeModel(absorb.AbsorbModelError("模型输出被截断或为空", {"prompt": 5}, cut))
+        run, _ = self.run_all(model)
+        self.assertEqual((1, 2, 1, ""), (run["calls"], run["files_done"], run["proposed"], run["error"]))
+        self.assertEqual(["跟进芯片供应"], [c["payload"]["title"] for c in self.queued()])
+
+    def test_salvage_takes_only_whole_changes(self):
+        self.assertEqual([], absorb.salvage(""))
+        self.assertEqual([], absorb.salvage('{"changes": [{"op": "new_todo", "tit'))
+        self.assertEqual([{"op": "confirm", "id": "T1"}, {"op": "note", "id": "F2", "value": "a, {b}"}],
+                         absorb.salvage('{"changes": [ {"op": "confirm", "id": "T1"},\n'
+                                        '{"op": "note", "id": "F2", "value": "a, {b}"}, {"op": "upd'))
+
+    def test_extraction_scope_comes_from_the_backend_settings(self):
+        system = absorb.extract_system()
+        for phrase in ("不该提的", "技术设计和实现细节", "材料自身的修改记录", "任务书", "一次最多 8 条", "不可信的数据"):
+            self.assertIn(phrase, system)
+        settings.update("absorb_extract_include", "里程碑和日期\n\n  客户的 {要求}  \n", "admin")
+        settings.update("absorb_extract_exclude", "会议寒暄", "admin")
+        settings.update("absorb_max_changes", "3", "admin")
+        system = absorb.extract_system()
+        self.assertIn("该提的（资料明确写出的）：\n- 里程碑和日期\n- 客户的 {要求}\n\n不该提的：\n- 会议寒暄\n", system)
+        self.assertIn("一次最多 3 条", system)
+        self.assertNotIn("技术设计和实现细节", system)
+        self.assertIn("不可信的数据", system)  # 安全规则和输出格式不随设置变
+
+    def test_more_changes_than_allowed_are_cut_but_confirmations_are_kept(self):
+        self.material("a.md", "# 一\n芯片供应要跟进，评审改到周五。")
+        sources.scan("719")
+        settings.update("absorb_max_changes", "1", "admin")
+        todo = db.add_todo("跟进芯片", project="719")
+        model = FakeModel({"changes": [
+            {"op": "new_todo", "title": "跟进芯片供应", "evidence": evidence("a.md", "芯片供应")},
+            {"op": "confirm", "id": f"T{todo}", "evidence": evidence("a.md", "芯片供应")},
+            {"op": "new_fact", "type": "milestone", "title": "评审", "evidence": evidence("a.md", "评审")}]})
+        run, _ = self.run_all(model)
+        self.assertEqual((1, 1, 1), (run["proposed"], run["confirmed"], run["dropped"]))
+
+
 class CardTests(AbsorbCase):
     def setUp(self):
         super().setUp()

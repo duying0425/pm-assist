@@ -25,7 +25,8 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-KINDS = ("int", "float", "bool", "choice", "text")
+KINDS = ("int", "float", "bool", "choice", "text", "lines")
+LINES_MAX, LINE_CHARS = 20, 200  # lines：多行清单（每行一条），读出来是字符串元组
 # 配置页的分组顺序；没列在这里的新分组按首次声明的顺序排在后面
 GROUP_ORDER = ("AI 模型", "对话与工具循环", "AI 洗盘", "待审建议", "资料与收件", "资料吸收", "系统")
 IMMEDIATE = "立即生效"
@@ -60,6 +61,19 @@ class Setting:
 
         范围只在写入时检查（check_range=True）。读取时库里的数字即使超出范围也照用：那是有人
         直接写进库的（测试、排障），悄悄换成默认值反而难查；类型不对才回落到默认值。"""
+        if self.kind == "lines":
+            items = raw if isinstance(raw, (list, tuple)) else str(raw if raw is not None else "").splitlines()
+            lines = tuple(line for line in (" ".join(str(item).split()) for item in items) if line)
+            if not lines:
+                raise SettingError("至少写一行。")
+            if len(lines) > LINES_MAX:
+                raise SettingError(f"最多 {LINES_MAX} 行。")
+            if any(len(line) > LINE_CHARS for line in lines):
+                raise SettingError(f"每行不超过 {LINE_CHARS} 字。")
+            problem = self.check("\n".join(lines)) if self.check else None
+            if problem:
+                raise SettingError(problem)
+            return lines
         text = str(raw).strip() if raw is not None else ""
         if self.kind == "bool":
             word = text.lower()
@@ -101,6 +115,8 @@ class Setting:
         if self.kind == "float":
             value = float(value)
             return str(int(value)) if value.is_integer() else repr(value)
+        if self.kind == "lines":
+            return "\n".join(value)
         return str(value)
 
     def label_of(self, value: Any) -> str:
@@ -166,7 +182,7 @@ def define(key: str, *, label: str, group: str, description: str, kind: str, def
         raise ValueError(f"setting {key}: unknown kind {kind!r}")
     if kind == "choice" and not choices:
         raise ValueError(f"setting {key}: choice needs choices")
-    if check is not None and kind != "text":
+    if check is not None and kind not in ("text", "lines"):
         raise ValueError(f"setting {key}: check only applies to text")
     if (minimum is not None or maximum is not None) and kind not in ("int", "float"):
         raise ValueError(f"setting {key}: minimum/maximum only apply to numbers")

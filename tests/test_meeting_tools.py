@@ -244,7 +244,7 @@ class MeetingToolTests(IntakeTestCase):
         self.assertEqual("pending", db.get_candidate(queued)["status"])
         for who, action, expected in (("other-pm", "candidate_approve", "error"),
                                       ("pm", "candidate_approve", "success"),
-                                      ("pm", "candidate_approve_all", "success")):
+                                      ("pm", "candidate_approve_all", "info")):  # 本页已没有待审的
             card = await main._handle_card_trigger(
                 {"operator": {"open_id": who}, "action": {"value": {"action": action, "id": queued, "ids": [queued]}}})
             self.assertEqual(expected, card["toast"]["type"])

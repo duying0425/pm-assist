@@ -739,6 +739,8 @@ async function loadSettings(){
 function renderSettingValue(s){
   if(s.kind==='choice'||s.kind==='bool')
     return bdg(s.value_label,s.kind==='bool'&&s.value==='0'?'#f1f5f9':'#dbeafe',s.kind==='bool'&&s.value==='0'?'#64748b':'#1e40af');
+  if(s.kind==='lines')
+    return`<div style="font-size:12px;white-space:pre-line;overflow-wrap:anywhere">${esc(s.value_label)}</div>`;
   return`<code style="background:#f1f5f9;padding:2px 6px;border-radius:4px;font-size:12px;overflow-wrap:anywhere">${esc(s.value_label)}</code>`;
 }
 
@@ -751,6 +753,8 @@ function settingInput(s){
     const bounds=(s.min!=null?` min="${s.min}"`:'')+(s.max!=null?` max="${s.max}"`:'');
     return`<input id="s-value" type="number" step="${s.kind==='int'?1:'any'}"${bounds} value="${escA(s.value)}">`;
   }
+  if(s.kind==='lines')
+    return`<textarea id="s-value" rows="9" placeholder="每行一条">${esc(s.value)}</textarea>`;
   return`<input id="s-value" value="${escA(s.value)}">`;
 }
 
@@ -781,7 +785,7 @@ async function showSettingHistory(){
     <tbody>${rows.map(r=>`<tr>
       <td class="date">${esc(r.at)}</td>
       <td style="font-size:12px">${esc(r.label)}${r.group?`<div class="date">${esc(r.group)}</div>`:''}</td>
-      <td style="font-size:12px">${esc(r.old)} → ${esc(r.new)}</td>
+      <td style="font-size:12px;white-space:pre-line">${esc(r.old)} → ${esc(r.new)}</td>
       <td style="font-size:12px">${esc(r.actor)}</td>
     </tr>`).join('')}</tbody></table></div>`
     :'<p style="color:var(--muted)">还没有修改记录。</p>';

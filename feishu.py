@@ -1076,9 +1076,13 @@ def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
     return "\n".join(lines)
 
 
-def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
-    """待审建议卡（温故知新统一审核卡）：所有来源共用。按钮只带内部编号，状态每次从数据库读出后重建。"""
+def build_candidates_card(items: list[dict], *, remaining: int | None = None) -> dict:
+    """待审建议卡（温故知新统一审核卡）：所有来源共用。按钮只带内部编号，状态每次从数据库读出后重建。
+
+    remaining 不是 None 的是收件箱式的卡（私聊推送、/inbox、吸收后发给点开始的人）：按钮带上 inbox，
+    点完后重建卡片时重新数收件箱里还有多少，「下一批」一直在；对话里的卡不带，群里也不显示收件箱数量。"""
     ids = [c["id"] for c in items]
+    base = {"ids": ids, **({"inbox": 1} if remaining is not None else {})}
     mixed = len({c.get("project") or "" for c in items}) > 1
     groups: dict[str, list[dict]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
     for candidate in items:
@@ -1098,7 +1102,7 @@ def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
                     columns.append({"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
                                     "elements": [{"tag": "button", "text": {"tag": "plain_text", "content": label},
                                                   "type": kind,
-                                                  "value": {"action": action, "id": candidate["id"], "ids": ids}}]})
+                                                  "value": {"action": action, "id": candidate["id"], **base}}]})
             elements.append({"tag": "column_set", "flex_mode": "none", "columns": columns})
         elements.append({"tag": "hr"})
     if elements and elements[-1]["tag"] == "hr":
@@ -1119,14 +1123,14 @@ def build_candidates_card(items: list[dict], *, remaining: int = 0) -> dict:
         notes.append("点「入库」后才写进台账" + ("，新增待办入库后才会出现在 /todo list。" if new_todo else "。"))
         buttons += [
             {"tag": "button", "text": {"tag": "plain_text", "content": "本页全部入库"}, "type": "primary",
-             "value": {"action": "candidate_approve_all", "ids": ids}},
+             "value": {"action": "candidate_approve_all", **base}},
             {"tag": "button", "text": {"tag": "plain_text", "content": "本页全部忽略"}, "type": "danger",
-             "value": {"action": "candidate_ignore_all", "ids": ids}},
+             "value": {"action": "candidate_ignore_all", **base}},
         ]
-    if remaining > 0:
+    if (remaining or 0) > 0:
         notes.append(f"收件箱里还有 {remaining} 条待审建议，可随时私聊发 /inbox 查看。")
         buttons.append({"tag": "button", "text": {"tag": "plain_text", "content": "下一批"}, "type": "default",
-                        "value": {"action": "candidate_more", "ids": ids}})
+                        "value": {"action": "candidate_more", **base}})
     if notes:
         elements.extend([{"tag": "hr"}, _md("\n".join(notes))])
     if buttons:
