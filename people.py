@@ -10,6 +10,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Iterable
 
 import access
@@ -106,7 +107,12 @@ def normalize_name(raw, titles: Iterable[str] | None = None) -> NameKey:
     Full-width to half-width (NFKC), case-folded, spaces and · . removed, trailing qualifiers in brackets
     dropped (「张三（东软）」, 「Li Si (client)」). Latin names in any word order share a key.
     """
-    value = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    return _normalize(str(raw or ""), tuple(HONORIFICS.get() if titles is None else titles))
+
+
+@lru_cache(maxsize=8192)  # names repeat across many items; the result depends only on the arguments
+def _normalize(raw: str, titles: tuple[str, ...]) -> NameKey:
+    value = unicodedata.normalize("NFKC", raw).strip()
     while (trimmed := _QUALIFIER.sub("", value)) != value:
         value = trimmed
     if not value or PLACEHOLDER.match(value):
@@ -117,8 +123,7 @@ def normalize_name(raw, titles: Iterable[str] | None = None) -> NameKey:
     if len(words) > 1 and all(word.isascii() and word.isalpha() for word in words):
         keys.append("".join(sorted(words)))
     stem = title = ""
-    for word in sorted({_fold(t).replace(" ", "") for t in (HONORIFICS.get() if titles is None else titles)},
-                       key=len, reverse=True):
+    for word in sorted({_fold(t).replace(" ", "") for t in titles}, key=len, reverse=True):
         if word and len(text) > len(word) and text.endswith(word):
             stem, title = text[:-len(word)], word
             break
@@ -148,6 +153,7 @@ class NameIndex:
         self._by_name: dict[str, set[str]] = defaultdict(set)
         self._by_alias: dict[str, set[str]] = defaultdict(set)
         self._of_user: dict[str, str] = {}
+        self._resolved: dict[str, ResolvedPerson] = {}
         accounts = {row["open_id"]: row for row in users}
         linked = {row["feishu_id"] for row in persons if row["feishu_id"] in accounts}
         loose_users, loose_people = defaultdict(list), defaultdict(list)
@@ -203,8 +209,13 @@ class NameIndex:
     def resolve(self, raw) -> ResolvedPerson:
         """exact: one person; ambiguous: several share the name or alias; title: 「吕总」, any person of that surname
         (2–4 characters); unknown: nobody on record, identity n:<name> so the same stranger can be recognised again."""
-        name = self.key(raw)
         written = str(raw or "").strip()
+        if written not in self._resolved:
+            self._resolved[written] = self._resolve(written)
+        return self._resolved[written]
+
+    def _resolve(self, written: str) -> ResolvedPerson:
+        name = self.key(written)
         if not name.text:
             return ResolvedPerson(written, "none")
         found, _ = self._hits(name)

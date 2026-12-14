@@ -12,6 +12,8 @@ import access
 import db
 import intake
 import people
+import roster
+import settings
 
 log = logging.getLogger(__name__)
 MODEL_ROUTING_TIMEOUT = 60
@@ -20,10 +22,33 @@ MODEL_ROUTING_MAX_TOKENS = 1500
 _LABELS = {
     "explicit": "调用方指定",
     "name": "名称/别名命中",
+    "participants": "参会人匹配",
     "model": "模型高把握分拣",
     "manual": "人工分拣",
     "personal": "私人资料",
 }
+
+# ── 按资料里提到的人分拣（roster.py 打分，这里决定怎么用） ──
+_GROUP = "资料与收件"
+PEOPLE_MODE = settings.define(
+    "routing_people_mode", group=_GROUP, label="按参会人分拣", kind="choice", default="shadow",
+    choices=(("off", "关闭"), ("shadow", "只记录，不影响分拣"), ("hint", "只给模型线索"),
+             ("on", "可直接归入，并给模型线索")),
+    description="名称规则定不下来时，把资料里的人和上传人各项目的成员、台账负责人、历史资料参会人对照打分。"
+                "「只记录」把打分结果写进分拣历史，用来对照规则本来会怎么分；出问题时改回「关闭」即恢复原分拣。")
+PEOPLE_MIN_SCORE = settings.define(
+    "routing_people_min_score", group=_GROUP, label="参会人分拣：最低得分", kind="float", default=1.5,
+    minimum=0.1, maximum=20, unit="分", description="第一名项目的得分至少这么高才直接归入。")
+PEOPLE_MARGIN = settings.define(
+    "routing_people_margin", group=_GROUP, label="参会人分拣：领先倍数", kind="float", default=2.0,
+    minimum=1, maximum=20, unit="倍", description="第一名至少是第二名的这么多倍才直接归入；第二名为 0 时视为满足。")
+PEOPLE_MIN_PEOPLE = settings.define(
+    "routing_people_min_people", group=_GROUP, label="参会人分拣：专属人数", kind="int", default=2,
+    minimum=1, maximum=10, unit="人",
+    description="第一名项目里只和该项目有关的人至少几位才直接归入。一对一沟通只有一位，默认交给模型判断。")
+PEOPLE_LOOKBACK = settings.define(
+    "routing_people_lookback_days", group=_GROUP, label="参会人分拣：历史回看", kind="int", default=180,
+    minimum=7, maximum=730, unit="天", description="项目人员画像只看这么多天内已归入项目的资料。")
 
 
 @dataclass(frozen=True)
@@ -47,6 +72,7 @@ class RoutingInput:
     explicit_project: str | None = None
     linked: LinkedItem | None = None
     link_warning: str = ""
+    move_command: str = ""  # how a user corrects the routing, e.g. /meeting move
 
 
 @dataclass
@@ -57,6 +83,7 @@ class Route:
     reason: str = ""
     warnings: list[str] = field(default_factory=list)
     archived: bool = False
+    detail: dict = field(default_factory=dict)  # what the rules saw, e.g. {"people": ...}; kept in the history
 
     @property
     def status(self) -> str:
@@ -65,7 +92,7 @@ class Route:
         return "active" if self.project or self.visibility == "personal" else "unassigned"
 
     def evidence(self) -> dict:
-        return {"routed_by": self.routed_by, "reason": self.reason}
+        return {"routed_by": self.routed_by, "reason": self.reason, **({"detail": self.detail} if self.detail else {})}
 
 
 def project_label(item: dict) -> str:
@@ -141,13 +168,41 @@ def route(item: RoutingInput, uploader: dict, *, conn=None) -> Route:
     matches = _name_matches(item, [p for p in db.list_projects(conn=conn) if p["name"] in candidates])
     if len(matches) == 1:
         project, term = matches[0]
-        return Route(project, routed_by="name", reason=f"project_hint 或标题唯一命中「{term}」", warnings=warnings)
+        decided = Route(project, routed_by="name", reason=f"project_hint 或标题唯一命中「{term}」", warnings=warnings)
+        return _people_route(decided, item, uploader, candidates, conn=conn)
     if matches:
         names = "、".join(project for project, _ in matches)
-        reason = f"名称或别名同时命中多个项目：{names}，需要模型分拣"
-    else:
-        reason = "规则未能确定项目，需要模型分拣"
-    return Route(reason=reason, warnings=warnings)
+        undecided = Route(reason=f"名称或别名同时命中多个项目：{names}，需要模型分拣", warnings=warnings)
+        return _people_route(undecided, item, uploader, [project for project, _ in matches], conn=conn,
+                             prefix=f"名称同时命中 {names}，")
+    return _people_route(Route(reason="规则未能确定项目，需要模型分拣", warnings=warnings), item, uploader,
+                         candidates, conn=conn)
+
+
+def _people_route(decision: Route, item: RoutingInput, uploader: dict, scope: list[str], *, conn,
+                  prefix: str = "") -> Route:
+    """Score the people named in the item against the projects in scope, then act as routing_people_mode says.
+
+    A name rule that already decided is kept; when the people clearly point elsewhere the uploader gets a warning.
+    Otherwise the people may decide. The scoring is kept in decision.detail["people"] for the history and the model.
+    """
+    mode = PEOPLE_MODE.get()
+    if mode == "off" or not item.people or not scope:
+        return decision
+    scored = roster.build(scope, uploader=uploader.get("open_id", ""), conn=conn,
+                          days=PEOPLE_LOOKBACK.get()).score(item.people)
+    choice = scored.decide(PEOPLE_MIN_SCORE.get(), PEOPLE_MARGIN.get(), PEOPLE_MIN_PEOPLE.get())
+    decision.detail["people"] = {"mode": mode, "choice": choice, **scored.detail(), "hints": scored.hints(),
+                                 **({"shadow": True} if mode == "shadow" else {})}
+    if mode != "on" or not choice:
+        return decision
+    if decision.project:
+        if choice != decision.project:
+            fix = f"，如需调整请用 {item.move_command}" if item.move_command else ""
+            decision.warnings.append(f"参会人更像项目 {choice}{fix}")
+        return decision
+    return Route(choice, routed_by="participants", reason=f"参会人匹配：{prefix}{scored.summary(choice)}",
+                 warnings=decision.warnings, detail=decision.detail)
 
 
 def _model_payload(item: RoutingInput, projects: list[dict]) -> dict:

@@ -19,6 +19,7 @@ import candidates
 import db
 import intake
 import people
+import roster
 import routing
 from intake import validation_error as _error
 
@@ -46,6 +47,7 @@ kind = "meeting"
 schema_prefix = "pm-meeting"
 label = "会议"
 id_alias = "meeting_id"
+MOVE_COMMAND = "/meeting move"
 
 
 class MeetingSourceUnavailable(intake.IntakeError):
@@ -621,19 +623,29 @@ def person_mentions(item: ParsedMeeting | dict) -> list[people.PersonMention]:
     The same for a parsed original and for a stored card (whose `speakers` come from the transcript index).
     """
     if isinstance(item, ParsedMeeting):
-        participants = item.header["participants"]
-        speakers = [line["name"] for line in item.transcript if line["valid"]]
-        owners = [action["owner"] for action in item.actions if action["valid"]]
-    else:
-        participants = item["participants"]
-        speakers = item["speakers"]
-        owners = [row["owner"] for row in item["items"] if row["kind"] == "action"]
+        return _mentions(item.header["participants"], [line["name"] for line in item.transcript if line["valid"]],
+                         [action["owner"] for action in item.actions if action["valid"]])
+    return _mentions(item["participants"], item["speakers"],
+                     [row["owner"] for row in item["items"] if row["kind"] == "action"])
+
+
+def _mentions(participants: list, speakers: list[str], owners: list[str]) -> list[people.PersonMention]:
     mentions = [people.PersonMention(str(person.get("name") or ""), "attendee", str(person.get("side") or ""),
                                      str(person.get("org") or ""))
                 for person in participants if isinstance(person, dict)]
     mentions += [people.PersonMention(name, "speaker") for name in speakers]
     mentions += [people.PersonMention(name, "owner") for name in owners]
     return people.merge_mentions(mentions)
+
+
+def _history(conn, projects: list[str], since: str, until: str, limit: int) -> list[roster.Appearance]:
+    """Meetings filed under these projects, as history for the project people profiles (roster)."""
+    return [roster.Appearance(row["project"], row["routed_by"],
+                              tuple(_mentions(row["participants"], row["speakers"], row["owners"])))
+            for row in db.project_meeting_people(conn, projects, since, until, limit)]
+
+
+roster.register_source(kind, label=label, unit="场", fetch=_history)
 
 
 def routing_input(item: ParsedMeeting | dict, *, project: str | None = None,
@@ -643,11 +655,12 @@ def routing_input(item: ParsedMeeting | dict, *, project: str | None = None,
             title=item.header["title"], project_hint=item.header["project_hint"], summary=item.summary,
             participant_orgs=_participant_orgs(item.header["participants"]), people=person_mentions(item),
             visibility=item.header["visibility"], explicit_project=project, linked=linked, link_warning=link_warning,
+            move_command=MOVE_COMMAND,
         )
     return routing.RoutingInput(title=item["title"], summary=item["summary"],
                                 participant_orgs=item["participant_orgs"],
                                 people=[people.PersonMention(**person) for person in item["people"]],
-                                visibility=item["visibility"])
+                                visibility=item["visibility"], move_command=MOVE_COMMAND)
 
 
 def _linked_source(conn, parsed: ParsedMeeting, uploader: str) -> dict | None:
@@ -670,7 +683,7 @@ def _route_input(parsed: ParsedMeeting, project: str | None, source: dict | None
         else:
             linked = routing.LinkedItem(
                 f"M{source['meeting_id']}", label, source["project"], source["visibility"],
-                source["meeting_status"], "/meeting move",
+                source["meeting_status"], MOVE_COMMAND,
             )
     return routing_input(parsed, project=project, linked=linked, link_warning=warning)
 
@@ -706,7 +719,7 @@ def card(meeting_id: int, *, visible_to: dict | None = None, conn=None, indexed:
         routing={"routed_by": detail["routed_by"], "reason": detail["routing_reason"]},
         count_text=f"决议 {counts['decisions']} / 行动项 {counts['actions']} / 逐字稿 {counts['transcript_lines']} 行",
         warning_hint="，请用 /meeting show 查看",
-        move_hint=f"/meeting move M{meeting_id} 项目名",
+        move_hint=f"{MOVE_COMMAND} M{meeting_id} 项目名",
     )
     if not compact:
         with nullcontext(conn) if conn is not None else db.meeting_transaction() as current:
@@ -1037,7 +1050,7 @@ def _save_route(meeting_id: int, decision: routing.Route, actor: str, *, conn,
     return db.set_meeting_route(
         meeting_id, project=decision.project, visibility=decision.visibility, status=decision.status,
         routed_by=decision.routed_by, reason=decision.reason, actor=actor, only_unassigned=only_unassigned,
-        visible_to=visible_to, conn=conn, at=at,
+        visible_to=visible_to, conn=conn, at=at, detail=decision.detail,
     )
 
 
@@ -1223,7 +1236,7 @@ def _meeting_show_text(user: dict, value: str) -> str:
         return f"找不到可访问的会议 M{meeting_id}。"
     project = meeting["project_label"]
     routed_by = meeting["routing"]["routed_by"]
-    routing_label = "命令调整" if routed_by == "/meeting move" else routing.method_label(routed_by, meeting["label"], "未分拣")
+    routing_label = "命令调整" if routed_by == MOVE_COMMAND else routing.method_label(routed_by, meeting["label"], "未分拣")
     if reason := meeting["routing"]["reason"]:
         routing_label += f"：{reason}"
     participants = []
@@ -1291,7 +1304,7 @@ def _meeting_move_text(user: dict, meeting_value: str, target: str) -> str:
         return f"M{meeting_id} 已位于「{target}」，未产生变更。"
     updated = db.set_meeting_route(
         meeting_id, project=project, visibility=visibility, status="active",
-        routed_by="/meeting move", reason=f"{user.get('name') or open_id} 用命令调整为 {target}",
+        routed_by=MOVE_COMMAND, reason=f"{user.get('name') or open_id} 用命令调整为 {target}",
         actor=open_id, visible_to=user,
     )
     if not updated:

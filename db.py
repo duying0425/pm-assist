@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 
@@ -2128,10 +2129,19 @@ def list_meeting_items(meeting_id: int, *, conn=None) -> list[dict]:
 
 def meeting_speakers(conn, meeting_id: int) -> list[str]:
     """Named speakers in a meeting's indexed transcripts, in order of first appearance."""
-    return [row["name"] for row in conn.execute(
-        "SELECT l.name, MIN(l.source_id) first_source, MIN(l.seq) first_seq FROM meeting_lines l"
-        " JOIN meeting_sources s ON s.id=l.source_id WHERE s.meeting_id=? AND l.name!=''"
-        " GROUP BY l.name ORDER BY first_source, first_seq", (meeting_id,))]
+    return _meeting_speakers(conn, [meeting_id])[meeting_id]
+
+
+def _meeting_speakers(conn, meeting_ids: list[int]) -> dict[int, list[str]]:
+    speakers = defaultdict(list)
+    if meeting_ids:
+        for row in conn.execute(
+                "SELECT s.meeting_id, l.name, MIN(l.source_id) first_source, MIN(l.seq) first_seq FROM meeting_lines l"
+                f" JOIN meeting_sources s ON s.id=l.source_id WHERE s.meeting_id IN ({','.join('?' for _ in meeting_ids)})"
+                " AND l.name!='' GROUP BY s.meeting_id, l.name ORDER BY s.meeting_id, first_source, first_seq",
+                meeting_ids):
+            speakers[row["meeting_id"]].append(row["name"])
+    return speakers
 
 
 def list_meetings_for_user(user: dict, date_from: str = "", date_to: str = "",
@@ -2324,8 +2334,11 @@ def set_meeting_action_todo(conn, item_id: int, todo_id: int) -> None:
 def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "project",
                       status: str = "active", routed_by: str, reason: str,
                       actor: str = "", only_unassigned: bool = False,
-                      visible_to: dict | None = None, conn=None, at: str | None = None) -> dict | None:
-    """Update assignment and append one entry to its audit history in the same transaction."""
+                      visible_to: dict | None = None, conn=None, at: str | None = None,
+                      detail: dict | None = None) -> dict | None:
+    """Update assignment and append one entry to its audit history in the same transaction.
+
+    `detail` (optional) is what the routing rules saw, kept only in the history entry."""
     with nullcontext(conn) if conn is not None else meeting_transaction(write=True) as conn:
         current = _meeting_row(_select_meeting(conn, meeting_id, visible_to))
         if not current:
@@ -2341,6 +2354,7 @@ def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "
             "reason": reason,
             "actor": actor,
             "at": at or datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+            **({"detail": detail} if detail else {}),
         })
         conn.execute(
             "UPDATE meetings SET project=?, visibility=?, status=?, routed_by=?, routing_reason=?,"
@@ -2349,6 +2363,44 @@ def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "
              _json.dumps(history, ensure_ascii=False), meeting_id),
         )
         return _meeting_row(_select_meeting(conn, meeting_id, None))
+
+
+def project_meeting_people(conn, projects: list[str], since: str, until: str, limit: int = 500) -> list[dict]:
+    """Recent meetings filed under these projects, newest first, with the names in them.
+
+    Only active project meetings count (not personal, unsorted or ignored ones), held on days since..until.
+    Each row: id, project, routed_by, participants (as stored), speakers (named transcript speakers), owners
+    (action owners)."""
+    if not projects:
+        return []
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        rows = [_meeting_row(row) for row in conn.execute(
+            "SELECT id, project, routed_by, participants FROM meetings WHERE status='active' AND visibility='project'"
+            f" AND project IN ({','.join('?' for _ in projects)}) AND day>=? AND day<=?"
+            " ORDER BY start DESC, id DESC LIMIT ?", [*projects, since, until, limit])]
+        if not rows:
+            return []
+        ids = [row["id"] for row in rows]
+        speakers, owners = _meeting_speakers(conn, ids), defaultdict(list)
+        for row in conn.execute(
+                "SELECT DISTINCT meeting_id, owner FROM meeting_items"
+                f" WHERE meeting_id IN ({','.join('?' for _ in ids)}) AND kind='action' AND owner!=''", ids):
+            owners[row["meeting_id"]].append(row["owner"])
+    for row in rows:
+        row.update(speakers=speakers[row["id"]], owners=owners[row["id"]])
+    return rows
+
+
+def project_owner_names(conn, projects: list[str]) -> list[dict]:
+    """Distinct (project, owner) of open todos and active facts in these projects."""
+    if not projects:
+        return []
+    marks = ",".join("?" for _ in projects)
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(
+            f"SELECT project, owner FROM todos WHERE project IN ({marks}) AND status='open' AND owner!=''"
+            f" UNION SELECT project, owner FROM facts WHERE project IN ({marks}) AND status='active' AND owner!=''",
+            [*projects, *projects])]
 
 
 def find_duplicate_meeting_source(conn, *, channel: str, content_hash: str,
