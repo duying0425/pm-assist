@@ -77,8 +77,9 @@ def get_conn():
     return conn
 
 
-def init_db():
-    with get_conn() as conn:
+def init_db(conn=None):
+    """Create missing tables and indexes and upgrade older tables (idempotent). `conn`: another database."""
+    with conn if conn is not None else get_conn() as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS facts (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -451,10 +452,8 @@ def init_db():
         if "notified" not in job_columns:
             conn.execute("ALTER TABLE workspace_jobs ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")
         # upgrade: add dimension column if coming from old schema
-        try:
+        if "dimension" not in {r["name"] for r in conn.execute("PRAGMA table_info(facts)")}:
             conn.execute("ALTER TABLE facts ADD COLUMN dimension TEXT NOT NULL DEFAULT ''")
-        except Exception:
-            pass
         project_columns = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
         if "updated_at" not in project_columns:
             # SQLite rejects ADD COLUMN with an expression default, so add a constant one and backfill.
@@ -479,6 +478,61 @@ def init_db():
         _seed_initial_project(conn)
         _migrate_project_names(conn)
 
+
+
+# CREATE TABLE IF NOT EXISTS never changes an existing table, and ALTER TABLE ADD COLUMN cannot take an expression
+# default, so an old database keeps some column definitions that differ from the CREATE TABLE above. These are known
+# and harmless; check_schema reports any other difference as a problem.
+KNOWN_SCHEMA_DRIFT = {
+    ("conversations", "created_at"): "旧表允许为空；写入时都带时间",
+    ("processed_events", "created_at"): "旧表按 UTC、允许为空；只用来去重，不读这个时间",
+    ("projects", "updated_at"): "补列只能用常量默认值 ''；新建项目都显式写入时间",
+}
+
+
+def schema_of(conn) -> dict:
+    """{table: {"columns": {name: (type, notnull, default, pk)}, "indexes": {(unique, (column, …))}}}."""
+    out = {}
+    for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+        columns = {r[1]: (r[2].upper(), r[3], r[4], r[5]) for r in conn.execute(f"PRAGMA table_info('{table}')")}
+        indexes = {(r[2], tuple(c[2] for c in conn.execute(f"PRAGMA index_info('{r[1]}')")))
+                   for r in conn.execute(f"PRAGMA index_list('{table}')")}
+        out[table] = {"columns": columns, "indexes": indexes}
+    return out
+
+
+def schema_drift(conn, reference) -> tuple[list[str], list[str]]:
+    """Compare a migrated database with a reference one. Returns (problems, notes).
+
+    Problems: a table, column or index the reference has and `conn` lacks, or a column defined differently and not in
+    KNOWN_SCHEMA_DRIFT. Notes: tables and columns only `conn` has (legacy), and the known drifts still present."""
+    have, want = schema_of(conn), schema_of(reference)
+    problems, notes = [], [f"旧表 {table}" for table in sorted(set(have) - set(want))]
+    for table, spec in sorted(want.items()):
+        if table not in have:
+            problems.append(f"缺表 {table}")
+            continue
+        columns = have[table]["columns"]
+        for name, definition in spec["columns"].items():
+            if name not in columns:
+                problems.append(f"缺列 {table}.{name}")
+            elif columns[name] != definition:
+                line = f"{table}.{name}: {columns[name]} ≠ {definition}"
+                if (table, name) in KNOWN_SCHEMA_DRIFT:
+                    notes.append("已知差异 " + line)
+                else:
+                    problems.append("定义不同 " + line)
+        notes += [f"多余列 {table}.{name}" for name in sorted(set(columns) - set(spec["columns"]))]
+        problems += [f"缺索引 {table} {index}" for index in sorted(spec["indexes"] - have[table]["indexes"], key=repr)]
+    return problems, notes
+
+
+def check_schema(conn) -> tuple[list[str], list[str]]:
+    """Compare `conn` (init_db already run on it) with a fresh schema built in memory; see schema_drift."""
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.row_factory = sqlite3.Row
+        init_db(reference)
+        return schema_drift(conn, reference)
 
 def _migrate_legacy(conn):
     """从 knowledge_blocks + risks 一次性迁移到 facts，幂等。"""
