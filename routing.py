@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 import access
 import db
 import intake
+import people
 
 log = logging.getLogger(__name__)
 MODEL_ROUTING_TIMEOUT = 60
@@ -41,6 +42,7 @@ class RoutingInput:
     project_hint: str = ""
     summary: str = ""
     participant_orgs: list[str] = field(default_factory=list)
+    people: list[people.PersonMention] = field(default_factory=list)
     visibility: str = "project"
     explicit_project: str | None = None
     linked: LinkedItem | None = None

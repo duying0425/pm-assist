@@ -5,9 +5,11 @@ with register(schema_prefix, handler) and provides kind, label, and optionally
 id_alias for an existing JSON ID field. parse(document) returns a dataclass
 with to_report(); receive(parsed, *, channel, uploader, project, dry_run,
 origin) returns an IntakeReport. card(id) returns the display and routing data
-(id, item_id, label, title, start, summary, participant_orgs, uploader, visibility,
+(id, item_id, label, title, start, summary, participant_orgs, people, uploader, visibility,
 status, project, routing; optionally move_hint, the command that corrects a model
-routing, shown on the updated receipt). routing_input(card) produces a RoutingInput, and
+routing, shown on the updated receipt). `people` lists the people named in the item as
+people.PersonMention fields (name, role, side, org); routing matches them against the people
+around each project. routing_input(card) produces a RoutingInput (with people), and
 apply_route(id, *, decision, actor, only_unassigned) returns the updated card
 or None if its write guard failed. An optional parse_card_id(value) can decode
 a handler's callback IDs. The default callback ID is an integer.

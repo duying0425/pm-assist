@@ -8,7 +8,7 @@ import re
 import sys
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -615,16 +615,39 @@ def _participant_orgs(participants: list[dict]) -> list[str]:
     return list(dict.fromkeys(str(item["org"]) for item in participants if isinstance(item, dict) and item.get("org")))
 
 
+def person_mentions(item: ParsedMeeting | dict) -> list[people.PersonMention]:
+    """People named in a meeting: participants, named transcript speakers, action owners.
+
+    The same for a parsed original and for a stored card (whose `speakers` come from the transcript index).
+    """
+    if isinstance(item, ParsedMeeting):
+        participants = item.header["participants"]
+        speakers = [line["name"] for line in item.transcript if line["valid"]]
+        owners = [action["owner"] for action in item.actions if action["valid"]]
+    else:
+        participants = item["participants"]
+        speakers = item["speakers"]
+        owners = [row["owner"] for row in item["items"] if row["kind"] == "action"]
+    mentions = [people.PersonMention(str(person.get("name") or ""), "attendee", str(person.get("side") or ""),
+                                     str(person.get("org") or ""))
+                for person in participants if isinstance(person, dict)]
+    mentions += [people.PersonMention(name, "speaker") for name in speakers]
+    mentions += [people.PersonMention(name, "owner") for name in owners]
+    return people.merge_mentions(mentions)
+
+
 def routing_input(item: ParsedMeeting | dict, *, project: str | None = None,
                   linked: routing.LinkedItem | None = None, link_warning: str = "") -> routing.RoutingInput:
     if isinstance(item, ParsedMeeting):
         return routing.RoutingInput(
             title=item.header["title"], project_hint=item.header["project_hint"], summary=item.summary,
-            participant_orgs=_participant_orgs(item.header["participants"]), visibility=item.header["visibility"],
-            explicit_project=project, linked=linked, link_warning=link_warning,
+            participant_orgs=_participant_orgs(item.header["participants"]), people=person_mentions(item),
+            visibility=item.header["visibility"], explicit_project=project, linked=linked, link_warning=link_warning,
         )
     return routing.RoutingInput(title=item["title"], summary=item["summary"],
-                                participant_orgs=item["participant_orgs"], visibility=item["visibility"])
+                                participant_orgs=item["participant_orgs"],
+                                people=[people.PersonMention(**person) for person in item["people"]],
+                                visibility=item["visibility"])
 
 
 def _linked_source(conn, parsed: ParsedMeeting, uploader: str) -> dict | None:
@@ -686,6 +709,9 @@ def card(meeting_id: int, *, visible_to: dict | None = None, conn=None, indexed:
         move_hint=f"/meeting move M{meeting_id} 项目名",
     )
     if not compact:
+        with nullcontext(conn) if conn is not None else db.meeting_transaction() as current:
+            detail["speakers"] = db.meeting_speakers(current, meeting_id)
+        detail["people"] = [asdict(mention) for mention in person_mentions(detail)]
         return detail
     decisions = [item["text"] for item in detail["items"] if item["kind"] == "decision"]
     owner_keys = {name.casefold() for name in owners or ()}

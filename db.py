@@ -2126,6 +2126,14 @@ def list_meeting_items(meeting_id: int, *, conn=None) -> list[dict]:
         return _meeting_items(conn, meeting_id)
 
 
+def meeting_speakers(conn, meeting_id: int) -> list[str]:
+    """Named speakers in a meeting's indexed transcripts, in order of first appearance."""
+    return [row["name"] for row in conn.execute(
+        "SELECT l.name, MIN(l.source_id) first_source, MIN(l.seq) first_seq FROM meeting_lines l"
+        " JOIN meeting_sources s ON s.id=l.source_id WHERE s.meeting_id=? AND l.name!=''"
+        " GROUP BY l.name ORDER BY first_source, first_seq", (meeting_id,))]
+
+
 def list_meetings_for_user(user: dict, date_from: str = "", date_to: str = "",
                            limit: int = 50) -> list[dict]:
     clauses, params = _meeting_lookup_filters(user, date_from, date_to, indexed=False)

@@ -59,9 +59,32 @@ _SEPARATORS = re.compile(r"[\s·・•‧.]+")
 class PersonMention:
     """A person named in some material, as written there. Handlers fill these; nothing here knows the material type."""
     name: str
-    role: str = "attendee"  # attendee 参会 | speaker 发言 | owner 负责人
+    role: str = "attendee"  # one of ROLES
     side: str = ""          # 我方 / 客户 / 供应商 / 其他
     org: str = ""
+
+
+ROLES = ("attendee", "speaker", "owner")  # 参会、发言、负责人；strongest first
+
+
+def _role_rank(role: str) -> int:
+    return ROLES.index(role) if role in ROLES else len(ROLES)
+
+
+def merge_mentions(mentions: Iterable[PersonMention]) -> list[PersonMention]:
+    """One mention per person, in order of first appearance, keeping the strongest role; labels and blanks dropped."""
+    merged: dict[str, PersonMention] = {}
+    for mention in mentions:
+        key = normalize_name(mention.name, ()).text
+        if not key:
+            continue
+        seen = merged.get(key)
+        if seen is None:
+            merged[key] = mention
+            continue
+        stronger = mention if _role_rank(mention.role) < _role_rank(seen.role) else seen
+        merged[key] = PersonMention(stronger.name, stronger.role, seen.side or mention.side, seen.org or mention.org)
+    return list(merged.values())
 
 
 @dataclass(frozen=True)
