@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import time
 import logging
+from collections.abc import Iterable
+
 import httpx
 
 import routing
@@ -428,17 +430,24 @@ def build_intake_receipt_card(item: dict, kind: str, evidence: dict, next_step: 
     )
 
 
-def build_intake_sorting_card(item: dict, kind: str, projects: list[dict], reason: str = "") -> dict:
+def build_intake_sorting_card(item: dict, kind: str, projects: list[dict], reason: str = "", *,
+                              people: Iterable[dict] = (), total: int = 0, clues: str = "") -> dict:
+    """待分拣卡。people / total / clues 来自 routing.people_view：资料里的人（未登记的注明，列不下时写总人数），
+    以及参会人指向哪些项目（只在按参会人分拣为「只给模型线索」或「可直接归入」时有）。"""
     label = item.get("label") or kind
     orgs = item.get("participant_orgs") or []
     summary = (item.get("summary") or "（无摘要）").strip()
     if len(summary) > 300:
         summary = summary[:300] + "…"
+    people = list(people)
+    names = "、".join(person["name"] + ("（未登记）" if person.get("known") == "未登记" else "") for person in people)
     details = [
         f"**{label}编号**  {item['item_id']}",
         f"**标题**  {item.get('title') or '（未填写）'}",
         f"**日期**  {(item.get('start') or '（未填写）')[:10]}",
-        f"**参与方单位**  {'、'.join(orgs) if orgs else '（未填写）'}",
+        *([f"**参会人**  {names}" + (f" 等 {total} 人" if total > len(people) else "")] if names else []),
+        *([f"**参与方单位**  {'、'.join(orgs)}"] if orgs else []),
+        *([f"**参会人线索**  {clues}"] if clues else []),
         f"**摘要片段**\n{summary}",
         f"**分拣理由**\n{reason or item['routing'].get('reason') or '规则和模型均未能确定项目'}",
         "「忽略」：与工作无关的资料直接丢弃，不出现在列表和检索中，原件仍保留。",

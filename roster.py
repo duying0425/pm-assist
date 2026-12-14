@@ -32,6 +32,7 @@ CONFIDENCE = {"exact": 1.0, "ambiguous": 0.5, "title": 0.5, "unknown": 0.7}
 HISTORY_LIMIT = 500   # 最多读多少份历史资料，新的优先
 HINT_EVIDENCE = 5     # 每个项目最多列几条依据
 SUMMARY_NAMES = 3     # 理由里最多点名几位专属人员
+NAME_CHARS = 32       # 理由和线索里每个名字最多几个字
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ class PeopleScore:
         """「李四（项目成员）、王五（近 180 天 3 场该项目会议）指向 719；其余项目最高 0.3 分」"""
         own = self.exclusive[project]
         named = {row.name: row for row in self.evidence[project]}
-        shown = "、".join(f"{name}（{named[name].text(self.days)}）" for name in own[:SUMMARY_NAMES])
+        shown = "、".join(f"{name[:NAME_CHARS]}（{named[name].text(self.days)}）" for name in own[:SUMMARY_NAMES])
         if len(own) > SUMMARY_NAMES:
             shown += f"等 {len(own)} 人"
         return f"{shown}指向 {project}；其余项目最高 {self.runner_up(project):.1f} 分"
@@ -124,7 +125,7 @@ class PeopleScore:
     def hints(self, limit: int = 3) -> list[dict]:
         """The leading projects with their strongest reasons, for a model to weigh."""
         return [{"project": project, "score": round(score, 1),
-                 "evidence": [f"{row.name}：{row.text(self.days)}" for row in
+                 "evidence": [f"{row.name[:NAME_CHARS]}：{row.text(self.days)}" for row in
                               sorted(self.evidence[project], key=lambda row: -row.share)[:HINT_EVIDENCE]]}
                 for project, score in self.ranked()[:limit]]
 
