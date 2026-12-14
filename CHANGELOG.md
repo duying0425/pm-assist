@@ -16,6 +16,18 @@
 - 500 场历史时分拣一场约 50 毫秒，查询数不随历史增加（姓名规范化加缓存）。
 - 新增测试：`tests/test_routing_people.py` 23 项（含分拣回放 2 项），`tests/test_people.py` 4 项。
 
+## v1.9.8 补丁 — 发布检查比对表结构，补列不再吞错
+
+部署：未单独切换，随下一版上线（改动在 main 的 `909e691`）。2026-12-15 发布目录 `releases/schema-check-65ec44c` 通过 `ship.py check`：镜像 `pm-assist:1.9.8-65ec44c` 是线上 `1.9.8-93ed8ce` 只换 `db.py`（提交 `65ec44c` 在本地分支 `release/1.9.8-schema-check`，不含 main 上未发布的分拣改动）；290 项测试在 Linux 通过（本机 315 项通过）；线上库副本迁移后与新建表结构比对，没有缺表、缺列、缺索引，只有 3 处已知差异和 `knowledge_blocks`、`risks` 两张旧表。
+
+起因：2026-12-02 发现线上 `projects` 表一直缺 `updated_at`：补列语句带表达式默认值，SQLite 拒绝，错误被 `try/except` 吞掉，`/admin project close|open|alias` 因此报错，测试用的新建库却有这一列。`1.8.2-b0079e4` 已补上这一列，本补丁补上防线。
+
+- `db.check_schema(conn)`：在内存里新建一份表结构，与迁移后的库逐列（类型、非空、默认值、主键）、逐索引（含唯一约束）比较。缺表、缺列、缺索引，或列定义不同且不在 `db.KNOWN_SCHEMA_DRIFT` 里的报为问题；旧表、多余列和已知差异只列出。
+- 已知差异 3 处，都不影响读写：`conversations.created_at` 允许为空（写入都带时间）；`processed_events.created_at` 允许为空且按 UTC（只用来去重）；`projects.updated_at` 默认值为 `''`（新建项目都显式写时间，种子项目线上早已存在）。
+- `init_db(conn=None)` 可在给定连接上建表；`facts.dimension` 补列改为先查列，补列失败时启动直接报错，发布切换会自动回退。
+- 发布检查：`ship.py` 的迁移演练在两遍 `init_db` 后跑 `check_schema`，有问题就停止发布（`SCHEMA_OK`）；`live.py` 切换后对线上库再比一次。
+- 新增测试 `tests/test_schema.py` 4 项：新建库无差异；删掉 16 个靠迁移补的列再跑 `init_db` 能补回且定义一致（把旧的 `try/except` 写法放回去时报「缺列 projects.updated_at」）；12-02 线上形状的旧表升级后只剩已知差异；缺列、缺索引和未登记的定义差异都能报出。
+
 ## v1.9.8 — 后台按项目收权限：PM 只看、只改自己负责的项目
 
 部署：2026-12-10 12:05 切换到 `pm-assist:1.9.8-93ed8ce`（发布目录 `releases/admin-scope-93ed8ce`，上一版 `1.9.7-2509383`，切换前备份 `backups/20261210T040528Z-pre-admin-scope-e1xgvtk2`）。发布检查 286 项测试在 Linux 通过（本机 Windows 286 项通过，跳过 2 项符号链接用例）；在线上库副本上跑了两遍 `init_db`，再在进程内调后台接口：管理员看到全部（事项 30、待办 60、用户 2、预设 19），佟海鹏只看到雅迪（待办 51/60、用户 1/2），日志、配置、组织返回 403。上线检查确认 VERSION 1.9.8、管理员和每个 PM 看到的范围、PM 访问日志/配置/组织返回 403、页面带新的权限判断、注册表 37 项、19 个命令、组织结构和 work 根目录可读；公网 `/api/ingest`、未登录的 `/admin/api/facts` 和 `/admin/api/me` 均返回 401，切换后日志无报错。
