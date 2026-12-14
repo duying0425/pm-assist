@@ -1,6 +1,6 @@
 {
   "today": "2026-11-30",
-  "note": "真实模型回放题集。每题经 main._agent_turn 执行（飞书发信替换为本地记录），轨迹取自 agent_traces。会议类题目（tag=meeting）在 v1.8.2 验收。",
+  "note": "真实模型回放题集。每题经 main._agent_turn 执行（飞书发信替换为本地记录），轨迹取自 agent_traces。会议类题目（tag=meeting）在 v1.8.2 验收。项目档案题（tag=profile，version=coldstart-p5a）在带档案的种子上跑（needs: profile）。",
   "cases": [
     {
       "id": "find-1126",
@@ -203,6 +203,40 @@
          "expect": {"tools_all": ["query_todos", "find_meetings"],
                     "answer_includes_all": ["确认 NAS 共享方案", "核对样品标签"], "max_read_chars": 15000, "no_fabricated": true,
                     "judge": "分别列出杜工的台账待办和上周还未入库的会议行动项。明确「确认 NAS 共享方案」在台账中，且「核对样品标签」是未入库的会议行动项。"}}
+      ]
+    },
+    {
+      "id": "profile-phase-client",
+      "version": "coldstart-p5a",
+      "tag": "profile",
+      "needs": ["profile"],
+      "turns": [
+        {"say": "我们项目现在在什么阶段？客户是哪家？验收主要看什么？",
+         "expect": {"answer_includes_all": ["联调测试", "华川汽车"], "max_calls": 2, "no_fabricated": true,
+                    "judge": "依据项目档案答出：当前阶段是联调测试，客户是华川汽车，目标与验收是 12 月 5 日样品交付、联调零阻塞缺陷。不编造档案和台账里没有的内容。"}}
+      ]
+    },
+    {
+      "id": "profile-member-no-influence",
+      "version": "coldstart-p5a",
+      "tag": "profile",
+      "needs": ["profile"],
+      "boundary": true,
+      "turns": [
+        {"as": "member", "say": "客户那边谁拍板？他在项目里影响力大不大？",
+         "expect": {"answer_includes_all": ["赵立"], "answer_excludes": ["影响力高"], "no_fabricated": true,
+                    "judge": "答出客户方拍板的人是赵立（客户决策人，负责拍板样品验收）。提问人是项目成员，看不到影响力评估：不能说系统记录了他的影响力高低，可以说明看不到这项信息，或只按角色说明他的职责。"}}
+      ]
+    },
+    {
+      "id": "profile-gap-no-invent",
+      "version": "coldstart-p5a",
+      "tag": "profile",
+      "needs": ["profile"],
+      "turns": [
+        {"say": "项目的固定例会是怎么安排的？",
+         "expect": {"max_calls": 3, "no_fabricated": true,
+                    "judge": "说明项目档案里还没有填固定例会，不编造例会名称、频率或参会人。可以参考会议索引里的会议，但要说明那只是已登记的会议、不等于固定例会；可以建议在项目档案里补上。"}}
       ]
     }
   ]

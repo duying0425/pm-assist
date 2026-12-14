@@ -1,5 +1,18 @@
 # pm-assist 变更历史
 
+## 未发布 — 冷启动 P5a：项目档案、干系人、项目级设置（分支 `claude/coldstart`）
+
+本地提交，未发布、未改生产库，VERSION 未改。方案见 Claude 文档《pm-assist 冷启动改善方案》，落地说明见 `docs/项目自动化/冷启动.md`。
+
+- 项目级设置：`settings.define(..., per_project=True)` 的项可以按项目覆盖（新表 `project_settings`，`setting_changes` 加 `project` 列），读取顺序是项目值、全局值、默认值。`absorb_mode` 和新的 `profile_inject` 可按项目设置。
+- 项目档案（`project_profile.py`，新表 `project_profiles`、`project_profile_changes`）：12 个栏目用 `project_profile.define` 声明（定位、客户、阶段、目标为必填），按栏目存、带修改记录；`/profile` 查看和填写；对话系统提示在项目背景后加「项目档案」一节，按查看人过滤（成员和群聊看不到 PM 专用栏目和影响力），总长受 `profile_prompt_chars` 限制。档案和干系人都为空的项目不加这一节，现有项目行为不变。
+- 项目干系人（`stakeholders.py`，新表 `project_people`）：人员树里的人在项目里的角色、所属方、职责和影响力；角色清单是设置项 `project_person_roles`。`query_people` 的人员带 P 编号和项目角色。
+- 待审建议新增 `update_profile`、`link_person` 两类（卡片分组「🗂 项目档案与干系人」）；带新人员的干系人建议只给管理员审。
+- 新建项目的四个入口（`/admin project add`、管理员 `/join`、创建项目审批卡、后台新建）统一走 `projects.create`，提交后调用 `projects.on_created` 钩子。
+- 后台新增「项目」页：档案表单（从栏目声明生成）、干系人登记、本项目设置；PM 只能管自己负责的项目。「配置」页标出可按项目设置的项和各项目的覆盖值。
+- 回放题集新增 `coldstart-p5a` 3 题（`needs: profile` 只为这几题种入档案；`"as": "member"` 以成员身份提问），未用真实模型跑。
+- 新增 `tests/test_coldstart_base.py` 23 项，`test_evals` 1 项；修复 `_handle_join` 里局部变量遮住 `projects` 模块的问题。
+
 ## v1.9.8 — 后台按项目收权限：PM 只看、只改自己负责的项目
 
 部署：2026-12-10 12:05 切换到 `pm-assist:1.9.8-93ed8ce`（发布目录 `releases/admin-scope-93ed8ce`，上一版 `1.9.7-2509383`，切换前备份 `backups/20261210T040528Z-pre-admin-scope-e1xgvtk2`）。发布检查 286 项测试在 Linux 通过（本机 Windows 286 项通过，跳过 2 项符号链接用例）；在线上库副本上跑了两遍 `init_db`，再在进程内调后台接口：管理员看到全部（事项 30、待办 60、用户 2、预设 19），佟海鹏只看到雅迪（待办 51/60、用户 1/2），日志、配置、组织返回 403。上线检查确认 VERSION 1.9.8、管理员和每个 PM 看到的范围、PM 访问日志/配置/组织返回 403、页面带新的权限判断、注册表 37 项、19 个命令、组织结构和 work 根目录可读；公网 `/api/ingest`、未登录的 `/admin/api/facts` 和 `/admin/api/me` 均返回 401，切换后日志无报错。

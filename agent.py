@@ -30,6 +30,7 @@ from openai import OpenAIError
 
 import access
 import db
+import project_profile
 import settings
 import workspace
 
@@ -665,12 +666,13 @@ AGENT_RULES = """## 工作方式
 LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 - 用户本次明确陈述了可入库的信息：职责分工、里程碑或截止日期、风险/问题/阻塞/依赖、已有事项或待办的进展、客户决策或组织变动，或明确要求"加个待办""帮我记"。
 - 从材料中提取出属于用户或团队的新行动项，并且用户想把它们记下来时。
+- 项目框架信息（定位、客户、阶段、目标、范围、关注点等）用 update_profile 提，某人在本项目的角色用 link_person 提，不记成事项。
 - 只是提问、求建议、讨论假设，或你自己给出的"建议/下一步"，不生成。
 - 更新已有记录前先用 query_todos / query_facts 确认 ID；ID 必须来自工具结果。"""
 
 
 def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dict, overview: str,
-                 projects: list[str], meeting_overview: str = "") -> str:
+                 projects: list[str], meeting_overview: str = "", profile: str = "") -> str:
     sections = [role_text]
     if ctx.role == "pm":
         sections.append(AGENT_RULES)
@@ -704,6 +706,8 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
         sections.append("## 部门预设（团队公认背景知识）\n" + assumptions["dept_assumptions"])
     if assumptions.get("project_assumptions"):
         sections.append("## 当前项目背景\n" + assumptions["project_assumptions"])
+    if profile:
+        sections.append(f"## 项目档案（{ctx.project}，PM 填写或确认过；引用时说明来自项目档案）\n" + profile)
     if overview:
         sections.append("## 台账概况（细节用 query_todos / query_facts 查询）\n" + overview)
     if meeting_overview:
@@ -972,8 +976,11 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
             overview = "\n\n".join(filter(None, [overview, context.get("risks", ""), context.get("schedule", ""),
                                                  context.get("todos", ""), context.get("decisions", "")]))
         meeting_overview = meetings.overview(user, today=today_date()) if access.offers_meeting_tools(user, chat_type) else ""
+        profile = "" if unbound else project_profile.for_consumer(
+            project, "agent", access.profile_viewer(user, project, chat_type))
         system = build_system(ctx, role_text=role_text, sender_info=sender_info, assumptions=assumptions,
-                              overview=overview, projects=agent_tools.visible_projects(ctx), meeting_overview=meeting_overview)
+                              overview=overview, projects=agent_tools.visible_projects(ctx),
+                              meeting_overview=meeting_overview, profile=profile)
         if summary:
             system += "\n\n---\n## 较早对话摘要（服务端整理）\n" + summary
         messages = [{"role": "system", "content": system}, *history]

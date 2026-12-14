@@ -47,9 +47,9 @@ _STAMP = "%Y-%m-%d %H:%M:%S"  # UTC, as SQLite CURRENT_TIMESTAMP
 MODE = settings.define(
     "absorb_mode", group=GROUP, label="吸收方式", kind="choice", default="confirm",
     choices=(("confirm", "每天发确认卡，确认后提取（推荐）"), ("auto", "每天自动提取"),
-             ("off", "不自动，只在 /absorb run 时提取")),
+             ("off", "不自动，只在 /absorb run 时提取")), per_project=True,
     description="每天 06:30 扫描后，怎么处理有改动的资料。确认卡在免打扰时段之外发给项目的 PM 和管理员；"
-                "不论哪种方式，提取出的变更都要在待审建议卡上点「入库」才写进台账。")
+                "不论哪种方式，提取出的变更都要在待审建议卡上点「入库」才写进台账。可在项目页按项目设置。")
 SETTLE_HOURS = settings.define(
     "absorb_settle_hours", group=GROUP, label="静置时间", kind="float", default=2, minimum=0, maximum=72,
     unit="小时", description="文件最后修改后至少静置多久才吸收，避免读到正在编辑的稿子（/absorb run 不受此限）。")
@@ -190,13 +190,13 @@ def unreadable(project: str) -> str:
 
 def plan_all(now: datetime | None = None) -> list[dict]:
     """After the daily scan: one request per project with settled changes (absorb_mode decides what next)."""
-    mode = MODE.get()
-    if mode == "off":
-        return []
     runs = []
     for project in db.list_projects(active_only=True):
         name = project["name"]
         if access.is_unbound(name) or project["id"] not in workspace.bindings():
+            continue
+        mode = MODE.get(project=name)
+        if mode == "off":
             continue
         reason = unreadable(name)
         if reason:  # 解绑、关掉模型读取或目录暂不可读：以前登记的资料不出计划
@@ -1179,7 +1179,7 @@ def command_run(user: dict, project: str, prefix: str = "") -> dict | str:
 def status_lines(project: str, now: datetime | None = None) -> list[str]:
     """/absorb 里每个项目多出的几行：吸收方式、今日余量、最近一次吸收、台账缺口。"""
     left = usage_left(project, now)
-    mode = dict(MODE.choices).get(MODE.get(), MODE.get())
+    mode = MODE.label_of(MODE.get(project=project))
     lines = [f"吸收方式：{mode.split('（')[0]}；今日余量 {left['calls']}/{DAILY_CALLS.get()} 次、{_wan(left['chars'])}"]
     last = next(iter(db.list_absorb_runs(project=project, limit=1)), None)
     if last:

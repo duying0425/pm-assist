@@ -16,7 +16,10 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 import access
 import db
 import people
+import project_profile
+import projects
 import settings
+import stakeholders
 import workspace
 from pydantic import BaseModel
 from config import ADMIN_REDIRECT_URI, FEISHU_APP_ID, FEISHU_APP_SECRET, SESSION_SECRET
@@ -361,12 +364,10 @@ def api_list_projects(user: dict = Depends(staff_user)):
 @router.post("/api/projects")
 def api_create_project(data: dict, user: dict = Depends(active_admin)):
     try:
-        pid = db.add_project(_required(data, "name", "项目名"), data.get("description", ""))
-        return {"id": pid}
-    except HTTPException:
-        raise
-    except Exception:
-        return {"error": "项目名已存在"}
+        return {"id": projects.create(_required(data, "name", "项目名"), description=data.get("description", ""),
+                                      created_by=user["open_id"])}
+    except projects.ProjectError as exc:
+        return {"error": str(exc)}
 
 
 # ── Facts ────────────────────────────────────────────────────
@@ -615,6 +616,122 @@ def api_archive_assumption(assumption_id: int, user: dict = Depends(staff_user))
     _assumption_writable(user, row["scope"], row["scope_ref"])
     db.update_assumption(assumption_id, active=0)
     return {"ok": True}
+
+
+# ── 项目页：档案、干系人、本项目设置（冷启动 P5a）──────────────────
+# 栏目、角色和可按项目设置的参数都来自声明（project_profile.define、stakeholders.ROLES、
+# settings.define(per_project=True)），这里只管权限和转发。管理员看全部项目，PM 只看、只改自己负责的项目。
+
+def _managed_project(user: dict, name: str) -> str:
+    name = str(name or "").strip()
+    record = db.get_project_by_name(name)
+    if not record or access.is_unbound(name):
+        raise HTTPException(status_code=404, detail=f"没有项目「{name}」。")
+    if not access.can_manage_project(user, name):
+        raise HTTPException(status_code=403, detail=f"{_NOT_YOURS}，「{name}」不在其中。")
+    return name
+
+
+@router.get("/api/projects/{name}/profile")
+def api_project_profile(name: str, user: dict = Depends(staff_user)):
+    name = _managed_project(user, name)
+    assumptions = [{"id": r["id"], "title": r["title"], "body": r["body"]}
+                   for r in db.list_assumptions(scope="project", scope_ref=name)]
+    return {"project": name, "fields": project_profile.describe(name, "pm"),
+            "history": project_profile.history(name, 30), "assumptions": assumptions}
+
+
+@router.put("/api/projects/{name}/profile")
+def api_save_project_profile(name: str, data: dict, user: dict = Depends(staff_user)):
+    name = _managed_project(user, name)
+    values = data.get("values")
+    if not isinstance(values, dict) or not values:
+        raise HTTPException(status_code=400, detail="没有要保存的栏目。")
+    try:
+        changed = project_profile.update(name, values, actor=user["open_id"])
+    except project_profile.ProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"changed": changed, "fields": project_profile.describe(name, "pm")}
+
+
+@router.get("/api/projects/{name}/people")
+def api_project_people(name: str, user: dict = Depends(staff_user)):
+    name = _managed_project(user, name)
+    return {"people": stakeholders.listing(name, "pm", active_only=False), "roles": list(stakeholders.ROLES.get()),
+            "sides": list(stakeholders.SIDES), "influence": list(stakeholders.INFLUENCE)}
+
+
+@router.get("/api/projects/{name}/people/options")
+def api_project_people_options(name: str, user: dict = Depends(staff_user)):
+    """可登记的人：人员树里启用的人员和所属路径（公司组织结构对 PM 本来可查，见 query_people）。"""
+    _managed_project(user, name)
+    org = people.Org()
+    return [{"id": row["id"], "name": row["name"], "path": org.path(row["id"])}
+            for row in org.nodes.values() if row["type"] == "person"]
+
+
+def _stakeholder_call(fn, *args):
+    try:
+        return fn(*args)
+    except stakeholders.StakeholderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/projects/{name}/people")
+def api_add_project_person(name: str, data: dict, user: dict = Depends(staff_user)):
+    name = _managed_project(user, name)
+    try:
+        person_id = int(data.get("person_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="请从人员树里选人；人员树里还没有的人，管理员先在「组织」页添加。") from None
+    return {"id": _stakeholder_call(stakeholders.link, name, person_id, data)}
+
+
+def _project_person(user: dict, name: str, link_id: int) -> str:
+    name = _managed_project(user, name)
+    row = db.get_project_person(link_id)
+    if not row or row["project"] != name:
+        raise HTTPException(status_code=404, detail="没有这条干系人登记。")
+    return name
+
+
+@router.patch("/api/projects/{name}/people/{link_id}")
+def api_change_project_person(name: str, link_id: int, data: dict, user: dict = Depends(staff_user)):
+    _project_person(user, name, link_id)
+    return {"ok": _stakeholder_call(stakeholders.change, link_id, data)}
+
+
+@router.delete("/api/projects/{name}/people/{link_id}")
+def api_remove_project_person(name: str, link_id: int, user: dict = Depends(staff_user)):
+    _project_person(user, name, link_id)
+    return {"ok": _stakeholder_call(stakeholders.change, link_id, {"active": 0})}
+
+
+@router.get("/api/projects/{name}/settings")
+def api_project_settings(name: str, user: dict = Depends(staff_user)):
+    name = _managed_project(user, name)
+    return {"settings": settings.describe(project=name), "history": settings.history(limit=30, project=name)}
+
+
+def _project_setting_call(fn, key: str, *args, **kwargs):
+    try:
+        return fn(key, *args, **kwargs)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"未知配置项：{key}") from exc
+    except settings.SettingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.patch("/api/projects/{name}/settings/{key}")
+def api_update_project_setting(name: str, key: str, data: SettingValue, user: dict = Depends(staff_user)):
+    name = _managed_project(user, name)
+    return _project_setting_call(settings.update, key, data.value, actor=user["open_id"], project=name)
+
+
+@router.delete("/api/projects/{name}/settings/{key}")
+def api_reset_project_setting(name: str, key: str, user: dict = Depends(staff_user)):
+    name = _managed_project(user, name)
+    return _project_setting_call(settings.reset, key, actor=user["open_id"], project=name)
 
 
 # ── Logs ──────────────────────────────────────────────────────

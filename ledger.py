@@ -1,7 +1,8 @@
 """Ledger write targets: the one place that checks and writes AI-proposed ledger changes.
 
 A proposal has the shape the model tools produce: `kind` is new_fact, new_todo, update_fact, update_todo,
-supersede_fact, new_person, update_person or new_schedule. `from_proposal` turns it into a `Change` whose payload is the cleaned proposal (it keeps `kind`,
+supersede_fact, new_person, update_person, new_schedule, update_profile (project_profile.py) or link_person
+(stakeholders.py). `from_proposal` turns it into a `Change` whose payload is the cleaned proposal (it keeps `kind`,
 so cards can render it), and `apply` writes it inside the caller's transaction. Each target type registers
 validate / apply / fingerprint / similar once. The chat tools, the review queue (candidates.py) and the older
 suggestion cards all go through here, and so do the changes absorption (absorb.py) finds in project materials.
@@ -13,6 +14,7 @@ it against the current ledger right before writing.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import re
 import unicodedata
@@ -448,3 +450,18 @@ register(Target("person", {"new_person": "add", "update_person": "update"},
                 _person_validate, _person_apply, _person_fingerprint, needs_project=False))
 register(Target("schedule", {"new_schedule": "add"}, _schedule_validate, _schedule_apply, _schedule_fingerprint,
                 needs_project=False))
+
+
+# ── 冷启动（P5a）：项目档案栏目、项目干系人。校验和写入在各自模块，这里只登记。 ─────────
+
+def _delegate(module: str, name: str) -> Callable:
+    """延迟导入：这些模块要用 ledger 的 digest、new_person，导入时不能反过来依赖。"""
+    def call(*args, **kwargs):
+        return getattr(importlib.import_module(module), name)(*args, **kwargs)
+    return call
+
+
+register(Target("profile", {"update_profile": "set"}, _delegate("project_profile", "validate_change"),
+                _delegate("project_profile", "apply_change"), _delegate("project_profile", "change_fingerprint")))
+register(Target("project_person", {"link_person": "link"}, _delegate("stakeholders", "validate_change"),
+                _delegate("stakeholders", "apply_change"), _delegate("stakeholders", "change_fingerprint")))

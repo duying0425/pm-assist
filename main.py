@@ -26,6 +26,8 @@ import feishu
 import intake
 import ledger
 import people
+import project_profile
+import projects
 import routing
 import sources
 import workspace
@@ -1612,7 +1614,10 @@ async def _handle_card_trigger(event: dict) -> dict:
                                                "content": f"⚠️ 项目「{proj_name}」已存在（可能已由其他管理员批准）"}]},
                     }},
                 }
-            db.add_project(proj_name, description, created_by=open_id)
+            try:
+                projects.create(proj_name, description=description, created_by=open_id)
+            except projects.ProjectError as exc:
+                return {"toast": {"type": "info", "content": str(exc)}}
             requester = db.get_user(open_id)
             if requester and access.is_active_user(requester) and requester.get("project"):
                 db.add_user_project(open_id, proj_name)  # 已注册的人：新项目加为另一个项目，当前项目不变
@@ -2588,9 +2593,9 @@ async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
     if access.is_active_admin(user):
         for n in missing:
             try:
-                db.add_project(n, created_by=sender_open_id)
-            except Exception:
-                return f"创建项目「{n}」失败（可能已存在），请检查后重试。"
+                projects.create(n, created_by=sender_open_id)
+            except projects.ProjectError as exc:
+                return f"创建项目「{n}」失败：{exc}"
         db.switch_user_project(sender_open_id, todo[0])
         for n in todo[1:]:
             db.add_user_project(sender_open_id, n)
@@ -2628,8 +2633,8 @@ async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
     if user.get("status") == "pending":
         return "你已有一条待审批的申请，请等待管理员处理。"
     if missing and role_req == "member":
-        projects = db.list_projects(active_only=True)
-        options = "、".join(p["name"] for p in projects if not access.is_unbound(p["name"])) or "（暂无）"
+        active = db.list_projects(active_only=True)
+        options = "、".join(p["name"] for p in active if not access.is_unbound(p["name"])) or "（暂无）"
         return (f"找不到项目「{'、'.join(missing)}」。\n当前可用项目：{options}\n\n"
                 "发 /start 查看详情；如需创建新项目请以 pm 角色申请：\n"
                 f"/join {missing[0]} pm")
@@ -3704,10 +3709,10 @@ def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: st
         else:
             name, desc = rest.strip(), ""
         try:
-            pid = db.add_project(name, desc, created_by=sender_open_id)
+            pid = projects.create(name, description=desc, created_by=sender_open_id)
             return f"✓ 已创建项目 #{pid}「{name}」"
-        except Exception:
-            return f"创建失败（项目名「{name}」可能已存在）"
+        except projects.ProjectError as exc:
+            return f"创建失败：{exc}"
 
     if sub == "close" and len(args) >= 2:
         try:
@@ -4109,6 +4114,12 @@ async def _cmd_inbox(inv: commands.Invocation):
 async def _cmd_absorb(inv: commands.Invocation):
     # 扫描读 NAS，放在线程里
     return await asyncio.to_thread(sources.command, inv.user, inv.text)
+
+
+@commands.command("profile", level=commands.ACTIVE, summary="查看和填写项目档案", help=project_profile.HELP,
+                  subcommands=("set", "clear"), free_text=True)
+async def _cmd_profile(inv: commands.Invocation):
+    return await asyncio.to_thread(project_profile.command, inv.user, inv.text, inv.chat_type)
 
 
 @commands.command("workspace", level=commands.STAFF, summary="查看和检索项目工作区（私聊）",

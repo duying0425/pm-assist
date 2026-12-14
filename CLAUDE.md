@@ -120,6 +120,9 @@ pm-assist/
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
 ├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
+├── project_profile.py # 冷启动：项目档案栏目注册表（project_profile.define）、校验写入、按消费方和可见性生成注入文本、/profile
+├── stakeholders.py  # 冷启动：项目干系人（project_people），角色清单可配置，影响力只给 PM 视角
+├── projects.py      # 新建项目唯一入口 projects.create（四个入口共用）和 on_created 钩子
 ├── absorb.py        # 温故知新 2b 知新：吸收前确认卡、带着记忆读改动段落、旧不盖新、冲突回源、台账缺口、用量上限
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
@@ -295,6 +298,12 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **absorb_runs**（温故知新 2b 资料吸收，规格见 `docs/项目自动化/温故知新.md` 10.5–10.9）：`id / project / status(pending|queued|running|done|declined|expired|failed) / refs(JSON 计划的文件) / planned_files / planned_chars / include_history / requested_by(/absorb run 的人) / decided_by / message_id(确认卡，完成后原地更新) / day(北京时间，额度按它累计) / pushed_at / decided_at / started_at / finished_at / calls / chars / prompt_tokens / completion_tokens / files_done / deferred / proposed / confirmed / conflicts / dropped / error / created_at`，时间列 UTC。每次吸收一行；今日用量 = 当天各行 `calls`、`chars` 之和，每次模型调用后立即写入。设置项（后台「资料吸收」组）：`absorb_mode`（confirm 默认 | auto | off）、`absorb_settle_hours`（2）、`absorb_batch_chars`（20000）、`absorb_daily_calls`（10）、`absorb_daily_chars`（200000）、`absorb_memory_chars`（12000）、`absorb_max_tokens`（8000）、`absorb_timeout`（180）、`absorb_recent_days`（30，首次建档天数，声明在 `sources.py`）、`absorb_extract_include` / `absorb_extract_exclude`（提取范围：该提的、不该提的，`lines` 类型）、`absorb_max_changes`（8，每次最多提几条，印证不算）。
 
+**project_profiles / project_profile_changes**（冷启动 P5a）：项目档案按栏目存，`(project, key)` 主键，`value` 为 JSON，带 `source / source_ref / confirmed_by / updated_at`；每次改动在 `project_profile_changes` 留一行。栏目由 `project_profile.define` 声明，见 `docs/项目自动化/冷启动.md`。
+
+**project_people**（冷启动 P5a）：`project / person_id（org_units 人员）/ role / side / duty / influence / active / source / source_ref`，`(project, person_id, role)` 唯一。角色可选值是设置项 `project_person_roles`。
+
+**project_settings**（冷启动 P5a）：`project / key / value`，`settings.define(per_project=True)` 的项目覆盖值；修改记录写 `setting_changes`（新增 `project` 列，全局为空串）。读取 `X.get(project=)`：项目值 → 全局值 → 默认值。
+
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
 **user_chat_ids**：`open_id / chat_id`（联合唯一），用户与会话的多对多关系。每次收到消息自动写入，供 Web 管理后台统计每用户的会话数和消息数。
@@ -365,6 +374,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 [技能] skills/ 中可用方法的名称和用途
 [L0]   部门预设假设（铁律/通识，scope=dept/global）
 [L1]   项目专属假设（scope=project）
+[档案] 项目档案和干系人（project_profile.for_consumer，按 access.profile_viewer 过滤；档案和干系人都空时不出现；项目级开关 profile_inject）
 [概况] 台账概况（get_context_overview）；细节由 query_todos / query_facts 按需查询
 [会议] 近 14 天可见会议概况（仅 PM 和管理员私聊）
 [摘要] 较早对话摘要（如有）
@@ -490,6 +500,10 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 # 定时任务（私聊说“每周五 17:00 提醒我…”生成建议卡，确认后生效）
 /remind list  /remind cancel [ID]
+
+# 项目档案（冷启动 P5a）
+/profile [项目]                  查看项目档案和干系人（成员看不到 PM 专用栏目和影响力）
+/profile set|clear 项目 栏目 [值]  项目的 PM 和管理员，私聊；后台「项目」页可编辑档案、登记干系人、改本项目设置
 
 # 收件箱：待审建议（私聊）
 /inbox             打开收件箱：本人可审项目的待审建议（待审建议卡）
@@ -673,6 +687,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - ⚖️ 说法不一致：带 `conflict` 的建议（2b 冲突回源），并列原说法、依据、新说法、出处和核对意见
 - ✏️ 更新建议：`kind∈{update_fact,update_todo,supersede_fact}`（`field=note` 为追加进展）
 - 👤 人员与组织：`kind∈{new_person,update_person}`，只有管理员审，只推给管理员
+- 🗂 项目档案与干系人：`kind∈{update_profile,link_person}`（payload 带 `section="profile"`）；带 `new_person` 的 `link_person` 只有管理员审（`access.needs_admin`）
 - 2b 资料吸收来的建议每条带出处（路径、资料日期、原文摘录）
 
 ## 界面用词（2026-12-08 定）
@@ -759,6 +774,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口（v1.9.8）、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
+- [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页，分支 `claude/coldstart` 本地提交，未发布）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档 → P5d 新 PM、交接与试用期 → P5e 已有项目接入（默认 off / shadow）
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`

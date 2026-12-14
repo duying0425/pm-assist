@@ -447,7 +447,8 @@ def read_meeting(args, ctx):
 
 
 @tool("query_people",
-      "查询系统注册用户、人员别名、所属单位和部门、职务、上级和直接下属，以及单位、部门、团队、客户和项目相关方。"
+      "查询系统注册用户、人员别名、所属单位和部门、职务、上级和直接下属、在项目里的角色（project_roles），"
+      "以及单位、部门、团队、客户和项目相关方。人员带 P 编号（id），提人员或干系人建议时用它。"
       "可用姓名、别名查人，或用单位、部门、团队名查其下所有人。私聊默认查本人项目，群聊按本群绑定项目查询，公司组织结构通用。",
       {"name": {"type": "string", "description": "姓名或别名"},
        "team": {"type": "string", "description": "单位、部门或团队名"},
@@ -463,7 +464,7 @@ def query_people(args, ctx):
         project = resolve_project(ctx, project, user=user)
     try:
         result = people.lookup(user, name=args.get("name"), team=args.get("team"), project=project,
-                               limit=args.get("limit", 30))
+                               limit=args.get("limit", 30), chat_type=ctx.chat_type)
     except access.ProjectAccessError:
         raise ToolError("no_permission", "只能查询本人项目的人员与相关方。") from None
     for row in result["people"] + result["teams"] + result["organizations"]:
@@ -477,15 +478,20 @@ def query_people(args, ctx):
 
 # ── 交互工具 ────────────────────────────────────────────────────
 
-_LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo")
+_LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo", "update_profile", "link_person")
 
 
 @tool("propose_ledger_changes",
       "生成台账入库或更新建议（待审建议）。不会直接写入：服务端在你的答复之后发送待审建议卡，用户逐条点「入库」后才写入。"
-      "items 每项含 kind（new_fact | new_todo | update_fact | update_todo）。new_fact 需 type、title，可带 body、"
+      "items 每项含 kind（new_fact | new_todo | update_fact | update_todo | update_profile | link_person）。"
+      "new_fact 需 type、title，可带 body、"
       "priority、owner、due_date；new_todo 需 title，可带 body、priority、owner、due_date、source_fact_id、plan_id；"
       "会议行动项转待办时带 find_meetings 返回的 meeting_item_id，确认后关联待办；已有 todo 编号的行动项不用再次提议。"
-      "update_fact/update_todo 需 id、field（owner|priority|due_date|status）、value。一次最多 10 项。",
+      "update_fact/update_todo 需 id、field（owner|priority|due_date|status）、value。"
+      "update_profile 改项目档案的一栏（定位、客户、阶段、目标、范围、关注点、术语、例会等框架信息），需 field（栏目名）、"
+      "value（多行的栏目给字符串数组）；link_person 登记某人在本项目的角色，需 person（P 编号或姓名）、role，可带 "
+      "side（内部|客户|合作方|供应商）、duty（职责一句话）、influence（高|中|低）；人员树里没有的人另带 new_person"
+      "（name，可选 title、parent），会由管理员确认。栏目名、角色不对时按退回原因改正。一次最多 10 项。",
       {"items": {"type": "array", "maxItems": 10, "items": {"type": "object"}}, "project": _PROJECT},
       required=("items",), mode="ask", offer=_main_staff, parallel=False, limit=6000)
 def propose_ledger_changes(args, ctx):

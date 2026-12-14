@@ -339,7 +339,7 @@ def _title(row: dict) -> str:
 
 
 def lookup(user: dict, name: str | None = None, team: str | None = None, project: str | None = None,
-           *, limit: int = 30) -> dict:
+           *, limit: int = 30, chat_type: str = "p2p") -> dict:
     project = access.people_project(user, project)
     org = Org()
     units = org.nodes
@@ -386,7 +386,7 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
             if isinstance(attributes.get("role"), str) and attributes["role"]:
                 roles.append(attributes["role"])
             canonical = (account or {}).get("name") or title
-            people.append({"name": canonical, "aliases": sorted(names - {canonical}),
+            people.append({"id": f"P{row['id']}", "name": canonical, "aliases": sorted(names - {canonical}),
                            "unit": unit["name"] if unit else None,
                            "depts": [dept["name"] for dept in depts],
                            "teams": list(dict.fromkeys(groups)),
@@ -421,6 +421,7 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
                 target.append({"name": row["title"], "type": row["type"], "body": (row["body"] or "")[:500],
                                "project": row["project"], "ref": f"#{row['id']}", "source": "facts"})
 
+    _project_roles(user, people, project, chat_type)
     limit = max(1, min(100, limit))
     total = len(people) + len(teams) + len(organizations)
     people = people[:limit]
@@ -432,6 +433,21 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
     elif not total:
         hint = "没有符合条件的人员或组织，可换姓名、别名或团队名称。"
     return {"people": people, "teams": teams, "organizations": organizations, "total": total, "hint": hint}
+
+
+def _project_roles(user: dict, entries: list[dict], project: str | None, chat_type: str) -> None:
+    """给人员附上在项目里的角色（stakeholders）：只含查询范围内、本人可见的项目；影响力只给本项目 PM 看。"""
+    import stakeholders
+
+    names = [project] if project else ([row["name"] for row in db.list_projects()] if project is None else [])
+    viewers = {name: viewer for name in names if (viewer := access.profile_viewer(user, name, chat_type))}
+    ids = [int(entry["id"][1:]) for entry in entries if entry.get("id")]
+    if not viewers or not ids:
+        return
+    roles = stakeholders.roles_by_person(ids, viewers)
+    for entry in entries:
+        if entry.get("id") and (found := roles.get(int(entry["id"][1:]))):
+            entry["project_roles"] = found
 
 
 ORG_HELP = (

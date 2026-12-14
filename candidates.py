@@ -337,7 +337,7 @@ async def push(now: datetime | None = None) -> int:
         # organization changes (people) to the admins.
         recipients: dict[str, tuple[dict, list[dict]]] = {}
         for candidate in fresh:
-            for user in access.reviewers(project, candidate["target_type"]):
+            for user in access.reviewers(project, candidate["target_type"], candidate["payload"]):
                 if access.can_review(user, project, candidate["target_type"], candidate["payload"]):
                     recipients.setdefault(user["open_id"], (user, []))[1].append(candidate)
         if not recipients:
@@ -404,7 +404,7 @@ def _reviewable(user: dict | None) -> list[dict]:
     changes from every project."""
     rows = {c["id"]: c for c in db.list_candidates(projects=access.review_projects(user))}
     if access.is_active_admin(user):
-        rows.update({c["id"]: c for c in db.list_candidates() if c["target_type"] in access.ADMIN_TARGETS})
+        rows.update({c["id"]: c for c in db.list_candidates() if access.needs_admin(c["target_type"], c["payload"])})
     return [c for _, c in sorted(rows.items())
             if access.can_review(user, c["project"], c["target_type"], c["payload"])]
 
@@ -432,7 +432,8 @@ def command(user: dict, text: str) -> dict | str:
         lines = [f"收件箱：待审建议 {len(_reviewable(user))} 条。最近 7 天处理 {len(done)} 条："]
         for c in done[-20:]:
             title = c["payload"].get("title") or c["payload"].get("entity_title") or c["payload"].get("name") or ""
-            target = f"（#{'T' if c['target_type'] == 'todo' else ''}{c['target_id']}）" if c.get("target_id") else ""
+            target = (f"（#{'T' if c['target_type'] == 'todo' else ''}{c['target_id']}）"
+                      if c.get("target_id") and not c["payload"].get("done_label") else "")
             lines.append(f"- {c['project']} {title[:30]}：{_done_text(c)}{target}")
         return "\n".join(lines)
     return inbox_card(user) or "没有待审建议。"

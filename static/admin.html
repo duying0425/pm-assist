@@ -110,6 +110,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
   <button class="tab-btn active" data-tab="stats"       onclick="showTab('stats')">概览</button>
   <button class="tab-btn"        data-tab="facts"       onclick="showTab('facts')">知识库</button>
   <button class="tab-btn"        data-tab="todos"       onclick="showTab('todos')">待办</button>
+  <button class="tab-btn"        data-tab="projects"    onclick="showTab('projects')">项目</button>
   <button class="tab-btn"        data-tab="users"       onclick="showTab('users')">用户</button>
   <button class="tab-btn"        data-tab="org"         onclick="showTab('org')">组织</button>
   <button class="tab-btn"        data-tab="assumptions" onclick="showTab('assumptions')">预设</button>
@@ -205,6 +206,41 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         </tr></thead>
         <tbody id="users-tbody"></tbody>
       </table>
+    </div>
+  </div>
+
+  <!-- 项目：档案、干系人、本项目设置。栏目、角色和可按项目设置的参数都来自后端声明。 -->
+  <div id="tab-projects" class="tab-content" style="display:none">
+    <div class="toolbar">
+      <span class="toolbar-label">项目</span>
+      <select id="proj-pick" onchange="loadProjectPage(true)"></select>
+      <button class="btn" onclick="loadProjectPage()">刷新</button>
+    </div>
+    <p class="org-meta" style="margin:-4px 0 10px">项目档案只放框架信息（定位、客户、阶段、目标、范围、关注点等），助手对话时会参考；里程碑、风险、待办仍记在台账里。干系人是人员树里的人在本项目的角色，影响力只有本项目 PM 和管理员看得到。</p>
+    <div id="proj-empty" class="org-meta" hidden>你还没有可管理的项目。</div>
+    <div id="proj-body">
+      <div class="toolbar" style="margin-top:8px">
+        <span class="toolbar-label">项目档案</span>
+        <span id="profile-gaps" style="font-size:12px;color:var(--muted)"></span>
+        <button class="btn btn-sm" onclick="showProfileHistory()">修改记录</button>
+        <button class="btn btn-sm btn-primary" onclick="editProfile()">编辑档案</button>
+      </div>
+      <div class="table-wrap"><table><tbody id="profile-rows"></tbody></table></div>
+      <div id="profile-assumptions" class="org-meta" style="margin:8px 0"></div>
+      <div class="toolbar" style="margin-top:16px">
+        <span class="toolbar-label">干系人</span>
+        <button class="btn btn-sm btn-primary" onclick="editStakeholder(null)">＋ 登记</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>姓名</th><th style="width:70px">所属方</th><th style="width:110px">项目角色</th><th>职责</th><th style="width:60px">影响力</th><th style="width:130px">操作</th></tr></thead>
+        <tbody id="people-rows"></tbody>
+      </table></div>
+      <div class="toolbar" style="margin-top:16px">
+        <span class="toolbar-label">本项目设置</span>
+        <span style="font-size:12px;color:var(--muted)">没改的沿用「配置」页的全局值</span>
+        <button class="btn btn-sm" onclick="showProjectSettingHistory()">修改记录</button>
+      </div>
+      <div class="table-wrap"><table><tbody id="psettings-rows"></tbody></table></div>
     </div>
   </div>
 
@@ -387,6 +423,7 @@ async function showTab(name, push=true){
   else if(name==='facts') await loadFacts();
   else if(name==='todos') await loadTodos();
   else if(name==='users') await loadUsers();
+  else if(name==='projects') await loadProjects();
   else if(name==='org') await loadOrg();
   else if(name==='assumptions') await loadAssumptions();
   else if(name==='settings') await loadSettings();
@@ -717,12 +754,14 @@ async function loadSettings(){
         s.invalid?bdg('库里的值无效，按默认值运行','#fee2e2','#991b1b'):'',
         !s.invalid&&s.out_of_range?bdg('超出可设范围','#fef3c7','#92400e'):'',
         s.overridden&&!s.invalid?bdg('已修改','#e0e7ff','#3730a3'):'',
+        s.per_project?bdg('可按项目设置','#f1f5f9','#475569'):'',
       ].filter(Boolean).join(' ');
+      const own=(s.project_overrides||[]).map(o=>`${o.project}：${o.value_label}`).join('；');
       const hint=[s.range?'范围 '+s.range:'', s.applies].filter(Boolean).join(' · ');
       html+=`<tr>
         <td style="width:190px"><div style="font-weight:600;font-size:13px">${esc(s.label)}</div><div style="margin-top:2px">${marks}</div></td>
         <td style="font-size:12px;color:var(--muted)">${esc(s.description)}${hint?`<div style="margin-top:2px;font-size:11px">${esc(hint)}</div>`:''}</td>
-        <td style="width:190px">${renderSettingValue(s)}${s.overridden?`<div style="font-size:11px;color:var(--muted);margin-top:2px">默认 ${esc(s.default_label)}</div>`:''}</td>
+        <td style="width:190px">${renderSettingValue(s)}${s.overridden?`<div style="font-size:11px;color:var(--muted);margin-top:2px">默认 ${esc(s.default_label)}</div>`:''}${own?`<div style="font-size:11px;color:var(--muted);margin-top:2px">项目另设：${esc(own)}</div>`:''}</td>
         <td class="date" style="width:130px">${s.changed_by||s.changed_at?`${esc(s.changed_by||'')}<div>${esc(s.changed_at||'')}</div>`:'—'}</td>
         <td style="width:130px;text-align:right"><div class="actions" style="justify-content:flex-end">
           <button class="btn btn-sm" onclick="editSetting('${escA(s.key)}')">编辑</button>
@@ -784,12 +823,152 @@ async function showSettingHistory(){
     <thead><tr><th>时间</th><th>配置项</th><th>修改</th><th>修改人</th></tr></thead>
     <tbody>${rows.map(r=>`<tr>
       <td class="date">${esc(r.at)}</td>
-      <td style="font-size:12px">${esc(r.label)}${r.group?`<div class="date">${esc(r.group)}</div>`:''}</td>
+      <td style="font-size:12px">${esc(r.label)}${r.project?`（${esc(r.project)}）`:''}${r.group?`<div class="date">${esc(r.group)}</div>`:''}</td>
       <td style="font-size:12px;white-space:pre-line">${esc(r.old)} → ${esc(r.new)}</td>
       <td style="font-size:12px">${esc(r.actor)}</td>
     </tr>`).join('')}</tbody></table></div>`
     :'<p style="color:var(--muted)">还没有修改记录。</p>';
   openModal('配置修改记录（最近 100 条）', body, null);
+}
+
+// ── Projects：档案、干系人、本项目设置 ──────────────────────────
+// 栏目（project_profile.define）、项目角色（stakeholders.ROLES）、可按项目设置的参数（settings per_project）
+// 都来自后端声明：新增栏目或参数不用改这里。
+let projProfile=null, projPeople=null, projSettings=null;
+const curProj=()=>document.getElementById('proj-pick').value;
+const projBase=()=>'/projects/'+encodeURIComponent(curProj());
+async function loadProjects(){
+  if(!projects.length) projects=await api('GET','/projects');
+  const sel=document.getElementById('proj-pick');
+  const want=new URLSearchParams(location.search).get('project')||sel.value||(currentUser.projects||[])[0]||'';
+  const names=projects.filter(p=>p.active&&p.name!=='默认'&&mine(p.name)).map(p=>p.name);
+  sel.innerHTML=names.map(n=>`<option value="${escA(n)}">${esc(n)}</option>`).join('');
+  if(names.includes(want)) sel.value=want;
+  document.getElementById('proj-empty').hidden=!!names.length;
+  document.getElementById('proj-body').hidden=!names.length;
+  if(names.length) await loadProjectPage();
+}
+async function loadProjectPage(push=false){
+  if(!curProj())return;
+  if(push) history.pushState({tab:'projects'}, '', '?tab=projects&project='+encodeURIComponent(curProj()));
+  [projProfile,projPeople,projSettings]=await Promise.all([api('GET',projBase()+'/profile'),api('GET',projBase()+'/people'),api('GET',projBase()+'/settings')]);
+  renderProfile(); renderPeople(); renderProjectSettings();
+}
+function renderProfile(){
+  const gaps=projProfile.fields.filter(f=>f.required&&!f.filled).map(f=>f.label);
+  document.getElementById('profile-gaps').textContent=gaps.length?`必填未填：${gaps.join('、')}`:'必填栏目已齐';
+  document.getElementById('profile-rows').innerHTML=projProfile.fields.map(f=>`<tr>
+    <td style="width:190px"><div style="font-weight:600;font-size:13px">${esc(f.label)}</div><div style="margin-top:2px">${f.required?bdg('必填','#fef3c7','#92400e'):''} ${f.visible.includes('member')?'':bdg('仅 PM 和管理员','#f1f5f9','#64748b')}</div></td>
+    <td style="font-size:13px;white-space:pre-line;overflow-wrap:anywhere">${f.filled?esc(f.value):'<span style="color:var(--muted)">未填</span>'}${f.description?`<div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(f.description)}</div>`:''}</td>
+    <td class="date" style="width:130px">${esc(f.updated_at?f.updated_at.slice(0,16):'')}</td>
+    <td style="width:70px;text-align:right"><button class="btn btn-sm" onclick="editProfile(['${escA(f.key)}'])">编辑</button></td>
+  </tr>`).join('');
+  const own=projProfile.assumptions||[];
+  document.getElementById('profile-assumptions').innerHTML=own.length?`本项目另有 ${own.length} 条项目预设，每次对话也会附上；和档案重复的可以到「预设」页归档：${own.map(a=>esc(a.title)).join('、')}`:'';
+}
+function profileInput(f){
+  const id='pf-'+f.key;
+  if(f.kind==='choice') return`<select id="${id}"><option value="">（未填）</option>${f.choices.map(c=>`<option${c===f.value?' selected':''}>${esc(c)}</option>`).join('')}</select>`;
+  if(f.kind==='text'&&f.limit<=80) return`<input id="${id}" maxlength="${f.limit}" placeholder="${escA(f.placeholder)}" value="${escA(f.value)}">`;
+  if(f.kind==='text') return`<textarea id="${id}" rows="3" maxlength="${f.limit}" placeholder="${escA(f.placeholder)}">${esc(f.value)}</textarea>`;
+  const hint=f.placeholder||(f.kind==='records'?'每行一条，格之间用 | 分开：'+f.columns.map(c=>c[1]).join(' | '):'每行一条');
+  return`<textarea id="${id}" rows="${Math.min(f.limit,8)+1}" placeholder="${escA(hint)}">${esc(f.value)}</textarea>`;
+}
+function editProfile(keys){
+  const fields=projProfile.fields.filter(f=>!keys||keys.includes(f.key));
+  const limit=f=>f.kind==='text'?`不超过 ${f.limit} 字`:(f.kind==='choice'?'':`最多 ${f.limit} 行`);
+  const html=fields.map(f=>`<div class="fg"><label>${esc(f.label)}${f.required?' *':''}</label>${profileInput(f)}
+    <p style="font-size:12px;color:var(--muted);margin-top:2px">${esc([f.ask,limit(f)].filter(Boolean).join(' · '))}</p></div>`).join('')
+    +'<p style="font-size:12px;color:var(--muted)">清空一栏即删除该栏。</p>';
+  openModal(`${curProj()} · ${keys&&fields.length===1?fields[0].label:'项目档案'}`, html, async()=>{
+    const values={};
+    for(const f of fields) values[f.key]=document.getElementById('pf-'+f.key).value;
+    await api('PUT',projBase()+'/profile',{values});
+    await loadProjectPage();
+  });
+}
+function showProfileHistory(){
+  const rows=projProfile.history;
+  openModal(`${curProj()} · 档案修改记录`, rows.length?`<div class="table-wrap"><table>
+    <thead><tr><th>时间</th><th>栏目</th><th>修改</th><th>修改人</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td class="date">${esc(r.at)}</td><td style="font-size:12px">${esc(r.label)}</td>
+      <td style="font-size:12px;white-space:pre-line">${esc(r.old)} → ${esc(r.new)}</td><td style="font-size:12px">${esc(r.actor)}</td></tr>`).join('')}</tbody></table></div>`
+    :'<p style="color:var(--muted)">还没有修改记录。</p>', null);
+}
+function renderPeople(){
+  const rows=projPeople.people;
+  document.getElementById('people-rows').innerHTML=rows.length?rows.map(p=>`<tr${p.active?'':' style="opacity:.55"'}>
+    <td style="font-size:13px">${esc(p.name)}${p.active?'':' '+bdg('已停用','#f1f5f9','#64748b')}</td>
+    <td style="font-size:12px">${esc(p.side||'—')}</td><td style="font-size:12px">${esc(p.role)}</td>
+    <td style="font-size:12px">${esc(p.duty||'—')}</td><td style="font-size:12px">${esc(p.influence||'—')}</td>
+    <td style="text-align:right"><div class="actions" style="justify-content:flex-end">
+      <button class="btn btn-sm" onclick="editStakeholder(${p.id})">编辑</button>
+      ${p.active?`<button class="btn btn-sm" onclick="toggleStakeholder(${p.id},false)">停用</button>`:`<button class="btn btn-sm" onclick="toggleStakeholder(${p.id},true)">启用</button>`}
+    </div></td></tr>`).join(''):'<tr><td colspan="6" style="color:var(--muted)">还没有登记干系人。</td></tr>';
+}
+const optList=(items,cur,blank)=>(blank?`<option value="">${blank}</option>`:'')+items.map(v=>`<option${v===cur?' selected':''}>${esc(v)}</option>`).join('');
+async function editStakeholder(id){
+  const p=id?projPeople.people.find(x=>x.id===id):{};
+  let who=`<div class="fg"><label>人员</label><div style="font-size:13px">${esc(p.name||'')}</div></div>`;
+  if(!id){
+    const options=await api('GET',projBase()+'/people/options');
+    who=`<div class="fg"><label>人员</label><select id="pp-person">${options.sort((a,b)=>a.name.localeCompare(b.name,'zh')).map(o=>`<option value="${o.id}">${esc(o.name)}${o.path?'（'+esc(o.path)+'）':''}</option>`).join('')}</select>
+      <p style="font-size:12px;color:var(--muted);margin-top:2px">人员树里还没有的人，请管理员先在「组织」页添加；也可以在对话里告诉助手，它会提成待审建议。</p></div>`;
+  }
+  const roles=projPeople.roles.includes(p.role)||!p.role?projPeople.roles:[p.role,...projPeople.roles];
+  const html=who+`<div class="fg"><label>项目角色</label><select id="pp-role">${optList(roles,p.role)}</select></div>
+    <div class="fg"><label>所属方</label><select id="pp-side">${optList(projPeople.sides,p.side,'（不填）')}</select></div>
+    <div class="fg"><label>职责一句话</label><input id="pp-duty" maxlength="60" value="${escA(p.duty||'')}" placeholder="负责或拍板的事"></div>
+    <div class="fg"><label>影响力</label><select id="pp-influence">${optList(projPeople.influence,p.influence,'（不填）')}</select></div>`;
+  openModal(id?`编辑干系人：${p.name}`:`登记干系人 · ${curProj()}`, html, async()=>{
+    const data={role:document.getElementById('pp-role').value,side:document.getElementById('pp-side').value,
+      duty:document.getElementById('pp-duty').value.trim(),influence:document.getElementById('pp-influence').value};
+    if(id) await api('PATCH',`${projBase()}/people/${id}`,data);
+    else await api('POST',projBase()+'/people',{...data,person_id:document.getElementById('pp-person').value});
+    await loadProjectPage();
+  });
+}
+async function toggleStakeholder(id,on){
+  if(on) await api('PATCH',`${projBase()}/people/${id}`,{active:1});
+  else await api('DELETE',`${projBase()}/people/${id}`);
+  await loadProjectPage();
+}
+function renderProjectSettings(){
+  const rows=projSettings.settings;
+  document.getElementById('psettings-rows').innerHTML=rows.length?rows.map(s=>`<tr>
+    <td style="width:190px"><div style="font-weight:600;font-size:13px">${esc(s.label)}</div><div class="date">${esc(s.group)}</div><div style="margin-top:2px">${s.overridden&&!s.invalid?bdg('本项目已改','#e0e7ff','#3730a3'):''}${s.invalid?bdg('值无效，按全局值运行','#fee2e2','#991b1b'):''}</div></td>
+    <td style="font-size:12px;color:var(--muted)">${esc(s.description)}</td>
+    <td style="width:190px">${renderSettingValue(s)}${s.overridden?`<div style="font-size:11px;color:var(--muted);margin-top:2px">全局 ${esc(s.inherited_label)}</div>`:''}</td>
+    <td class="date" style="width:130px">${s.changed_by||s.changed_at?`${esc(s.changed_by||'')}<div>${esc(s.changed_at||'')}</div>`:'—'}</td>
+    <td style="width:130px;text-align:right"><div class="actions" style="justify-content:flex-end">
+      <button class="btn btn-sm" onclick="editProjectSetting('${escA(s.key)}')">编辑</button>
+      ${s.overridden?`<button class="btn btn-sm" onclick="resetProjectSetting('${escA(s.key)}')">沿用全局</button>`:''}
+    </div></td></tr>`).join(''):'<tr><td style="color:var(--muted)">没有可按项目设置的参数。</td></tr>';
+}
+function editProjectSetting(key){
+  const s=projSettings.settings.find(x=>x.key===key);if(!s)return;
+  const unit=s.unit&&(s.kind==='int'||s.kind==='float')?`（${esc(s.unit)}）`:'';
+  const html=`<div class="fg"><label>${esc(s.label)}${unit}</label>${settingInput(s)}</div>
+    <p style="font-size:12px;color:var(--muted);margin-top:-6px">${esc(s.description)}</p>
+    <p style="font-size:12px;color:var(--muted);margin-top:6px">${esc([s.range?'范围 '+s.range:'','全局 '+s.inherited_label].filter(Boolean).join(' · '))}</p>`;
+  openModal(`${curProj()} · ${s.label}`, html, async()=>{
+    await api('PATCH',`${projBase()}/settings/${encodeURIComponent(key)}`,{value:document.getElementById('s-value').value.trim()});
+    await loadProjectPage();
+  });
+}
+async function resetProjectSetting(key){
+  const s=projSettings.settings.find(x=>x.key===key);if(!s)return;
+  if(!confirm(`「${s.label}」改回沿用全局值 ${s.inherited_label}？`))return;
+  await api('DELETE',`${projBase()}/settings/${encodeURIComponent(key)}`);
+  await loadProjectPage();
+}
+function showProjectSettingHistory(){
+  const rows=projSettings.history;
+  openModal(`${curProj()} · 本项目设置修改记录`, rows.length?`<div class="table-wrap"><table>
+    <thead><tr><th>时间</th><th>配置项</th><th>修改</th><th>修改人</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td class="date">${esc(r.at)}</td><td style="font-size:12px">${esc(r.label)}</td>
+      <td style="font-size:12px;white-space:pre-line">${esc(r.old)} → ${esc(r.new)}</td><td style="font-size:12px">${esc(r.actor)}</td></tr>`).join('')}</tbody></table></div>`
+    :'<p style="color:var(--muted)">还没有修改记录。</p>', null);
 }
 
 // ── Org ───────────────────────────────────────────────────

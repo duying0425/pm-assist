@@ -825,6 +825,7 @@ _SUGGESTION_SECTIONS = [
     ("conflict",     "⚖️ 说法不一致"),
     ("update",       "✏️ 更新建议"),
     ("person",       "👤 人员与组织"),
+    ("profile",      "🗂 项目档案与干系人"),
     ("merge",        "🔀 合并建议"),
     ("wash_action",  "⚙️ 清洗建议"),
 ]
@@ -836,10 +837,15 @@ _REVIEW_ACTION_LABELS = {
 }
 
 
+_SECTION_KEYS = {key for key, _ in _SUGGESTION_SECTIONS}
+
+
 def _suggestion_group(item: dict) -> str:
     kind = item.get("kind", "")
     if item.get("conflict"):
         return "conflict"
+    if item.get("section") in _SECTION_KEYS:  # 目标自己说明放在哪组（新目标类型不用改这里）
+        return item["section"]
     if kind == "new_todo":
         return "todo"
     if kind == "new_schedule":
@@ -864,6 +870,9 @@ def _suggestion_row_text(item: dict) -> str:
     kind = item.get("kind", "")
     status = item.get("status", "pending")
     status_tag = " ✅" if status == "saved" else (" ⏭" if status == "skipped" else "")
+
+    if item.get("headline"):  # 目标校验时已写好标题和一行说明（新目标类型不用改这里）
+        return f"**{item['headline']}**{status_tag}" + (f"\n{item['detail']}" if item.get("detail") else "")
 
     if kind == "new_fact":
         type_label = _TYPE_LABELS.get(item.get("type", ""), item.get("type", ""))
@@ -1063,7 +1072,9 @@ def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
     if similar and candidate["status"] == "pending":
         lines.append(f"⚠️ {similar.get('note', '可能重复')}：{similar.get('ref', '')}")
     status = candidate["status"]
-    if status == "approved":
+    if status == "approved" and candidate["payload"].get("done_label"):
+        lines.append(f"✅ 已入库：{candidate['payload']['done_label']}")
+    elif status == "approved":
         prefix = {"todo": "待办 #T", "fact": "事项 #", "schedule": "定时任务 ", "person": "人员 #"}.get(
             candidate["target_type"], "#")
         lines.append(f"✅ 已入库：{prefix}{candidate.get('target_id') or ''}".rstrip())

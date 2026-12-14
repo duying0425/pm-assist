@@ -34,6 +34,27 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(1, sum(action["todo"] is not None for action in actions))
             self.assertEqual({"李四", "老李"}, people.names_for("老李"))
 
+    def test_profile_seed_and_member_speaker(self):
+        """冷启动 P5a 题：档案只在 needs=profile 时种入；成员题以成员身份提问，系统提示里没有影响力。"""
+        with patch.object(db, "DB_PATH"), patch.multiple(
+            workspace, NAS_FILESYSTEM=workspace.NAS_FILESYSTEM, CATALOG=workspace.CATALOG,
+            mount_state=workspace.mount_state,
+        ):
+            run.seed(self.tmp)
+            self.assertEqual("", run.project_profile.for_consumer("719", "agent", "pm"))
+            cases = [c for c in json.loads((Path(run.HERE) / "cases.json").read_text(encoding="utf-8"))["cases"]
+                     if c["version"] == "coldstart-p5a"]
+            self.assertEqual({"profile"}, {need for c in cases for need in c["needs"]})
+            self.assertTrue(all(t.get("as", "pm") in run.SPEAKERS for c in cases for t in c["turns"]))
+            run.SEED_EXTRAS["profile"]()
+            pm = run.project_profile.for_consumer("719", "agent", "pm")
+            member = run.project_profile.for_consumer("719", "agent", "member")
+            self.assertIn("华川汽车", pm)
+            self.assertIn("影响力高", pm)
+            self.assertIn("赵立（客户·客户决策人）", member)
+            self.assertNotIn("影响力", member)
+            self.assertEqual("member", db.get_user(run.SPEAKERS["member"]["open_id"])["role"])
+
     def test_check_counts_results_and_detects_transcript_requests(self):
         calls = [
             {"tool": "find_meetings", "args": '{"in_transcript": true}', "chars": 70, "status": "ok"},

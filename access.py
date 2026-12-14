@@ -192,18 +192,44 @@ def project_reviewers(project: str) -> list[dict]:
 ADMIN_TARGETS = ("person",)
 
 
-def reviewers(project: str, target_type: str = "") -> list[dict]:
+def needs_admin(target_type: str, payload: dict | None = None) -> bool:
+    """组织结构改动只由管理员确认：人员目标，以及顺带新建人员的建议（payload 带 new_person）。"""
+    return target_type in ADMIN_TARGETS or bool((payload or {}).get("new_person"))
+
+
+def reviewers(project: str, target_type: str = "", payload: dict | None = None) -> list[dict]:
     """Who should see a queued change of this target type from this project."""
     import db
 
-    if target_type in ADMIN_TARGETS:
+    if needs_admin(target_type, payload):
         return [user for user in db.list_users(status="active") if is_active_admin(user)]
     return project_reviewers(project)
 
 
+def can_manage_project(user: dict | None, project: str) -> bool:
+    """改项目的档案、干系人和本项目设置，管理项目资料吸收：管理员，或负责该项目的 PM。"""
+    if not project or is_unbound(project):
+        return False
+    return is_active_admin(user) or (is_active_staff(user) and project in projects_of(user))
+
+
 def can_manage_absorb(user: dict | None, project: str) -> bool:
     """温故知新 2：手动扫描资料、修改不吸收清单。项目的 PM 和管理员。"""
-    return is_active_admin(user) or (is_active_staff(user) and project in projects_of(user))
+    return can_manage_project(user, project)
+
+
+def profile_viewer(user: dict | None, project: str | None, chat_type: str = "p2p") -> str | None:
+    """项目档案和干系人按谁的眼光给：'pm'（全部栏目和影响力）、'member'（成员可见的栏目，无影响力）或 None。
+
+    项目的 PM 和管理员私聊时是 'pm'；群聊里无论谁问都按 'member'（内容大家都看得到）；本项目成员是 'member'。
+    对话、后台、早报都按这里判断，不在别处另写。"""
+    if not project or is_unbound(project) or not is_active_user(user):
+        return None
+    if chat_type == "p2p" and can_manage_project(user, project):
+        return "pm"
+    if chat_type != "p2p" or project in projects_of(user) or is_active_admin(user):
+        return "member"
+    return None
 
 
 def can_review(user: dict | None, project: str, target_type: str = "", payload: dict | None = None) -> bool:
@@ -213,6 +239,6 @@ def can_review(user: dict | None, project: str, target_type: str = "", payload: 
     """
     if target_type == "schedule":
         return is_active_staff(user) and (payload or {}).get("open_id") == user.get("open_id")
-    if target_type in ADMIN_TARGETS:
+    if needs_admin(target_type, payload):
         return is_active_admin(user)
     return bool(project) and not is_unbound(project) and can_use_project(user, project)

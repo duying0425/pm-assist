@@ -474,6 +474,7 @@ def init_db():
         meeting_columns = {r["name"] for r in conn.execute("PRAGMA table_info(meetings)")}
         if "transcript_source_id" not in meeting_columns:
             conn.execute("ALTER TABLE meetings ADD COLUMN transcript_source_id INTEGER DEFAULT NULL")
+        _init_coldstart(conn)
         _migrate_legacy(conn)
         _migrate_dimension(conn)
         _seed_initial_project(conn)
@@ -1861,19 +1862,28 @@ def setting_rows() -> dict[str, dict]:
     return {row["key"]: dict(row) for row in rows}
 
 
-def last_setting_changes() -> dict[str, dict]:
-    """每个键最近一次修改（修改人、UTC 时间）。"""
+def last_setting_changes(project: str = "") -> dict[str, dict]:
+    """每个键最近一次修改（修改人、UTC 时间）。project 为空是全局值的修改，否则是该项目的覆盖值。"""
     with closing(get_conn()) as conn:
         rows = conn.execute(
-            "SELECT * FROM setting_changes WHERE id IN (SELECT MAX(id) FROM setting_changes GROUP BY key)"
+            "SELECT * FROM setting_changes WHERE id IN (SELECT MAX(id) FROM setting_changes"
+            " WHERE COALESCE(project,'')=? GROUP BY key)", (project,)
         ).fetchall()
     return {row["key"]: dict(row) for row in rows}
 
 
-def list_setting_changes(key: str | None = None, limit: int = 50) -> list[dict]:
-    sql = "SELECT * FROM setting_changes" + (" WHERE key=?" if key else "") + " ORDER BY id DESC LIMIT ?"
+def list_setting_changes(key: str | None = None, limit: int = 50, *, project: str | None = None) -> list[dict]:
+    """修改记录，新的在前。project=None 列全部（全局和各项目），否则只列该项目（'' 为全局）。"""
+    where, params = [], []
+    if key:
+        where.append("key=?")
+        params.append(key)
+    if project is not None:
+        where.append("COALESCE(project,'')=?")
+        params.append(project)
+    sql = "SELECT * FROM setting_changes" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT ?"
     with closing(get_conn()) as conn:
-        rows = conn.execute(sql, ((key,) if key else ()) + (limit,)).fetchall()
+        rows = conn.execute(sql, (*params, limit)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -2032,8 +2042,8 @@ def get_project(project_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def add_project(name: str, description: str = "", created_by: str = "") -> int:
-    with get_conn() as conn:
+def add_project(name: str, description: str = "", created_by: str = "", *, conn=None) -> int:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         cur = conn.execute(
             "INSERT INTO projects(name, description, created_by, updated_at)"
             " VALUES(?,?,?,datetime('now','localtime'))",
@@ -2902,3 +2912,239 @@ def append_note(table: str, row_id: int, text: str, *, conn=None) -> None:
             body = (row["body"] or "").rstrip()
             conn.execute(f"UPDATE {table} SET body=?, updated_at=datetime('now','localtime') WHERE id=?",
                          ((body + "\n" if body else "") + f"[{stamp} 进展] {text}", row_id))
+
+
+# ── 冷启动（P5a）：项目档案、项目干系人、项目级设置 ─────────────────
+# 三张表都按项目名存（与台账一致），时间列 UTC。旧逻辑不读它们，回退旧镜像时原样留着。
+
+def _init_coldstart(conn):
+    conn.executescript("""
+        -- 项目档案：按栏目存，只存人写或确认过的值（栏目声明在 project_profile.py）。value 是 JSON。
+        CREATE TABLE IF NOT EXISTS project_profiles (
+            project      TEXT NOT NULL,
+            key          TEXT NOT NULL,
+            value        TEXT NOT NULL,
+            source       TEXT NOT NULL DEFAULT 'manual',
+            source_ref   TEXT NOT NULL DEFAULT '',
+            confirmed_by TEXT NOT NULL DEFAULT '',
+            updated_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (project, key)
+        );
+        -- 档案修改记录，只追加；旧值/新值为 NULL 表示当时没有这一栏。
+        CREATE TABLE IF NOT EXISTS project_profile_changes (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            project     TEXT NOT NULL,
+            key         TEXT NOT NULL,
+            old_value   TEXT,
+            new_value   TEXT,
+            source      TEXT NOT NULL DEFAULT 'manual',
+            source_ref  TEXT NOT NULL DEFAULT '',
+            actor       TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_profile_changes ON project_profile_changes(project, key, id);
+        -- 项目干系人：人员树里的人（org_units type=person）在某个项目里的角色。停用不删。
+        CREATE TABLE IF NOT EXISTS project_people (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            project     TEXT    NOT NULL,
+            person_id   INTEGER NOT NULL,
+            role        TEXT    NOT NULL,
+            side        TEXT    NOT NULL DEFAULT '',
+            duty        TEXT    NOT NULL DEFAULT '',
+            influence   TEXT    NOT NULL DEFAULT '',
+            active      INTEGER NOT NULL DEFAULT 1,
+            source      TEXT    NOT NULL DEFAULT 'manual',
+            source_ref  TEXT    NOT NULL DEFAULT '',
+            created_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at  TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (project, person_id, role)
+        );
+        CREATE INDEX IF NOT EXISTS idx_project_people_person ON project_people(person_id);
+        -- 项目级设置：settings.define(per_project=True) 的项目覆盖值；没有这一行就用全局值。
+        CREATE TABLE IF NOT EXISTS project_settings (
+            project     TEXT NOT NULL,
+            key         TEXT NOT NULL,
+            value       TEXT NOT NULL,
+            updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (project, key)
+        );
+    """)
+    if "project" not in {r["name"] for r in conn.execute("PRAGMA table_info(setting_changes)")}:
+        conn.execute("ALTER TABLE setting_changes ADD COLUMN project TEXT NOT NULL DEFAULT ''")
+
+
+def _profile_row(row) -> dict:
+    item = dict(row)
+    item["value"] = _json.loads(item["value"])
+    return item
+
+
+def get_profile(project: str, *, conn=None) -> dict[str, dict]:
+    """{栏目键: {value(已解码), source, source_ref, confirmed_by, updated_at}}。"""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        rows = conn.execute("SELECT * FROM project_profiles WHERE project=?", (project,)).fetchall()
+    return {row["key"]: _profile_row(row) for row in rows}
+
+
+def set_profile_value(project: str, key: str, value, *, actor: str = "", source: str = "manual",
+                      source_ref: str = "", conn=None) -> bool:
+    """写一栏并在同一事务里记修改；值没变时什么都不写，返回 False。校验在 project_profile。"""
+    encoded = _json.dumps(value, ensure_ascii=False)
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        row = conn.execute("SELECT value FROM project_profiles WHERE project=? AND key=?",
+                           (project, key)).fetchone()
+        if row and row["value"] == encoded:
+            return False
+        conn.execute(
+            "INSERT INTO project_profiles(project, key, value, source, source_ref, confirmed_by, updated_at)"
+            " VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(project, key) DO UPDATE SET"
+            " value=excluded.value, source=excluded.source, source_ref=excluded.source_ref,"
+            " confirmed_by=excluded.confirmed_by, updated_at=CURRENT_TIMESTAMP",
+            (project, key, encoded, source, source_ref, actor))
+        conn.execute("INSERT INTO project_profile_changes(project, key, old_value, new_value, source, source_ref, actor)"
+                     " VALUES (?,?,?,?,?,?,?)",
+                     (project, key, row["value"] if row else None, encoded, source, source_ref, actor))
+    return True
+
+
+def delete_profile_value(project: str, key: str, *, actor: str = "", source: str = "manual",
+                         source_ref: str = "", conn=None) -> bool:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        row = conn.execute("SELECT value FROM project_profiles WHERE project=? AND key=?",
+                           (project, key)).fetchone()
+        if row is None:
+            return False
+        conn.execute("DELETE FROM project_profiles WHERE project=? AND key=?", (project, key))
+        conn.execute("INSERT INTO project_profile_changes(project, key, old_value, new_value, source, source_ref, actor)"
+                     " VALUES (?,?,?,NULL,?,?,?)", (project, key, row["value"], source, source_ref, actor))
+    return True
+
+
+def list_profile_changes(project: str, key: str | None = None, limit: int = 50) -> list[dict]:
+    sql = "SELECT * FROM project_profile_changes WHERE project=?" + (" AND key=?" if key else "")
+    with closing(get_conn()) as conn:
+        rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?",
+                            (project, *((key,) if key else ()), limit)).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        for column in ("old_value", "new_value"):
+            item[column] = None if item[column] is None else _json.loads(item[column])
+        result.append(item)
+    return result
+
+
+_PROJECT_PERSON_FIELDS = ("role", "side", "duty", "influence", "active", "source", "source_ref")
+
+
+def list_project_people(project: str | None = None, *, person_ids=None, active_only: bool = True,
+                        conn=None) -> list[dict]:
+    """项目干系人，带人员姓名（person_name）和人员是否仍启用（person_active）。"""
+    where, params = [], []
+    if project is not None:
+        where.append("pp.project=?")
+        params.append(project)
+    if person_ids is not None:
+        ids = list(person_ids)
+        if not ids:
+            return []
+        where.append(f"pp.person_id IN ({','.join('?' * len(ids))})")
+        params.extend(ids)
+    if active_only:
+        where.append("pp.active=1")
+    sql = ("SELECT pp.*, o.name AS person_name, COALESCE(o.active, 0) AS person_active"
+           " FROM project_people pp LEFT JOIN org_units o ON o.id=pp.person_id"
+           + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY pp.project, pp.id")
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_project_person(link_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT pp.*, o.name AS person_name FROM project_people pp"
+                           " LEFT JOIN org_units o ON o.id=pp.person_id WHERE pp.id=?", (link_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def find_project_person(project: str, person_id: int, role: str, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM project_people WHERE project=? AND person_id=? AND role=?",
+                           (project, person_id, role)).fetchone()
+    return dict(row) if row else None
+
+
+def link_project_person(project: str, person_id: int, role: str, *, side: str = "", duty: str = "",
+                        influence: str = "", source: str = "manual", source_ref: str = "", conn=None) -> int:
+    """挂人到项目；同一人同一角色已有（含停用的）就更新并启用。返回编号。"""
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        conn.execute(
+            "INSERT INTO project_people(project, person_id, role, side, duty, influence, source, source_ref)"
+            " VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(project, person_id, role) DO UPDATE SET"
+            " side=excluded.side, duty=excluded.duty, influence=excluded.influence, active=1,"
+            " source=excluded.source, source_ref=excluded.source_ref, updated_at=CURRENT_TIMESTAMP",
+            (project, person_id, role, side, duty, influence, source, source_ref))
+        return conn.execute("SELECT id FROM project_people WHERE project=? AND person_id=? AND role=?",
+                            (project, person_id, role)).fetchone()["id"]
+
+
+def update_project_person(link_id: int, *, conn=None, **fields) -> bool:
+    fields = {k: v for k, v in fields.items() if k in _PROJECT_PERSON_FIELDS}
+    if not fields:
+        return False
+    assignments = ", ".join(f"{k}=?" for k in fields)
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        return conn.execute(f"UPDATE project_people SET {assignments}, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (*fields.values(), link_id)).rowcount > 0
+
+
+def person_for_account(open_id: str, name: str, *, conn=None) -> int:
+    """注册用户在人员树里的那个人（feishu_id 关联）；没有就补建一个未归属的人员，和 upsert_person 缓存一样。"""
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        row = conn.execute("SELECT id FROM org_units WHERE feishu_id=? AND type='person' AND active=1",
+                           (open_id,)).fetchone()
+        if row:
+            return row["id"]
+        return conn.execute("INSERT INTO org_units(type, name, feishu_id) VALUES ('person', ?, ?)",
+                            (name, open_id)).lastrowid
+
+
+def get_project_setting(project: str, key: str) -> str | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT value FROM project_settings WHERE project=? AND key=?",
+                           (project, key)).fetchone()
+    return row["value"] if row else None
+
+
+def project_setting_rows(project: str | None = None) -> list[dict]:
+    """项目覆盖值；project=None 列全部项目的。"""
+    sql = "SELECT * FROM project_settings" + (" WHERE project=?" if project is not None else "")
+    with closing(get_conn()) as conn:
+        rows = conn.execute(sql + " ORDER BY project, key", (project,) if project is not None else ()).fetchall()
+    return [dict(row) for row in rows]
+
+
+def set_project_setting(project: str, key: str, value: str, *, actor: str = ""):
+    """写项目覆盖值，值有变化时在同一事务里记修改（setting_changes.project）。校验在 settings.update。"""
+    with _write_connection() as conn:
+        row = conn.execute("SELECT value FROM project_settings WHERE project=? AND key=?",
+                           (project, key)).fetchone()
+        conn.execute(
+            "INSERT INTO project_settings(project, key, value) VALUES (?,?,?) ON CONFLICT(project, key)"
+            " DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP", (project, key, value))
+        if row is None or row["value"] != value:
+            conn.execute("INSERT INTO setting_changes(key, old_value, new_value, actor, project) VALUES (?,?,?,?,?)",
+                         (key, row["value"] if row else None, value, actor, project))
+
+
+def delete_project_setting(project: str, key: str, *, actor: str = "") -> bool:
+    """删掉项目覆盖值（回到全局值）并记录；本来就没有时返回 False。"""
+    with _write_connection() as conn:
+        row = conn.execute("SELECT value FROM project_settings WHERE project=? AND key=?",
+                           (project, key)).fetchone()
+        if row is None:
+            return False
+        conn.execute("DELETE FROM project_settings WHERE project=? AND key=?", (project, key))
+        conn.execute("INSERT INTO setting_changes(key, old_value, new_value, actor, project) VALUES (?,?,NULL,?,?)",
+                     (key, row["value"], actor, project))
+    return True

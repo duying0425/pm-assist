@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 from support import ai_client, setup_world, web_admin  # noqa: F401  (imports every module that declares settings)
 import absorb  # noqa: F401
+import project_profile  # noqa: F401
+import stakeholders  # noqa: F401
 import agent
 import candidates
 import db
@@ -32,6 +34,7 @@ EXPECTED = {
     "absorb_mode", "absorb_settle_hours", "absorb_batch_chars", "absorb_daily_calls", "absorb_daily_chars",
     "absorb_memory_chars", "absorb_max_tokens", "absorb_timeout", "absorb_recent_days",
     "absorb_extract_include", "absorb_extract_exclude", "absorb_max_changes",
+    "profile_prompt_chars", "profile_inject", "project_person_roles",
 }
 
 
