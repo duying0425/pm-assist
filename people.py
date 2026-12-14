@@ -7,9 +7,14 @@ A person's 单位 and 部门 are read off the tree, never stored twice. Each per
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Iterable
 
 import access
 import db
+import settings
 
 # Stored type -> what people call it. team / role are earlier kinds of group node and still work.
 ORG_TYPES = {"company": "单位", "dept": "部门", "team": "团队", "role": "岗位", "person": "人员"}
@@ -24,6 +29,7 @@ def _aliases(person: dict) -> set[str]:
 
 
 def _name_key(name: str) -> str:
+    """Node names in the org tree (duplicate checks, finding a node by name). Person names use normalize_name."""
     return name.strip().casefold()
 
 
@@ -36,48 +42,184 @@ def _person_names(person: dict, registered: dict | None) -> set[str]:
     return names
 
 
+# ── 姓名：规范化与索引。资料分拣、检索、负责人归属共用，不认识任何资料类型 ──
+
+HONORIFICS = settings.define(
+    "people_honorifics", group="资料与收件", label="称谓", kind="lines",
+    default=("老师", "教授", "总", "经理", "工", "博士", "主任", "部长", "先生", "女士", "さん"),
+    description="姓名以这些词结尾时按「姓 + 称谓」理解，如「吕总」是某位姓吕的人，只作弱线索。"
+                "常用的固定叫法登记成人员别名后按别名精确识别，比称谓推断更准。")
+# Speaker labels from transcription (S1, 说话人1, Speaker 1) name nobody.
+PLACEHOLDER = re.compile(r"^(?:S\d+|说话人\s*\d+|Speaker\s*\d+)$", re.IGNORECASE)
+_QUALIFIER = re.compile(r"\s*[(（][^()（）]*[)）]\s*$")
+_SEPARATORS = re.compile(r"[\s·・•‧.]+")
+
+
+@dataclass(frozen=True)
+class PersonMention:
+    """A person named in some material, as written there. Handlers fill these; nothing here knows the material type."""
+    name: str
+    role: str = "attendee"  # attendee 参会 | speaker 发言 | owner 负责人
+    side: str = ""          # 我方 / 客户 / 供应商 / 其他
+    org: str = ""
+
+
+@dataclass(frozen=True)
+class NameKey:
+    """A name as the index compares it. Empty text means no usable name (blank, or a label such as S1)."""
+    text: str
+    keys: tuple[str, ...] = ()  # lookup keys: text, plus a word-order-free key for multi-word Latin names
+    stem: str = ""              # title form: 「吕总」 -> stem 吕, title 总
+    title: str = ""
+
+
+def _fold(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
+def normalize_name(raw, titles: Iterable[str] | None = None) -> NameKey:
+    """The one normalization for person names (titles default to the HONORIFICS setting).
+
+    Full-width to half-width (NFKC), case-folded, spaces and · . removed, trailing qualifiers in brackets
+    dropped (「张三（东软）」, 「Li Si (client)」). Latin names in any word order share a key.
+    """
+    value = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    while (trimmed := _QUALIFIER.sub("", value)) != value:
+        value = trimmed
+    if not value or PLACEHOLDER.match(value):
+        return NameKey("")
+    words = [word.casefold() for word in _SEPARATORS.split(value) if word]
+    text = "".join(words)
+    keys = [text]
+    if len(words) > 1 and all(word.isascii() and word.isalpha() for word in words):
+        keys.append("".join(sorted(words)))
+    stem = title = ""
+    for word in sorted({_fold(t).replace(" ", "") for t in (HONORIFICS.get() if titles is None else titles)},
+                       key=len, reverse=True):
+        if word and len(text) > len(word) and text.endswith(word):
+            stem, title = text[:-len(word)], word
+            break
+    return NameKey(text, tuple(dict.fromkeys(keys)), stem, title)
+
+
+@dataclass(frozen=True)
+class ResolvedPerson:
+    """Who a written name is. Identities: p:<人员编号>, u:<open_id> (an account with no directory entry),
+    n:<规范化姓名> (nobody on record)."""
+    name: str
+    status: str                  # exact | ambiguous | title | unknown | none (no usable name)
+    identities: tuple[str, ...] = ()
+
+
+class NameIndex:
+    """One read of the directory (org_units people) and accounts (users), keyed by normalized names and aliases.
+
+    A directory entry linked to an account (feishu_id) is one identity. So is an unlinked entry whose name is
+    shared by exactly one account that has no entry of its own, and the other way round.
+    """
+
+    def __init__(self, persons: list[dict], users: list[dict], *, titles: Iterable[str] = ()):
+        self.titles = tuple(titles)
+        self.names: dict[str, set[str]] = {}   # identity -> its names and aliases as written
+        self.display: dict[str, str] = {}      # identity -> system name (the account's name when linked)
+        self._by_name: dict[str, set[str]] = defaultdict(set)
+        self._by_alias: dict[str, set[str]] = defaultdict(set)
+        self._of_user: dict[str, str] = {}
+        accounts = {row["open_id"]: row for row in users}
+        linked = {row["feishu_id"] for row in persons if row["feishu_id"] in accounts}
+        loose_users, loose_people = defaultdict(list), defaultdict(list)
+        for row in users:
+            if row["open_id"] not in linked and (key := self.key(row["name"]).text):
+                loose_users[key].append(row)
+        for row in persons:
+            if row["feishu_id"] not in accounts and (key := self.key(row["name"]).text):
+                loose_people[key].append(row)
+        for row in persons:
+            account = accounts.get(row["feishu_id"])
+            key = self.key(row["name"]).text
+            if not account and len(loose_people[key]) == 1 and len(loose_users[key]) == 1:
+                account = loose_users[key][0]
+            self._add(f"p:{row['id']}", {row["name"], (account or {}).get("name") or ""}, _aliases(row),
+                      (account or {}).get("name") or row["name"])
+            if account:
+                self._of_user[account["open_id"]] = f"p:{row['id']}"
+        for row in users:
+            if row["open_id"] not in self._of_user:
+                identity = f"u:{row['open_id']}"
+                self._add(identity, {row["name"]}, set(), row["name"])
+                self._of_user[row["open_id"]] = identity
+
+    @classmethod
+    def build(cls, *, conn=None, titles: Iterable[str] | None = None) -> "NameIndex":
+        return cls(db.list_org_units("person", conn=conn), db.list_users(conn=conn),
+                   titles=HONORIFICS.get() if titles is None else titles)
+
+    def key(self, raw) -> NameKey:
+        return normalize_name(raw, self.titles)
+
+    def _add(self, identity: str, names: set[str], aliases: set[str], display: str) -> None:
+        names = {value.strip() for value in names if value and value.strip()}
+        self.names[identity] = names | aliases
+        self.display[identity] = display
+        for table, values in ((self._by_name, names), (self._by_alias, aliases)):
+            for value in values:
+                for key in self.key(value).keys:
+                    table[key].add(identity)
+
+    def _hits(self, name: NameKey) -> tuple[set[str], bool]:
+        """Identities a name points to, and whether it is someone's own name (an alias only counts when it is not)."""
+        for table, own in ((self._by_name, True), (self._by_alias, False)):
+            found = set().union(*(table.get(key, set()) for key in name.keys))
+            if found:
+                return found, own
+        return set(), False
+
+    def user_identity(self, open_id: str) -> str:
+        return self._of_user.get(open_id, f"u:{open_id}")
+
+    def resolve(self, raw) -> ResolvedPerson:
+        """exact: one person; ambiguous: several share the name or alias; title: 「吕总」, any person of that surname
+        (2–4 characters); unknown: nobody on record, identity n:<name> so the same stranger can be recognised again."""
+        name = self.key(raw)
+        written = str(raw or "").strip()
+        if not name.text:
+            return ResolvedPerson(written, "none")
+        found, _ = self._hits(name)
+        if not found and len(name.stem) >= 2:  # 「张三老师」 is 张三
+            found, _ = self._hits(self.key(name.stem))
+        if found:
+            return ResolvedPerson(written, "exact" if len(found) == 1 else "ambiguous", tuple(sorted(found)))
+        if name.stem:
+            same_surname = {identity for key, identities in self._by_name.items()
+                            if key.startswith(name.stem) and len(name.stem) < len(key) <= 4
+                            for identity in identities}
+            if same_surname:
+                return ResolvedPerson(written, "title", tuple(sorted(same_surname)))
+        return ResolvedPerson(written, "unknown", (f"n:{name.text}",))
+
+    def names_for(self, raw: str | None) -> set[str]:
+        """Every name and alias of the person a search term names. An alias shared by two people is not guessed."""
+        if not raw or not str(raw).strip():
+            return set()
+        found, own = self._hits(self.key(raw))
+        if found and (own or len(found) == 1):
+            return set().union(*(self.names[identity] for identity in found))
+        return {str(raw).strip()}
+
+    def canonical(self, raw: str | None) -> str | None:
+        """The system name behind a name or alias, when it points to exactly one name."""
+        if not raw or not str(raw).strip():
+            return None
+        found, _ = self._hits(self.key(raw))
+        shown = {self.display[identity] for identity in found}
+        return shown.pop() if len(shown) == 1 else None
+
+
 def names_for(name: str | None) -> set[str]:
     """Resolve a system name or alias without guessing between people sharing an alias."""
     if not name or not name.strip():
         return set()
-    key = _name_key(name)
-    users = {row["open_id"]: row for row in db.list_users()}
-    exact, aliases = [], []
-    for person in db.list_org_units("person"):
-        user = users.get(person["feishu_id"])
-        names = _person_names(person, user)
-        if key in {_name_key(person["name"]), _name_key(user["name"]) if user else ""}:
-            exact.append(names)
-        elif key in {_name_key(value) for value in names}:
-            aliases.append(names)
-    if exact:
-        return set.union(*exact)
-    if any(_name_key(user["name"]) == key for user in users.values()):
-        return {name.strip()}
-    if len(aliases) == 1:
-        return aliases[0]
-    return {name.strip()}
-
-
-def owner_names() -> dict[str, str]:
-    """Map every known name and alias (case-folded) to the person's system name.
-
-    Aliases shared by two people are left out, so nobody is attributed by a guess.
-    """
-    users = {row["open_id"]: row for row in db.list_users()}
-    index: dict[str, str] = {}
-    clashes: set[str] = set()
-    for person in db.list_org_units("person"):
-        user = users.get(person["feishu_id"])
-        canonical = (user or {}).get("name") or person["name"]
-        for value in _person_names(person, user):
-            key = _name_key(value)
-            if index.get(key, canonical) != canonical:
-                clashes.add(key)
-            index[key] = canonical
-    for key in clashes:
-        index.pop(key, None)
-    return index
+    return NameIndex.build(titles=()).names_for(name)
 
 
 class Org:

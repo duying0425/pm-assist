@@ -40,7 +40,6 @@ _TRANSCRIPT_RE = re.compile(
     r"^\s*\[(\d{2}):(\d{2}):(\d{2})\]\s*(.*?)\s*[：:]\s*(.*)$"
 )
 _NAMED_SPEAKER_RE = re.compile(r"^(.*?)[(（]([^()（）]+)[)）]$")
-_SPEAKER_ONLY_RE = re.compile(r"^(?:S\d+|说话人\s*\d+|Speaker\s*\d+)$", re.IGNORECASE)
 
 
 kind = "meeting"
@@ -298,7 +297,7 @@ def _parse_transcript(section: dict | None, warnings: list[str]) -> list[dict]:
         named = _NAMED_SPEAKER_RE.match(identity)
         if named:
             name, speaker = named.group(1).strip(), named.group(2).strip()
-        elif _SPEAKER_ONLY_RE.match(identity):
+        elif people.PLACEHOLDER.match(identity):
             name, speaker = "", identity
         else:
             name, speaker = identity, ""
@@ -751,9 +750,9 @@ def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "
     if date_from and date_to and date_from > date_to:
         raise ValueError("date_from 应早于或等于 date_to。")
     terms = keyword.split()
-    owners, participants = people.names_for(owner), people.names_for(participant)
+    known = people.NameIndex.build(titles=())
+    owners, participants = known.names_for(owner), known.names_for(participant)
     limit = max(1, min(30, limit))
-    known = people.owner_names()
     with db.meeting_transaction() as conn:
         rows = db.search_meetings(conn, user, date_from=date_from, date_to=date_to, project=project.strip(),
                                  category=category.strip(), terms=terms, in_transcript=in_transcript,
@@ -763,7 +762,7 @@ def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "
             current = card(row["id"], conn=conn, compact=True, owners=owners)
             for action in current["actions"]:
                 # Name the person behind an alias so the model need not look it up.
-                who = known.get(action["owner"].strip().casefold())
+                who = known.canonical(action["owner"])
                 if who and who != action["owner"]:
                     action["owner_is"] = who
             if in_transcript and terms:

@@ -213,3 +213,72 @@ class OrgTreeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"张三", "王五"}, {row["name"] for row in honda["people"]})
         self.assertIn({"name": "采购一科", "type": "部门", "source": "org_units", "path": "本田 / 采购部"},
                       honda["organizations"])
+
+
+class NameIndexTests(unittest.TestCase):
+    """姓名规范化与解析：分拣、检索和负责人归属共用一份索引。"""
+
+    def setUp(self):
+        setup_world(self)
+        self.li = db.add_org_unit("person", "李四", feishu_id="member", attributes={"aliases": ["老李", "小李"]})
+        self.lv = db.add_org_unit("person", "吕建国", attributes={"aliases": ["Jason Lv"]})
+        self.zhang = db.add_org_unit("person", "张三", attributes={"aliases": ["小李"]})
+        db.add_org_unit("person", "王五")          # unlinked entry; the only account named 王五 is other-pm
+        db.upsert_user("pending-x", name="赵六", role="pending", status="pending")  # an account with no entry
+
+    def index(self):
+        return people.NameIndex.build()
+
+    def test_normalize_name(self):
+        key = people.normalize_name
+        self.assertEqual(key("李四").text, key(" 李 四 ").text)
+        self.assertEqual("李四", key("李四（东软）").text)
+        self.assertEqual("lisi", key("Li Si (client)").text)
+        self.assertEqual("lisi", key("ＬＩ　ＳＩ").text)            # full width
+        self.assertEqual("马丁路德", key("马丁·路德").text)
+        self.assertIn(key("Zhang San").keys[-1], key("San Zhang").keys)  # word order
+        self.assertEqual("zhangsan", key("Zhang.San").text)
+        self.assertEqual(("吕", "总"), (key("吕总").stem, key("吕总").title))
+        self.assertEqual(("王", "总经理"), (key("王总经理", ["总", "总经理"]).stem, key("王总经理", ["总", "总经理"]).title))
+        self.assertEqual("", key("总").stem)                         # a title alone is not a title form
+        for label in ("S1", "说话人 2", "Speaker 3", "", None):
+            self.assertEqual("", key(label).text)
+
+    def test_resolve_names_aliases_and_strangers(self):
+        index = self.index()
+        li = f"p:{self.li}"
+        for written in ("李四", "老李", "李四（东软）", "李 四"):
+            self.assertEqual(("exact", (li,)), (index.resolve(written).status, index.resolve(written).identities))
+        self.assertEqual(li, index.user_identity("member"))                       # the linked account
+        self.assertEqual(("exact", (f"p:{self.lv}",)), (index.resolve("lv jason").status, index.resolve("lv jason").identities))
+        shared = index.resolve("小李")
+        self.assertEqual(("ambiguous", {li, f"p:{self.zhang}"}), (shared.status, set(shared.identities)))
+        self.assertEqual(("unknown", ("n:钱七",)), (index.resolve("钱七").status, index.resolve("钱七").identities))
+        self.assertEqual("none", index.resolve("S1").status)
+        wang = index.resolve("王五")                                              # unlinked entry = the one account
+        self.assertEqual("exact", wang.status)
+        self.assertEqual(wang.identities, (index.user_identity("other-pm"),))
+        self.assertEqual(("exact", ("u:pending-x",)), (index.resolve("赵六").status, index.resolve("赵六").identities))
+        self.assertEqual("exact", index.resolve("张三老师").status)                # stem is a full name
+
+    def test_title_forms_and_registered_aliases(self):
+        index = self.index()
+        lv = index.resolve("吕总")
+        self.assertEqual(("title", (f"p:{self.lv}",)), (lv.status, lv.identities))
+        db.add_org_unit("person", "吕方")
+        self.assertEqual(2, len(self.index().resolve("吕总").identities))
+        db.update_org_unit(self.lv, attributes={"aliases": ["吕总"]})
+        self.assertEqual(("exact", (f"p:{self.lv}",)), (self.index().resolve("吕总").status, self.index().resolve("吕总").identities))
+        self.assertEqual("unknown", self.index().resolve("钟总").status)
+        db.set_setting("people_honorifics", "老师")
+        self.assertEqual("unknown", self.index().resolve("吕工").status)          # titles come from the setting
+
+    def test_names_for_and_canonical_keep_their_rules(self):
+        self.assertEqual({"李四", "老李", "小李"}, people.names_for("老李"))
+        self.assertEqual({"小李"}, people.names_for("小李"))                     # shared alias is not guessed
+        self.assertEqual({"钱七"}, people.names_for(" 钱七 "))
+        self.assertEqual(set(), people.names_for("  "))
+        index = self.index()
+        self.assertEqual("李四", index.canonical("老李"))
+        self.assertIsNone(index.canonical("小李"))
+        self.assertIsNone(index.canonical("钱七"))

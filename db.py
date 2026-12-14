@@ -965,7 +965,7 @@ def deactivate_org_unit(unit_id: int) -> list[str]:
         return reports
 
 
-def list_org_units(type_: str | None = None, active_only: bool = True) -> list:
+def list_org_units(type_: str | None = None, active_only: bool = True, *, conn=None) -> list:
     clauses, params = [], []
     if active_only:
         clauses.append("active=1")
@@ -973,7 +973,7 @@ def list_org_units(type_: str | None = None, active_only: bool = True) -> list:
         clauses.append("type=?")
         params.append(type_)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    with closing(get_conn()) as conn:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         return [dict(row) for row in conn.execute(f"SELECT * FROM org_units {where} ORDER BY parent_id, id", params)]
 
 
@@ -1948,7 +1948,8 @@ def update_user(open_id: str, **kwargs):
         )
 
 
-def list_users(role: str | None = None, status: str | None = None, *, project: str | None = None) -> list:
+def list_users(role: str | None = None, status: str | None = None, *, project: str | None = None,
+               conn=None) -> list:
     clauses, params = [], []
     if role:
         clauses.append("role=?")
@@ -1961,7 +1962,7 @@ def list_users(role: str | None = None, status: str | None = None, *, project: s
         clauses.append("(project=? OR open_id IN (SELECT open_id FROM user_projects WHERE project=?))")
         params.extend((project, project))
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    with closing(get_conn()) as conn:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         return [dict(r) for r in conn.execute(
             f"SELECT * FROM users {where} ORDER BY role, name", params
         ).fetchall()]
