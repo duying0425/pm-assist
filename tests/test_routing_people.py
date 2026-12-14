@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 from support import db
 from intake_support import IntakeTestCase, meeting_doc
 from test_routing import _FakeClient, _Response, _text
+from evals import routing as replay
 import intake
 import meetings
 import people
@@ -333,3 +334,47 @@ class ModelHintTests(PeopleCase):
         after = db.get_meeting(meeting["id"])
         for key in ("project", "status", "routed_by", "routing_reason", "routing_history"):
             self.assertEqual(before[key], after[key], key)
+
+
+class ReplayTests(PeopleCase):
+    """evals/routing.py：只用每场会议之前的历史重算，统计覆盖率、准确率和错归。"""
+
+    def setUp(self):
+        super().setUp()
+        db.set_setting("routing_people_mode", "off")  # the replay judges the rule, whatever the live mode
+        self.right = self.route(doc("刘一", "陈二", token="r1", start=ago(5)), project="719")[1]
+        self.wrong = self.route(doc("刘一", "陈二", token="r2", start=ago(4)), project="本田")[1]
+        self.stranger = self.route(doc("外部甲", token="r3", start=ago(3)), project="本田")[1]
+        self.route(doc("外部甲", "孙七", token="r4", start=ago(2)))  # left unsorted: not a gold answer
+
+    def test_rule_is_judged_against_reliable_filings_with_earlier_history_only(self):
+        cards, cases = replay.load()
+        self.assertEqual([self.right["id"], self.wrong["id"], self.stranger["id"]], [c.meeting_id for c in cases])
+        stranger = cases[2]
+        self.assertEqual(["外部甲"], stranger.scored.unresolved)  # its own filing is not its evidence
+        result = replay.judge(cases, (1.5, 2.0, 2))
+        self.assertEqual((3, 2, 1), (result["cases"], result["decided"], result["correct"]))
+        self.assertEqual([{"meeting": f"M{self.wrong['id']}", "gold": "本田", "rule": "719",
+                           "reason": "刘一（项目成员）、陈二（项目成员）指向 719；其余项目最高 0.0 分"}],
+                         result["wrong"])
+        text = replay.report(cards, cases)
+        self.assertIn("覆盖率 2/3（67%），准确率 1/2（50%）", text)
+        self.assertIn("← 当前", text)
+        self.assertNotIn("外部甲", text)  # names only with --names
+        self.route(doc("外部甲", token="r5", start=ago(1)))  # a third meeting naming them
+        cards, cases = replay.load()
+        self.assertIn("3 场  外部甲（未登记）", replay.report(cards, cases, names=True))
+
+    async def test_model_runs_with_and_without_clues_on_open_cases(self):
+        _, cases = replay.load()
+        payloads = []
+
+        async def model(payload):
+            payloads.append(payload)
+            return {"project": "本田", "reason": "参会人", "confidence": "high"}
+
+        result = await replay.compare_model(cases, (1.5, 2.0, 2), model_call=model)
+        self.assertEqual(1, result["cases"])  # only the stranger's meeting is left open by the rule
+        self.assertEqual({"title", "summary", "participant_orgs"}, set(payloads[0]["item"]))
+        self.assertEqual("外部甲", payloads[1]["item"]["people"][0]["name"])
+        self.assertEqual((1, 1), (result["plain"]["high"], result["clues"]["correct"]))

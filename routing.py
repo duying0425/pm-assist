@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Awaitable, Callable
 
 import access
@@ -213,8 +214,8 @@ def _people_route(decision: Route, item: RoutingInput, uploader: dict, scope: li
 
 
 def _score_people(item: RoutingInput, scope: list[str], uploader: str, *, conn=None,
-                  index: people.NameIndex | None = None) -> roster.PeopleScore:
-    return roster.build(scope, uploader=uploader, conn=conn, index=index,
+                  index: people.NameIndex | None = None, today: date | None = None) -> roster.PeopleScore:
+    return roster.build(scope, uploader=uploader, conn=conn, index=index, today=today,
                         days=PEOPLE_LOOKBACK.get()).score(item.people)
 
 
@@ -236,11 +237,12 @@ class PeopleView:
         return "；".join(f"{project}：{count} 人" for project, count in self.counts)
 
 
-def people_view(item: RoutingInput, scope: list[str], uploader: str, *, conn=None) -> PeopleView:
+def people_view(item: RoutingInput, scope: list[str], uploader: str, *, conn=None,
+                today: date | None = None) -> PeopleView:
     """Who the item names, and (hint/on mode, uploader's projects in scope) which projects they point to.
 
     Only names, roles and sides from the item itself, and signal types and counts from the scoring:
-    no open_id, job titles or org tree, nothing from other items."""
+    no open_id, job titles or org tree, nothing from other items. `today` bounds the history (replays)."""
     clean = intake.sanitize_text
     index = people.NameIndex.build(conn=conn)
     named = []
@@ -253,7 +255,7 @@ def people_view(item: RoutingInput, scope: list[str], uploader: str, *, conn=Non
                           "known": "已登记" if status in ("exact", "ambiguous") else "未登记"})
     hints, counts = (), ()
     if PEOPLE_MODE.get() in HINT_MODES and scope and named:
-        scored = _score_people(item, scope, uploader, conn=conn, index=index)
+        scored = _score_people(item, scope, uploader, conn=conn, index=index, today=today)
         hints = tuple(scored.hints(HINT_PROJECTS))
         counts = tuple((project, len(scored.evidence[project])) for project, _ in scored.ranked()[:HINT_PROJECTS])
     return PeopleView(tuple(named[:MODEL_PEOPLE]), len(named), hints, counts)
