@@ -10,6 +10,8 @@ __pycache__/
 *.db
 *.sqlite3
 data/hub_tokens.sqlite3*
+data/hub_oauth.sqlite3*
+data/oauth_keys/
 *.log
 .venv/
 venv/

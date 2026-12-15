@@ -14,12 +14,14 @@ import logging
 import secrets
 import time
 import urllib.parse
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Awaitable, Callable, Iterable
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, StrictBool
 
 import feishu
@@ -179,6 +181,9 @@ def load_hub_config() -> dict:
 
 
 def _clients(cfg: dict) -> dict:
+    if any(str(c["id"]).startswith(INTERNAL_PREFIX) for c in cfg["clients"]):
+        log.error("hub_config.json 的 clients.id 不能以 %s 开头", INTERNAL_PREFIX)
+        raise HTTPException(status_code=500, detail="hub 配置有误，请检查 hub_config.json")
     return {c["id"]: c for c in cfg["clients"]}
 
 
@@ -195,14 +200,14 @@ def _require_client(data: dict) -> dict:
 
 # ── state 签名（无状态 HMAC，防伪造/防 CSRF）──────────────────
 
-def _sign(payload: str) -> str:
+def sign(payload: str) -> str:
     return hmac.new(HUB_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
 
 def _make_state(client_id: str, client_state: str) -> str:
     # client_state 放最后，允许其自身包含任意字符
     payload = f"{client_id}:{int(time.time())}:{secrets.token_hex(8)}:{client_state}"
-    return f"{payload}:{_sign(payload)}"
+    return f"{payload}:{sign(payload)}"
 
 
 def _read_state(state: str) -> dict | None:
@@ -212,39 +217,60 @@ def _read_state(state: str) -> dict | None:
         payload = f"{client_id}:{ts}:{nonce}:{client_state}"
     except ValueError:
         return None
-    if not hmac.compare_digest(_sign(payload), sig):
+    if not hmac.compare_digest(sign(payload).encode(), sig.encode()):
         return None
     if int(ts) + _STATE_TTL < time.time():
         return None
     return {"client_id": client_id, "client_state": client_state}
 
 
-# ── 授权入口 / 回调（浏览器 302 链路）────────────────────────
+# ── 飞书登录（兄弟应用与 Hub 自带的登录流程共用）──────────────
 
-@router.get("/authorize")
-def hub_authorize(client_id: str = "", state: str = ""):
-    cfg = load_hub_config()
-    c = _clients(cfg).get(client_id)
-    if not c:
-        raise HTTPException(status_code=404, detail="未注册的接入应用")
-    params = urllib.parse.urlencode({
-        "client_id": FEISHU_APP_ID,
-        "redirect_uri": HUB_CALLBACK_URI,
-        "scope": " ".join(cfg["scopes"]),
-        "state": _make_state(client_id, state),
-    })
-    return RedirectResponse(f"{_FEISHU_AUTHORIZE}?{params}")
+# state 的 client 段以此开头的，是 Hub 自带的登录流程，不是兄弟应用
+INTERNAL_PREFIX = "@"
+
+# 处理函数参数：请求、发起时给 state 带上的值、飞书 code、飞书 error
+InternalCallback = Callable[[Request, str, str, str], Awaitable[Response]]
+_internal_callbacks: dict[str, InternalCallback] = {}
 
 
-@router.get("/callback")
-async def hub_callback(code: str = "", state: str = "", error: str = ""):
-    parsed = _read_state(state)
-    if error or not code or not parsed:
-        return HTMLResponse("<h3>授权失败，请关闭后重试</h3>", status_code=400)
-    c = _clients(load_hub_config()).get(parsed["client_id"])
-    if not c:
-        return HTMLResponse("<h3>未注册的接入应用</h3>", status_code=400)
+def register_internal_callback(name: str, handler: InternalCallback) -> None:
+    """登记一个 Hub 自带的登录流程；飞书回调按 state 里的名字转给它。"""
+    if not name.startswith(INTERNAL_PREFIX):
+        raise ValueError(f"名称必须以 {INTERNAL_PREFIX} 开头")
+    _internal_callbacks[name] = handler
 
+
+def feishu_login_url(client_id: str, client_state: str, scopes: Iterable[str] = ()) -> str:
+    """飞书授权页地址；不给 scopes 时只确认身份。"""
+    params = {"client_id": FEISHU_APP_ID, "redirect_uri": HUB_CALLBACK_URI}
+    if scope := " ".join(scopes):
+        params["scope"] = scope
+    params["state"] = _make_state(client_id, client_state)
+    return f"{_FEISHU_AUTHORIZE}?{urllib.parse.urlencode(params)}"
+
+
+@dataclass(frozen=True)
+class FeishuIdentity:
+    """飞书 code 换到的用户身份和凭证。"""
+
+    open_id: str
+    name: str
+    grant: dict
+    received_at: float
+
+
+class FeishuLoginError(Exception):
+    """飞书登录失败；message 可直接显示给用户。"""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+async def feishu_identity(code: str, client_id: str) -> FeishuIdentity:
+    """用飞书 code 换凭证并取用户身份；client_id 只用于日志。"""
     async with httpx.AsyncClient() as client:
         r = await client.post(_FEISHU_TOKEN_V2, json={
             "grant_type": "authorization_code",
@@ -256,12 +282,10 @@ async def hub_callback(code: str = "", state: str = "", error: str = ""):
     data = r.json()
     if data.get("code") != 0:
         log.warning("token exchange failed client=%s code=%s msg=%s",
-                    c["id"], data.get("code"), data.get("msg"))
-        return HTMLResponse("<h3>换取凭证失败，请重试</h3>", status_code=500)
-
+                    client_id, data.get("code"), data.get("msg"))
+        raise FeishuLoginError("换取凭证失败，请重试", 500)
     received_at = time.time()
 
-    open_id, name = "", ""
     async with httpx.AsyncClient() as client:
         r2 = await client.get(
             _FEISHU_USER_INFO,
@@ -270,9 +294,38 @@ async def hub_callback(code: str = "", state: str = "", error: str = ""):
         )
     info = r2.json().get("data", {})
     open_id = info.get("open_id", "")
-    name = info.get("name", "")
     if r2.status_code != 200 or not open_id:
-        return HTMLResponse("<h3>获取用户身份失败，请重试</h3>", status_code=502)
+        raise FeishuLoginError("获取用户身份失败，请重试", 502)
+    return FeishuIdentity(open_id, info.get("name", ""), data, received_at)
+
+
+# ── 授权入口 / 回调（浏览器 302 链路）────────────────────────
+
+@router.get("/authorize")
+def hub_authorize(client_id: str = "", state: str = ""):
+    cfg = load_hub_config()
+    c = _clients(cfg).get(client_id)
+    if not c:
+        raise HTTPException(status_code=404, detail="未注册的接入应用")
+    return RedirectResponse(feishu_login_url(client_id, state, cfg["scopes"]))
+
+
+@router.get("/callback")
+async def hub_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    parsed = _read_state(state)
+    if parsed and (handler := _internal_callbacks.get(parsed["client_id"])):
+        return await handler(request, parsed["client_state"], code, error)
+    if error or not code or not parsed:
+        return HTMLResponse("<h3>授权失败，请关闭后重试</h3>", status_code=400)
+    c = _clients(load_hub_config()).get(parsed["client_id"])
+    if not c:
+        return HTMLResponse("<h3>未注册的接入应用</h3>", status_code=400)
+
+    try:
+        identity = await feishu_identity(code, c["id"])
+    except FeishuLoginError as e:
+        return HTMLResponse(f"<h3>{e.message}</h3>", status_code=e.status)
+    data, received_at = identity.grant, identity.received_at
 
     _purge_expired()
     auth_code = secrets.token_urlsafe(32)
@@ -282,11 +335,11 @@ async def hub_callback(code: str = "", state: str = "", error: str = ""):
         "refresh_token": data["refresh_token"],
         "expires_at": received_at + data.get("expires_in", 0),
         "refresh_expires_at": received_at + data.get("refresh_token_expires_in", 0),
-        "open_id": open_id,
-        "name": name,
+        "open_id": identity.open_id,
+        "name": identity.name,
         "exp": time.time() + _AUTH_CODE_TTL,
     }
-    log.info("auth_code issued client=%s open_id=%s", c["id"], open_id)
+    log.info("auth_code issued client=%s open_id=%s", c["id"], identity.open_id)
 
     sep = "&" if "?" in c["redirect_uri"] else "?"
     params = {"auth_code": auth_code}

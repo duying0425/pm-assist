@@ -122,3 +122,58 @@ install -m 700 ~/pm-assist/tools/get_user_access_token.sh ~/get_user_access_toke
 日志记录 client、open_id 和结果，不记录 access_token、refresh_token 或 API Key。
 
 测试：`python -m unittest discover -s tests -p 'test_*.py'`。覆盖鉴权、管理员范围、续期、并发、旧客户端兼容、授权码交付、重启保留和 Unix 文件权限。
+
+## OAuth 2.1 授权服务器（MCP 客户端登录）
+
+Hub 兼做 OAuth 2.1 授权服务器：claude.ai 自定义连接器、Claude Code、Codex 等 MCP 客户端用飞书账号登录，拿到 ES256 签名的访问令牌（JWT）。chatlog-mcp 等受保护资源用 Hub 公布的公钥自行校验，不必回来查询。
+
+| 模块 | 职责 |
+|---|---|
+| `hub_oauth.py` | 端点、授权流程、页面；`install(app)` 一次挂好 |
+| `hub_oauth_settings.py` | `hub_config.json` 的 `oauth` 段：解析、校验、`permits()`（此人现在能否访问） |
+| `hub_oauth_clients.py` | 回调地址校验、三种客户端来源、动态注册 |
+| `hub_oauth_store.py` | SQLite 存储，所有 SQL 只在这里 |
+| `hub_oauth_keys.py` | 签名钥匙的生成、轮换、公布 |
+
+飞书登录与兄弟应用共用 `auth_hub.feishu_identity`。Hub 自带的登录流程用 `auth_hub.register_internal_callback("@名称", 处理函数)` 登记，`/hub/callback` 按 state 里的名称转过去；所以兄弟应用的 id 不能以 `@` 开头。
+
+### 端点
+
+| 端点 | 说明 |
+|---|---|
+| `GET /.well-known/oauth-authorization-server/hub` | RFC 8414 元数据，`GET /hub/.well-known/oauth-authorization-server` 内容相同。前者不在 `/hub/` 下，网关要单独转发 |
+| `GET /hub/oauth/jwks` | 公钥集合 |
+| `GET /hub/oauth/authorize` | 授权码 + PKCE（只收 S256）入口，转到飞书登录 |
+| `POST /hub/oauth/consent` | 同意页提交 |
+| `POST /hub/oauth/token` | `authorization_code`、`refresh_token` |
+| `POST /hub/oauth/register` | 动态注册（RFC 7591），`oauth.dcr` 可关；每个来源 IP 每小时 20 次，总共每小时 200 次 |
+| `POST /hub/oauth/revoke` | 吊销刷新令牌所在的整族（RFC 7009） |
+
+访问令牌默认 1 小时有效，含 `iss`、`sub`（飞书 open_id）、`aud`（资源地址）、`scope`、`client_id`、`iat`、`exp`、`jti`，没有姓名等其他个人信息。访问令牌不能中途吊销，靠短有效期失效。刷新令牌默认 30 天，每次刷新都换新；旧的再次出现视为泄露，整族吊销，用户要重新登录。
+
+### 客户端三种来源
+
+1. **预登记**：`oauth.clients`。
+2. **动态注册**：回调地址须是 http 回环，或 https 且主机在 `oauth.redirect_hosts`。
+3. **客户端元数据文档**：`client_id` 本身是 https 地址，Hub 现取该文档。只访问 `oauth.trusted_client_hosts` 里的主机，不跟随重定向，总时长 5 秒、最大 10 KB，成功结果缓存 1 小时。claude.ai 和 Claude Code 走这一种（2026-12-15 实测可取到两份文档），所以 Hub 要能访问 `https://claude.ai`。
+
+回调地址必须与登记的逐字相同；回环地址忽略端口。核实回调地址之前出的错只显示页面，绝不跳转。
+
+### 安全要点
+
+- 授权码、刷新令牌、客户端 secret、CSRF 只存 sha256，都不写日志。预登记客户端的 secret 例外，它在 `hub_config.json` 里，与兄弟应用一样。
+- 登录和同意必须在发起授权的同一个浏览器里完成（`__Host-hub_oauth` cookie），防止诱导别人替自己登录。
+- 每次授权都显示同意页，只有明确点「同意」才发授权码。
+- `allowed_open_ids`、资源和 scope 在登录、同意、换令牌、刷新时都按当前配置检查。
+
+### 钥匙轮换
+
+`python -m hub_oauth_keys rotate` 生成新钥匙并立即用它签名，旧公钥继续公布，已发的令牌照常有效，不用重启；`python -m hub_oauth_keys list` 查看。超过一个访问令牌有效期后可以删掉旧的 PEM 文件。
+
+### 部署时要做的事
+
+1. **镜像**：Hub 容器缺 `PyJWT` 和 `cryptography`（2026-12-15 查看线上容器），离线构建要带上它们及依赖的 wheel。
+2. **网关**：把 `/.well-known/oauth-authorization-server/hub` 转给 Hub，见 `deploy/nginx.conf`。
+3. **配置**：在 `hub_config.json` 加 `oauth` 段，格式见 `hub_config.json.example`。
+4. **存储**：`HUB_OAUTH_DB_PATH`（默认 `data/hub_oauth.sqlite3`）和 `HUB_OAUTH_KEY_DIR`（默认 `data/oauth_keys/`）放在可写的持久目录，并纳入备份。容器是只读的，要指到挂载的状态目录。钥匙丢了会自动生成新的，已发的访问令牌随即失效。
+5. 只需重启 Hub，业务进程不受影响。
