@@ -47,7 +47,7 @@ READY_PERCENT = settings.define(
     unit="%",
     description="启动清单达到这个比例算「已就绪」：早报不再显示启动段落，不再主动问缺口（只问档案复核题），"
                 "不再发停滞提醒。"
-                "默认 80：档案、干系人、工作区、关键日期都完成，其余四项再完成两项。")
+                "默认 80：档案、干系人、工作区、起草与基线、关键日期都完成，其余四项再完成一项。")
 CARD_QUESTIONS = settings.define(
     "onboarding_card_questions", group=GROUP, label="首张问答卡题数", kind="int", default=6, minimum=1, maximum=10,
     unit="题", description="项目启动时的第一张建档问答卡（以及 /onboarding ask）一次问几题。")
@@ -69,8 +69,9 @@ REVIEW_DAYS = settings.define(
     unit="天", description="档案必填栏目多久没更新就问一次「还对吗」。")
 CORE_ROLES = settings.define(
     "onboarding_core_roles", group=GROUP, label="必须登记的干系人角色", kind="lines",
-    default=("客户接口人", "技术负责人"),
-    description="每行一个角色，每个角色至少登记一人，「关键干系人」才算完成。只认「项目角色选项」里有的角色。")
+    default=("客户接口人", "技术负责人"), per_project=True,
+    description="每行一个角色，每个角色至少登记一人，「关键干系人」才算完成。只认「项目角色选项」里有的角色。"
+                "选了项目类型的项目按模板设自己的一份，可在项目页改。")
 SUMMARY_WEEKS = settings.define(
     "onboarding_summary_weeks", group=GROUP, label="新用户周小结", kind="int", default=4, minimum=0, maximum=12,
     unit="周", description="新用户激活后最多发几周的小结；那一周没有活动、就绪度也没变化时不发。0 表示不发。")
@@ -123,10 +124,14 @@ class Ask:
     key: str                  # 问题键；同一对象同一 key 同时只有一个未答问题
     text: str
     kind: str                 # choice（只能选）| short | open
-    options: tuple[str, ...] = ()
+    options: tuple[str, ...] = ()   # choice 题的选项；short / open 题的现成答案（这时必须同时有 na_option）
     reason: str = ""
     na_option: str = ""       # short / open 题的「不适用」按钮（如「没有固定例会」）：点它 = 本项标为不适用
     draft: bool = False       # 已有草稿可选（P5c 起草档案后），排序加分
+
+    def __post_init__(self):
+        if self.kind != "choice" and self.options and not self.na_option:
+            raise ValueError(f"question {self.key}: quick answers need an na_option")   # 存的最后一个选项就是「不适用」
 
 
 @dataclass(frozen=True)
@@ -377,7 +382,7 @@ def questions_for(kind: str, subject: str, limit: int, *, now: datetime | None =
         if (reviews_only and not item.review) or (row and unasked and row["status"] == "asked"):
             continue
         chosen.append(row or db.add_question(kind, subject, item.key, ask.key, ask.text, kind=ask.kind,
-                                             options=ask.options or filter(None, (ask.na_option,)),
+                                             options=[*ask.options, *filter(None, (ask.na_option,))],
                                              reason=ask.reason))
     return sorted(chosen, key=lambda row: row["kind"] != "choice")
 
@@ -435,7 +440,7 @@ def answer(question_id, value: str, actor: str) -> dict:
                 raise _Refused("这道题已经不用答了。")
             if question["kind"] == "choice" and value not in question["options"]:
                 raise _Refused("请从选项里选：" + "、".join(question["options"]))
-            if question["kind"] != "choice" and value in question["options"]:
+            if question["kind"] != "choice" and value in question["options"][-1:]:
                 db.set_onboarding_mark(kind, subject, item.key, "na", actor=actor)
                 result = Answer(f"{item.label}：{value}", {"type": "mark", "step": item.key})
             else:
@@ -548,6 +553,14 @@ def _targets() -> list[tuple[Callable[[str, datetime], list[Delivery]], str]]:
     return people + started   # 新 PM 先看到欢迎卡，再看到项目的启动卡
 
 
+def leads(project: str) -> list[str]:
+    """启动相关的卡发给谁：项目的 PM 和加入了项目的管理员；一个都没有时给建项目的管理员。"""
+    begun = db.get_onboarding_mark("project", project, "~enrolled") or {"actor": ""}
+    creator = db.get_user(begun["actor"]) if begun["actor"] else None
+    return [user["open_id"] for user in access.project_reviewers(project)
+            or ([creator] if access.is_active_admin(creator) else [])]
+
+
 def _plan_project(project: str, now: datetime) -> list[Delivery]:
     """启动卡、首张问答卡、每日问题、停滞卡。收件人是项目的 PM 和管理员，没有时发给建项目的管理员。"""
     marks = {row["step"]: row for row in db.list_onboarding_marks("project", project)}
@@ -559,9 +572,7 @@ def _plan_project(project: str, now: datetime) -> list[Delivery]:
         del marks["~stall"]
     _expire("project", project, now)
     view = overview(project, now=now)
-    creator = db.get_user(marks.get("~enrolled", {}).get("actor") or "")
-    recipients = [user["open_id"] for user in access.project_reviewers(project)
-                  or ([creator] if access.is_active_admin(creator) else [])]
+    recipients = leads(project)
     if view["suspended_until"] or not recipients:
         return []
 
@@ -699,14 +710,20 @@ def answered_card(items: Sequence[dict]) -> dict:
 
 
 def stall_card(view: dict) -> dict:
-    """方案里的「先用模板开始吸收」按钮要等 P5c 的 absorb_requires_profile，到时加在这里。"""
+    """停滞提醒。资料吸收正被没做完的档案或基线挡着时，多一个「先开始吸收」。"""
+    import bootstrap
+
     project = view["project"]
+    start_anyway = [_button("先开始吸收资料", {"action": "bootstrap_degrade", "project": project})
+                    ] if bootstrap.can_degrade(project) else []
     missing = [f"- {row['label']}：{row['detail'] or row['hint']}"
                for row in sorted(gaps(view["steps"]), key=lambda row: -row["weight"])[:2]]
     return _build(f"⏸ {project} 的启动停住了", [
         f"已有 **{view['idle_workdays']} 个工作日**没有推进（上次 {view['last_progress']}），"
-        f"就绪度 {view['readiness']}%。", "", "**还缺最关键的两项**", *missing], color="orange", buttons=[
-            _button("现在答两题", {"action": "onboarding_now", "project": project}, "primary"),
+        f"就绪度 {view['readiness']}%。", "", "**还缺最关键的两项**", *missing,
+        *(["", "档案没齐也可以先开始吸收资料：只提重要的，读之前照常先问你。"] if start_anyway else [])],
+        color="orange", buttons=[
+            _button("现在答两题", {"action": "onboarding_now", "project": project}, "primary"), *start_anyway,
             _button("挂起 2 周", {"action": "onboarding_suspend", "project": project, "days": 14}),
             _button("挂起 1 个月", {"action": "onboarding_suspend", "project": project, "days": 30})])
 
@@ -838,6 +855,7 @@ HELP = (
     "**项目启动**\n\n"
     "- `/onboarding [项目]` 你的上手清单；项目的 PM 和管理员另看项目启动清单和待答问题\n"
     "- `/onboarding ask [项目]` 现在发一张问答卡；不写项目时问关于你的和当前项目的\n"
+    "- `/onboarding draft 项目` 读几份资料起草项目档案和台账基线；读之前先给你看清单，写入前都要你确认\n"
     "- `/onboarding skip 项目 清单项` 跳过一项\n"
     "- `/onboarding na 项目 清单项` 标为不适用，如 `/onboarding na 项目 例会`\n"
     "- `/onboarding later 项目 清单项 [天数]` 过几天再问（默认 7 天）\n"
@@ -846,7 +864,7 @@ HELP = (
     "- `/onboarding resume 项目` 提前恢复\n\n"
     "直接回复待答问题也可以，如「Q12：张三」。新建的项目自动走启动流程，已有项目在后台「项目」页打开。"
 )
-SUBCOMMANDS = ("ask", "skip", "later", "na", "restore", "suspend", "resume")
+SUBCOMMANDS = ("ask", "draft", "skip", "later", "na", "restore", "suspend", "resume")
 _COMMAND_MARKS = {"skip": "skipped", "later": "later", "na": "na", "restore": "clear"}
 
 
@@ -864,6 +882,9 @@ def command(user: dict, text: str) -> dict | str:
     try:
         if action == "ask":
             return _ask_now(user, project)
+        if action == "draft":
+            import bootstrap
+            return bootstrap.command(user, project)
         if action == "suspend" and len(args) == 2:
             until = (_day(_now()) + timedelta(days=int(args[1])) if args[1].isdecimal() and len(args[1]) <= 3
                      else workspace.parse_day(args[1], "日期"))

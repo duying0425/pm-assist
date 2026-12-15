@@ -9,15 +9,18 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import date, timedelta
 
 import access
+import bootstrap
 import candidates
 import db
 import onboarding
 import people
 import project_profile
 import stakeholders
+import templates
 import workspace
 from onboarding import Answer, Ask, Status, step, undo_handler
 
@@ -37,9 +40,19 @@ def _queue(project: str, proposals: list[dict], source: str) -> tuple[int, int, 
 
 # ── 项目档案 ────────────────────────────────────────────────
 
-def _field_ask(item: project_profile.Field, na_option: str = "") -> Ask:
-    return Ask(f"profile:{item.key}", item.ask, _KIND[item.kind], options=item.options(), na_option=na_option,
-               reason=item.placeholder or item.description)
+def _field_ask(project: str, item: project_profile.Field, na_option: str = "") -> Ask:
+    """一个档案栏目的问题；项目选了模板时用模板的问法、说明和选项。"""
+    custom, reason = templates.override(project, item.key), item.placeholder or item.description
+    if item.key == "regular_meetings" and (template := templates.of(project)) and template.meetings:
+        reason = "这类项目常见：" + item.inline(template.meetings)
+    return Ask(f"profile:{item.key}", custom.ask or item.ask, _KIND[item.kind],
+               options=custom.options or item.options(), na_option=na_option, reason=custom.reason or reason)
+
+
+def _undrafted(project: str, asks: list[Ask]) -> list[Ask]:
+    """草稿卡上正等着确认的内容不再另外问一遍。"""
+    drafted = bootstrap.drafted(project)
+    return [ask for ask in asks if ask.key not in drafted]
 
 
 def _save_field(project: str, key: str, value: str, actor: str, source: str) -> Answer:
@@ -61,14 +74,50 @@ def _undo_field(project: str, info: dict, actor: str) -> None:
         project_profile.save(project, info["field"], info["old"], actor=actor, source="undo")
 
 
-def _field_step(key: str, *, na_option: str, after=()) -> None:
+def _field_step(key: str, *, na_option: str, after=(), questions=None, answer=None) -> None:
     """一个档案栏目单独算一项，可以答「没有」。"""
     item = project_profile.lookup(key)
     step(key, subject="project", label=item.label, weight=1, after=after,
          check=lambda project: Status(key in project_profile.get(project), "已填"
                                       if key in project_profile.get(project) else "还没填"),
          hint=lambda project: f"回答「{item.ask}」，没有就点「{na_option}」",
-         questions=lambda project: [_field_ask(item, na_option)], answer=_save_field)
+         questions=questions or (lambda project: _undrafted(project, [_field_ask(project, item, na_option)])),
+         answer=answer or _save_field)
+
+
+# ── 项目类型：先选它，后面的问题和设置跟着变 ─────────────────────────────
+
+_LIKE = re.compile(r"^照「(.+)」来$")
+
+
+def _similar_projects(project: str) -> list[str]:
+    """可以照着建的已有项目：档案里填过客户或例会的，最多 3 个。"""
+    return [row["name"] for row in db.list_projects(active_only=True) if row["name"] != project
+            and {"client", "regular_meetings"} & set(db.get_profile(row["name"]))][:3]
+
+
+def _template_asks(project: str) -> list[Ask]:
+    item = project_profile.lookup(templates.FIELD)
+    return [Ask("profile:template", item.ask, "choice",
+                (*templates.names(), *(f"照「{name}」来" for name in _similar_projects(project))),
+                reason="选定后，建档问题、要登记的角色和资料提取范围按这一类来；「照…来」把那个项目的客户、类型和例会"
+                       "带过来，作为待审建议")]
+
+
+def _pick_template(project: str, key: str, value: str, actor: str, source: str) -> Answer:
+    if not (like := _LIKE.match(value)):
+        return _save_field(project, key, value, actor, source)
+    if not access.can_manage_project(db.get_user(actor), like[1]):
+        raise ValueError(f"你不负责「{like[1]}」，不能照它建。请选一个类型。")
+    sent, _, dropped = _queue(project, templates.copy_from(project, like[1]), source)
+    if not sent:
+        raise ValueError("；".join(dropped) or f"「{like[1]}」的内容之前已经提过。")
+    return Answer(f"已把「{like[1]}」的客户、类型和例会整理成 {sent} 条待审建议，点「入库」才写进档案", pending=True)
+
+
+step(templates.FIELD, subject="project", label="项目类型", weight=0, ask_weight=4,
+     check=lambda project: Status(templates.of(project) is not None),
+     hint=lambda project: "选一个最接近的项目类型", questions=_template_asks, answer=_pick_template)
 
 
 def _missing_core(project: str) -> list[project_profile.Field]:
@@ -82,7 +131,8 @@ def _check_core(project: str) -> Status:
 
 step("profile_core", subject="project", label="项目档案", weight=3, check=_check_core,
      hint=lambda project: "回答建档问题，或在后台「项目」页填写",
-     questions=lambda project: [_field_ask(item) for item in _missing_core(project)], answer=_save_field)
+     questions=lambda project: _undrafted(project, [_field_ask(project, item) for item in _missing_core(project)]),
+     answer=_save_field)
 onboarding.stage_def("建档", lambda project, rows: rows["profile_core"]["settled"])
 
 
@@ -92,7 +142,7 @@ def _core_people(project: str) -> tuple[list[str], list[str]]:
     """(还没登记的必需角色, 已登记但没有别名的人)。"""
     entries = stakeholders.listing(project, "pm")
     known, filled = stakeholders.ROLES.get(), {entry["role"] for entry in entries}
-    missing = [role for role in onboarding.CORE_ROLES.get() if role in known and role not in filled]
+    missing = [role for role in onboarding.CORE_ROLES.get(project=project) if role in known and role not in filled]
     nodes = people.Org().nodes
     plain = [entry["name"] for entry in entries
              if not db.org_attributes(nodes.get(entry["person_id"]) or {"attributes": ""}).get("aliases")]
@@ -151,9 +201,9 @@ def _undo_people(project: str, info: dict, actor: str) -> None:
 
 step("people_core", subject="project", label="关键干系人", weight=3, check=_check_people,
      hint=lambda project: f"告诉我{'、'.join(_core_people(project)[0])}是谁，或在后台「项目」页登记",
-     questions=lambda project: [Ask(f"people:{role}", f"{role}是谁？可以写几个人，用顿号分开。", "short",
-                                    reason="登记后，会议和资料里提到的人才能对上号")
-                                for role in _core_people(project)[0]],
+     questions=lambda project: _undrafted(project, [
+         Ask(f"people:{role}", f"{role}是谁？可以写几个人，用顿号分开。", "short",
+             reason="登记后，会议和资料里提到的人才能对上号") for role in _core_people(project)[0]]),
      answer=_link_people)
 
 
@@ -179,6 +229,14 @@ def _workspace_gap(project: str) -> tuple[str, str]:
 step("workspace", subject="project", label="工作区", weight=2,
      check=lambda project: Status(not _workspace_gap(project)[0], _workspace_gap(project)[0] or "已绑定，助手可读"),
      hint=lambda project: _workspace_gap(project)[1])
+
+
+# ── 起草档案与基线建档（流程在 bootstrap.py） ───────────────────────────
+
+step("bootstrap", subject="project", label="起草与基线", weight=2, after=("workspace",),
+     check=lambda project: bootstrap.progress(project), hint=lambda project: bootstrap.hint(project))
+onboarding.stage_def("起草", lambda project, rows: rows["bootstrap"]["settled"] or bootstrap.draft_confirmed(project))
+onboarding.stage_def("基线", lambda project, rows: rows["bootstrap"]["settled"])
 
 
 # ── 关键日期 ─────────────────────────────────────────────────
@@ -207,6 +265,38 @@ def _queue_milestones(project: str, key: str, value: str, actor: str, source: st
     return Answer("；".join(parts + problems + dropped), pending=True)
 
 
+def _milestone_asks(project: str) -> list[Ask]:
+    """有模板骨架时先问开工日期（答一个日期就能列出常见里程碑），再问具体日期。"""
+    template, asks = templates.of(project), []
+    if template and template.milestones:
+        asks.append(Ask("milestones:start", "项目哪天开工？写成 2027-01-04 这样。", "short",
+                        reason=f"我按「{template.name}」推算{template.milestones[0][0]}、{template.milestones[-1][0]}等 "
+                               f"{len(template.milestones)} 个常见里程碑，进待审建议，日期由你核对"))
+    return [*asks, Ask("milestones", "接下来 3 个月有哪些关键日期？每行一个：日期 事件", "open",
+                       reason="例：2027-03-15 样件交付。会先进待审建议")]
+
+
+def _skeleton(project: str, key: str, value: str, actor: str, source: str) -> Answer:
+    if key != "milestones:start":
+        return _queue_milestones(project, key, value, actor, source)
+    found = re.search(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", value)
+    try:
+        start = date(*map(int, found.groups())) if found else None
+    except ValueError:
+        start = None
+    if not start:
+        raise ValueError("没认出日期，写成 2027-01-04 这样。")
+    today = onboarding._day(onboarding._now()).isoformat()
+    proposals = [item for item in templates.milestones_from(project, start) if item["due_date"] >= today]
+    if not proposals:
+        raise ValueError("按这个开工日期，模板里的里程碑都已经过去了，请跳过这题，直接写接下来的关键日期。")
+    ids, dropped = candidates.queue(project, "question", proposals)
+    if not ids:
+        raise ValueError("；".join(dropped) or "这些里程碑之前已经提过，请在待审建议里处理。")
+    return Answer(f"按 {start.isoformat()} 开工列了 {len(ids)} 个常见里程碑，已进待审建议，请核对日期后再入库",
+                  pending=True)
+
+
 def _check_milestones(project: str) -> Status:
     count = db.count_dated_milestones(project)
     return Status(count > 0, f"{count} 个带日期的里程碑" if count else "还没有带日期的里程碑")
@@ -214,9 +304,7 @@ def _check_milestones(project: str) -> Status:
 
 step("milestones", subject="project", label="关键日期", weight=2, check=_check_milestones,
      hint=lambda project: "告诉我接下来 3 个月的关键日期，或在后台加里程碑",
-     questions=lambda project: [Ask("milestones", "接下来 3 个月有哪些关键日期？每行一个：日期 事件", "open",
-                                    reason="例：2027-03-15 样件交付。会先进待审建议")],
-     answer=_queue_milestones)
+     questions=_milestone_asks, answer=_skeleton)
 
 
 # ── 其余项目清单项 ─────────────────────────────────────────────
@@ -232,7 +320,32 @@ def _check_meeting(project: str) -> Status:
 step("first_meeting", subject="project", label="第一份会议纪要", weight=1, check=_check_meeting,
      hint=lambda project: "把一份最近的会议纪要转发给我，或用豆包上传")
 _field_step("glossary", na_option="没有专门的简称")
-_field_step("authoritative_docs", na_option="暂时没有", after=("workspace",))
+
+
+# ── 权威资料：读过资料后可以直接用那几份 ────────────────────────────────
+
+def _docs_option(project: str) -> tuple[str, list[str]]:
+    """(选项文字, 起草时读过的资料)；还没读过时是空的。"""
+    refs = bootstrap.docs_read(project)
+    return (f"就用起草时读过的 {len(refs)} 份" if refs else ""), refs
+
+
+def _docs_asks(project: str) -> list[Ask]:
+    ask, (option, refs) = _field_ask(project, _DOCS, "暂时没有"), _docs_option(project)
+    if not option:
+        return [ask]
+    names = "、".join(ref.rsplit("/", 1)[-1] for ref in refs[:4]) + ("等" if len(refs) > 4 else "")
+    return [replace(ask, options=(option,), reason=f"起草档案时读过：{names}", draft=True)]
+
+
+def _answer_docs(project: str, key: str, value: str, actor: str, source: str) -> Answer:
+    option, refs = _docs_option(project)
+    return _save_field(project, key, "\n".join(refs) if option and value == option else value, actor, source)
+
+
+_DOCS = project_profile.lookup("authoritative_docs")
+_field_step("authoritative_docs", na_option="暂时没有", after=("workspace",), questions=_docs_asks,
+            answer=_answer_docs)
 
 
 def _optional(project: str) -> list[project_profile.Field]:
@@ -244,7 +357,8 @@ def _optional(project: str) -> list[project_profile.Field]:
 
 step("profile_more", subject="project", label="档案选填栏目", weight=0, ask_weight=1,
      check=lambda project: Status(not _optional(project)), hint=lambda project: "回答建档问题",
-     questions=lambda project: [_field_ask(item) for item in _optional(project)], answer=_save_field)
+     questions=lambda project: _undrafted(project, [_field_ask(project, item) for item in _optional(project)]),
+     answer=_save_field)
 
 
 # ── 档案复核（温故）：阶段变了、太久没更新、挂起或停滞后又动起来，问一句「还对吗」 ──────

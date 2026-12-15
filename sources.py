@@ -269,10 +269,13 @@ def pending_chars(item: dict) -> int:
     return sum(n for sha, n in item["segments"] if sha not in absorbed)
 
 
-def is_historic(item: dict, today: date) -> bool:
-    """首次建档不自动吸收的旧资料：一段都没吸收过，资料日期在最近 absorb_recent_days 天之前。"""
+def is_historic(item: dict, today: date, baseline: str = "") -> bool:
+    """首次建档不自动吸收的旧资料：一段都没吸收过，且资料日期在最近 absorb_recent_days 天之前，或者在基线建档
+    （baseline，db.bootstrap_baseline）之前就登记、之后没改过（基线挑资料时没选它）。"""
+    if item["absorbed_segments"]:
+        return False
     cutoff = (today - timedelta(days=RECENT_DAYS.get())).isoformat()
-    return not item["absorbed_segments"] and bool(item["source_date"]) and item["source_date"] < cutoff
+    return (bool(item["source_date"]) and item["source_date"] < cutoff) or item["changed_at"] <= baseline
 
 
 def _wan(chars: int) -> str:
@@ -291,9 +294,9 @@ def project_status(project: str, *, today: date | None = None, limit: int = 10) 
     for item in items:
         by_status.setdefault(item["status"], []).append(item)
     waiting = [(item, chars) for item in by_status.get("active", []) if (chars := pending_chars(item))]
-    old, recent = [], []
+    old, recent, baseline = [], [], db.bootstrap_baseline(project)
     for item, chars in waiting:
-        (old if is_historic(item, today) else recent).append((item, chars))
+        (old if is_historic(item, today, baseline) else recent).append((item, chars))
     scans = db.list_source_scans(project, _stamp(_now() - timedelta(days=7)))
     owner_id = project_owner(project)
     owner = db.get_user(owner_id) if owner_id else None
@@ -305,8 +308,8 @@ def project_status(project: str, *, today: date | None = None, limit: int = 10) 
     lines = [head, f"登记 {len(items)} 份 md/txt；待吸收 {len(recent)} 份，约 {_wan(sum(n for _, n in recent))}"
                    f"（新增 {new}、改过 {len(recent) - new}）"]
     if old:
-        lines.append(f"另有 {len(old)} 份资料日期在 {RECENT_DAYS.get()} 天前（约 {_wan(sum(n for _, n in old))}），"
-                     "首次建档不吸收，需要时用 /absorb run 项目 目录 点名吸收。")
+        lines.append(f"另有 {len(old)} 份资料日期在 {RECENT_DAYS.get()} 天前{'或基线建档前' if baseline else ''}"
+                     f"（约 {_wan(sum(n for _, n in old))}），首次建档不吸收，需要时用 /absorb run 项目 目录 点名吸收。")
     extra = [f"{label} {len(by_status[key])}" for key, label in (
         ("deleted", "已删除"), ("skipped", "不吸收"), ("excluded", "已排除"), ("error", "读取失败")) if by_status.get(key)]
     if extra:

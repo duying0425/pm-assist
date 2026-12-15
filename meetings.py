@@ -648,6 +648,13 @@ def _history(conn, projects: list[str], since: str, until: str, limit: int) -> l
 roster.register_source(kind, label=label, unit="场", fetch=_history)
 
 
+def recent_people(project: str, since: str, until: str, limit: int = 200) -> list[dict]:
+    """The project's meetings held on days since..until, newest first: title, day and the people in each."""
+    return [{"id": row["id"], "title": row["title"], "day": row["day"],
+             "people": _mentions(row["participants"], row["speakers"], row["owners"])}
+            for row in db.project_meeting_people(None, [project], since, until, limit)]
+
+
 def routing_input(item: ParsedMeeting | dict, *, project: str | None = None,
                   linked: routing.LinkedItem | None = None, link_warning: str = "") -> routing.RoutingInput:
     if isinstance(item, ParsedMeeting):

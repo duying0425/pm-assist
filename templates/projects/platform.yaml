@@ -1,0 +1,33 @@
+name: 研发平台
+order: 2
+description: 公司内部的技术平台、工具链或预研，没有单一外部客户
+profile:
+  client:
+    ask: 这个平台给谁用？写使用方；只在内部用就写「内部项目」。
+  goals:
+    ask: 这一期做到什么算成功？写能力、指标和使用方接入情况。
+    reason: 例：支持两个车型项目接入；回灌效率提升到每天 1000 段
+  deliverables:
+    ask: 这一期要产出哪些东西？如平台版本、工具、方案和文档。
+  focus:
+    reason: 例：使用方接入进度、资源和算力、评审结论、跨部门依赖
+clues:
+  - 立项报告、建设方案、年度规划、预算说明
+  - 总体设计里的目标和范围章节、版本计划、路线图
+  - 评审会和阶段汇报材料
+  - 使用方需求清单和接入计划
+meetings:
+  - {name: 项目周例会, frequency: 每周, attendees: 项目经理、技术负责人、核心成员}
+  - {name: 技术评审会, frequency: 每两周, attendees: 技术负责人、核心成员}
+roles: [技术负责人, 发起人]
+milestones:
+  - {title: 立项评审, week: 2}
+  - {title: 总体方案评审, week: 8}
+  - {title: 第一个可用版本, week: 20}
+  - {title: 首个使用方接入, week: 26}
+  - {title: 阶段验收, week: 40}
+extract_include:
+  - 使用方的接入需求、反馈和承诺的接入时间
+  - 评审结论和预算、资源的调整
+extract_exclude:
+  - 单个模块的方案细节和实验数据（改变版本计划的结论除外）

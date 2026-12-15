@@ -475,6 +475,7 @@ def init_db(conn=None):
             conn.execute("ALTER TABLE meetings ADD COLUMN transcript_source_id INTEGER DEFAULT NULL")
         _init_coldstart(conn)
         _init_onboarding(conn)
+        _init_bootstrap(conn)
         _migrate_legacy(conn)
         _migrate_dimension(conn)
         _seed_initial_project(conn)
@@ -2434,13 +2435,14 @@ def project_meeting_people(conn, projects: list[str], since: str, until: str, li
     """Recent meetings filed under these projects, newest first, with the names in them.
 
     Only active project meetings count (not personal, unsorted or ignored ones), held on days since..until.
-    Each row: id, project, routed_by, participants (as stored), speakers (named transcript speakers), owners
-    (action owners)."""
+    Each row: id, project, title, day, routed_by, participants (as stored), speakers (named transcript speakers),
+    owners (action owners)."""
     if not projects:
         return []
     with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         rows = [_meeting_row(row) for row in conn.execute(
-            "SELECT id, project, routed_by, participants FROM meetings WHERE status='active' AND visibility='project'"
+            "SELECT id, project, title, day, routed_by, participants FROM meetings"
+            " WHERE status='active' AND visibility='project'"
             f" AND project IN ({','.join('?' for _ in projects)}) AND day>=? AND day<=?"
             " ORDER BY start DESC, id DESC LIMIT ?", [*projects, since, until, limit])]
         if not rows:
@@ -2742,6 +2744,21 @@ def finish_candidate(conn, candidate_id: int, status: str, *, reviewer: str,
         " target_id=COALESCE(?, target_id), error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
         (status, reviewer, target_id, error[:500], candidate_id),
     )
+
+
+def amend_candidate(conn, candidate_id: int, payload: dict) -> None:
+    """The reviewer changed the content before approving: keep what was approved. The fingerprint stays, so the
+    change as first proposed is still remembered as handled."""
+    conn.execute("UPDATE candidates SET payload=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                 (_json.dumps(payload, ensure_ascii=False), candidate_id))
+
+
+def revive_candidate(conn, candidate_id: int, *, origin: str, origin_ref: str, payload: dict, reason: str) -> None:
+    """Put a change nobody decided on (expired, failed) back into the queue, as newly proposed by this source."""
+    conn.execute(
+        "UPDATE candidates SET status='pending', origin=?, origin_ref=?, payload=?, reason=?, error='', reviewer='',"
+        " reviewed_at=NULL, pushed_at=NULL, created_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (origin, origin_ref, _json.dumps(payload, ensure_ascii=False), reason, candidate_id))
 
 
 def mark_candidates_pushed(ids: list[int], at: str) -> None:
@@ -3164,8 +3181,8 @@ def person_for_account(open_id: str, name: str, *, conn=None) -> int:
                             (name, open_id)).lastrowid
 
 
-def get_project_setting(project: str, key: str) -> str | None:
-    with closing(get_conn()) as conn:
+def get_project_setting(project: str, key: str, *, conn=None) -> str | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT value FROM project_settings WHERE project=? AND key=?",
                            (project, key)).fetchone()
     return row["value"] if row else None
@@ -3179,9 +3196,9 @@ def project_setting_rows(project: str | None = None) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def set_project_setting(project: str, key: str, value: str, *, actor: str = ""):
+def set_project_setting(project: str, key: str, value: str, *, actor: str = "", conn=None):
     """写项目覆盖值，值有变化时在同一事务里记修改（setting_changes.project）。校验在 settings.update。"""
-    with _write_connection() as conn:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         row = conn.execute("SELECT value FROM project_settings WHERE project=? AND key=?",
                            (project, key)).fetchone()
         conn.execute(
@@ -3192,9 +3209,9 @@ def set_project_setting(project: str, key: str, value: str, *, actor: str = ""):
                          (key, row["value"] if row else None, value, actor, project))
 
 
-def delete_project_setting(project: str, key: str, *, actor: str = "") -> bool:
+def delete_project_setting(project: str, key: str, *, actor: str = "", conn=None) -> bool:
     """删掉项目覆盖值（回到全局值）并记录；本来就没有时返回 False。"""
-    with _write_connection() as conn:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         row = conn.execute("SELECT value FROM project_settings WHERE project=? AND key=?",
                            (project, key)).fetchone()
         if row is None:
@@ -3358,7 +3375,7 @@ def count_questions_asked(subject_kind: str, subject: str, since: str) -> int:
 
 def last_onboarding_progress(project: str) -> str | None:
     """本项目最近一次「推进」的时间（UTC 文本）：回答启动问题、审建议、改档案、登记干系人、人工标记清单项、
-    新里程碑、新会议。"""
+    确认挑好的资料或草稿、新里程碑、新会议。"""
     with closing(get_conn()) as conn:
         return conn.execute(
             "SELECT MAX(at) FROM ("
@@ -3369,6 +3386,7 @@ def last_onboarding_progress(project: str) -> str | None:
             " UNION ALL SELECT MAX(updated_at) FROM project_people WHERE project=?1"
             " UNION ALL SELECT MAX(updated_at) FROM onboarding_marks"
             "  WHERE subject_kind='project' AND subject=?1 AND actor!='' AND substr(step,1,1)!='~'"
+            " UNION ALL SELECT MAX(decided_at) FROM bootstrap_runs WHERE project=?1"
             " UNION ALL SELECT datetime(MAX(created_at),'utc') FROM facts WHERE project=?1 AND type='milestone'"
             " UNION ALL SELECT datetime(MAX(created_at),'utc') FROM meetings WHERE project=?1)",
             (project,)).fetchone()[0]
@@ -3404,3 +3422,106 @@ def touch_profile_value(project: str, key: str) -> bool:
     with _write_connection() as conn:
         return conn.execute("UPDATE project_profiles SET updated_at=CURRENT_TIMESTAMP WHERE project=? AND key=?",
                             (project, key)).rowcount > 0
+
+
+# ── 冷启动（P5c）：起草档案与基线建档。编排在 bootstrap.py，这里只放 SQL。────────────────
+# 时间列 UTC。草稿和基线条目本身是普通的待审建议（candidates.origin_ref = 'B' + 执行编号），这里只存过程。
+
+def _init_bootstrap(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS bootstrap_runs (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            project      TEXT NOT NULL,
+            phase        TEXT NOT NULL DEFAULT 'pick',      -- pick 挑资料 | draft 起草档案 | refresh 补挑 | baseline 基线
+            status       TEXT NOT NULL DEFAULT 'queued',    -- queued 排队 | running 进行中 | waiting 等人确认
+                                                            -- | done | declined | failed
+            docs         TEXT NOT NULL DEFAULT '[]',        -- JSON：[{ref, date, chars, reason, by, selected}]
+            results      TEXT NOT NULL DEFAULT '{}',        -- JSON：{阶段: {资料: 这份读出的内容}}，重启后接着读
+            usage        TEXT NOT NULL DEFAULT '{}',        -- JSON：{北京日期: {calls, chars, prompt, completion}}
+            requested_by TEXT NOT NULL DEFAULT '',          -- 人发起时为 open_id，系统自动发起为空
+            decided_by   TEXT NOT NULL DEFAULT '',          -- 最近一次确认的人
+            decided_at   TEXT,
+            picked_at    TEXT,                              -- 挑资料时看到的目录时间，补挑只看之后的改动
+            baseline_at  TEXT,                              -- 开始读基线资料的时间，增量吸收从这里接上
+            notified     TEXT NOT NULL DEFAULT '',          -- 已经发过哪一步的卡：「阶段:状态」
+            error        TEXT NOT NULL DEFAULT '',
+            created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_bootstrap_project ON bootstrap_runs(project, status);
+    """)
+
+
+_BOOTSTRAP_JSON = {"docs": [], "results": {}, "usage": {}}
+_BOOTSTRAP_FIELDS = ("phase", "status", *_BOOTSTRAP_JSON, "requested_by", "decided_by", "decided_at", "picked_at",
+                     "baseline_at", "notified", "error")
+
+
+def _bootstrap_row(row) -> dict:
+    item = dict(row)
+    for key, empty in _BOOTSTRAP_JSON.items():
+        item[key] = _json.loads(item[key] or _json.dumps(empty))
+    return item
+
+
+def _bootstrap_values(fields: dict) -> dict:
+    if unknown := set(fields) - set(_BOOTSTRAP_FIELDS):
+        raise ValueError(f"bootstrap_runs 没有这些列：{'、'.join(sorted(unknown))}")
+    return {key: _json.dumps(value, ensure_ascii=False) if key in _BOOTSTRAP_JSON else value
+            for key, value in fields.items()}
+
+
+def add_bootstrap_run(project: str, *, conn=None, **fields) -> int:
+    values = {"project": project, **_bootstrap_values(fields)}
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        return conn.execute(f"INSERT INTO bootstrap_runs({', '.join(values)}) VALUES({', '.join('?' * len(values))})",
+                            list(values.values())).lastrowid
+
+
+def get_bootstrap_run(run_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM bootstrap_runs WHERE id=?", (run_id,)).fetchone()
+    return _bootstrap_row(row) if row else None
+
+
+def list_bootstrap_runs(*, project: str | None = None, statuses: tuple[str, ...] = (), limit: int | None = None,
+                        conn=None) -> list[dict]:
+    """新的在前。"""
+    clauses, params = [], []
+    if project is not None:
+        clauses.append("project=?")
+        params.append(project)
+    if statuses:
+        clauses.append(f"status IN ({','.join('?' * len(statuses))})")
+        params.extend(statuses)
+    sql = ("SELECT * FROM bootstrap_runs" + (" WHERE " + " AND ".join(clauses) if clauses else "")
+           + " ORDER BY id DESC" + (f" LIMIT {int(limit)}" if limit else ""))
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [_bootstrap_row(row) for row in conn.execute(sql, params)]
+
+
+def update_bootstrap_run(run_id: int, *, only_if: tuple[str, ...] = (), phase_is: str = "", conn=None,
+                         **fields) -> bool:
+    """改一次执行；带 only_if / phase_is 时只在状态、阶段相符时改，返回是否改到（重复点击只生效一次）。"""
+    values = _bootstrap_values(fields)
+    sql = f"UPDATE bootstrap_runs SET {', '.join(f'{key}=?' for key in values)}, updated_at=CURRENT_TIMESTAMP WHERE id=?"
+    params = [*values.values(), run_id]
+    if only_if:
+        sql += f" AND status IN ({','.join('?' * len(only_if))})"
+        params.extend(only_if)
+    if phase_is:
+        sql += " AND phase=?"
+        params.append(phase_is)
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        return conn.execute(sql, params).rowcount > 0
+
+
+def bootstrap_usage(project: str, day: str) -> int:
+    """本项目某个北京日期的起草和基线调用次数（各次执行合计）。"""
+    return sum(run["usage"].get(day, {}).get("calls", 0) for run in list_bootstrap_runs(project=project))
+
+
+def bootstrap_baseline(project: str, *, conn=None) -> str:
+    """最近一次开始读基线资料的时间（UTC 文本）；没做过基线返回空串。"""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return conn.execute("SELECT MAX(baseline_at) FROM bootstrap_runs WHERE project=?", (project,)).fetchone()[0] or ""

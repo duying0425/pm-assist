@@ -146,7 +146,7 @@ class StepTests(OnboardingCase):
         self.assertIn("profile:scope_out", self.questions())
         rows = onboarding.status("project", "甲")
         hidden = {row["key"]: row["label"] for row in rows if not row["weight"]}
-        self.assertEqual({"profile_more", "profile_review"}, set(hidden))
+        self.assertEqual({"template", "profile_more", "profile_review"}, set(hidden))
         self.assertFalse(set(hidden) & {row["key"] for row in onboarding.gaps(rows)})
         self.assertFalse([line for line in onboarding._checklist(rows) if any(label in line for label in hidden.values())])
 

@@ -13,6 +13,7 @@ import access
 import db
 import intake
 import people
+import project_profile
 import roster
 import settings
 
@@ -261,6 +262,12 @@ def people_view(item: RoutingInput, scope: list[str], uploader: str, *, conn=Non
     return PeopleView(tuple(named[:MODEL_PEOPLE]), len(named), hints, counts)
 
 
+def _description(project: dict) -> str:
+    """项目说明；档案里有一句话简介时一并给模型。"""
+    parts = (project.get("description") or "", project_profile.get(project["name"]).get("summary") or "")
+    return "；".join(dict.fromkeys(filter(None, parts)))
+
+
 def _model_payload(item: RoutingInput, projects: list[dict], view: PeopleView | None = None) -> dict:
     clean = intake.sanitize_text
     orgs = list(dict.fromkeys(filter(None, (clean(org).strip() for org in item.participant_orgs))))
@@ -270,7 +277,7 @@ def _model_payload(item: RoutingInput, projects: list[dict], view: PeopleView | 
                  **fields},
         "projects": [{
             "name": clean(project["name"]),
-            "description": clean(project.get("description", "")),
+            "description": clean(_description(project)),
             "aliases": [alias for term in _aliases(project) if (alias := clean(term).strip())],
         } for project in projects],
     }

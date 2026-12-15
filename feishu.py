@@ -88,6 +88,11 @@ def _resp(toast_type: str, toast_content: str, elements: list,
 
 # ── 基础 API 函数 ──────────────────────────────────────────────
 
+def _dumps(card: dict) -> str:
+    """卡片序列化。中文不转义：飞书限制卡片约 30 KB，转成 \\uXXXX 会大一倍。"""
+    return json.dumps(card, ensure_ascii=False, separators=(",", ":"))
+
+
 async def get_tenant_token(app_id: str, app_secret: str) -> str:
     if _token_cache["value"] and time.time() < _token_cache["expires_at"]:
         return _token_cache["value"]
@@ -152,7 +157,7 @@ async def send_card_to_user(open_id: str, card: dict, app_id: str, app_secret: s
             headers={"Authorization": f"Bearer {token}"},
             params={"receive_id_type": "open_id"},
             json={"receive_id": open_id, "msg_type": "interactive",
-                  "content": json.dumps(card)},
+                  "content": _dumps(card)},
         )
 
 
@@ -289,7 +294,7 @@ async def send_reply(chat_id: str, content: str | dict, app_id: str, app_secret:
     """统一回复：dict → interactive 卡片；短字符串 → text；长字符串/多行 → markdown 卡片。"""
     token = await get_tenant_token(app_id, app_secret)
     if isinstance(content, dict):
-        msg_type, body = "interactive", json.dumps(content)
+        msg_type, body = "interactive", _dumps(content)
     elif len(content) < 60 and "\n" not in content:
         msg_type, body = "text", json.dumps({"text": content})
     else:
@@ -307,7 +312,7 @@ async def send_reply_to_user(open_id: str, content: str | dict, app_id: str, app
     """send_reply 的 DM 版（open_id）。"""
     token = await get_tenant_token(app_id, app_secret)
     if isinstance(content, dict):
-        msg_type, body = "interactive", json.dumps(content)
+        msg_type, body = "interactive", _dumps(content)
     elif len(content) < 60 and "\n" not in content:
         msg_type, body = "text", json.dumps({"text": content})
     else:
@@ -331,7 +336,7 @@ async def send_card_return_id(receive_id: str, card: dict, app_id: str, app_secr
             headers={"Authorization": f"Bearer {token}"},
             params={"receive_id_type": receive_id_type},
             json={"receive_id": receive_id, "msg_type": "interactive",
-                  "content": json.dumps(card)},
+                  "content": _dumps(card)},
         )
         return (resp.json().get("data") or {}).get("message_id", "")
 
@@ -347,7 +352,7 @@ async def update_message_card(message_id: str, card: dict, app_id: str, app_secr
         resp = await client.patch(
             f"{FEISHU_BASE}/im/v1/messages/{message_id}",
             headers={"Authorization": f"Bearer {token}"},
-            json={"content": json.dumps(update_card)},
+            json={"content": _dumps(update_card)},
         )
         return resp.status_code == 200
 
@@ -674,7 +679,7 @@ async def send_merge_confirm_card(chat_id: str, merges: list[dict],
             headers={"Authorization": f"Bearer {token}"},
             params={"receive_id_type": "chat_id"},
             json={"receive_id": chat_id, "msg_type": "interactive",
-                  "content": json.dumps(card)},
+                  "content": _dumps(card)},
         )
 
 
@@ -787,7 +792,7 @@ async def send_action_confirm_card(chat_id: str, actions: list[dict],
             headers={"Authorization": f"Bearer {token}"},
             params={"receive_id_type": "chat_id"},
             json={"receive_id": chat_id, "msg_type": "interactive",
-                  "content": json.dumps(card)},
+                  "content": _dumps(card)},
         )
 
 
@@ -1744,6 +1749,55 @@ def build_onboarding_card(title: str, body: str = "", *, questions=(), buttons=(
     if buttons:
         elements += [{"tag": "hr"}, *rows_of(list(buttons))]
     return _card(elements, header=_header(title, color), forward=False)
+
+
+FORM_OPTION_CHARS = 60
+
+
+def build_form_card(title: str, rows, *, submit: tuple[str, dict], buttons=(), color: str = "blue") -> dict:
+    """一张要填、要选、一次提交的卡（选资料、档案草稿、基线清单共用）。文字由调用方生成。
+
+    rows 每项是 {"text": Markdown} 加最多一个控件（name 在整张卡里唯一）：
+    - "input": {"name", "value", "lines"（1 = 单行）, "max"}
+    - "select": {"name", "value", "options": [(值, 名称), …]}：单选，value 是默认选中的
+    - "multi": {"name", "options", "placeholder"}：多选，默认都不选
+    提交后飞书把各控件的值放在回调的 action.form_value（{name: 文本、选中的值或值的列表}）。
+    submit = (按钮文字, 回调 value)；buttons 是表单外的普通按钮，样式同 build_onboarding_card。"""
+    def plain(text: str) -> dict:
+        return {"tag": "plain_text", "content": text}
+
+    def options(pairs) -> list[dict]:
+        return [{"text": plain(label[:FORM_OPTION_CHARS]), "value": value} for value, label in pairs]
+
+    inside = []
+    for row in rows:
+        if row.get("text"):
+            inside.append(_md(row["text"]))
+        if item := row.get("input"):
+            lines = item.get("lines", 1)
+            inside.append({"tag": "input", "name": item["name"], "default_value": item.get("value", ""),
+                           "max_length": item.get("max", 1000), "width": "fill",
+                           **({"placeholder": plain(item["placeholder"])} if item.get("placeholder") else {}),
+                           **({"input_type": "multiline_text", "rows": lines, "auto_resize": True}
+                              if lines > 1 else {})})
+        if item := row.get("select"):
+            inside.append({"tag": "select_static", "name": item["name"], "initial_option": item["value"],
+                           "options": options(item["options"]), "width": "fill"})
+        if item := row.get("multi"):
+            inside.append({"tag": "multi_select_static", "name": item["name"], "options": options(item["options"]),
+                           "placeholder": plain(item.get("placeholder", "请选择")), "width": "fill"})
+    text, value = submit
+    inside.append({"tag": "button", "name": "submit", "type": "primary", "text": plain(text),
+                   "form_action_type": "submit", "behaviors": [{"type": "callback", "value": value}]})
+    elements = [{"tag": "form", "name": "form", "elements": inside}]
+    if buttons:
+        elements.append(_button_row(list(buttons)))
+    return _card(elements, header=_header(title, color), forward=False)
+
+
+def card_bytes(card: dict) -> int:
+    """卡片发出去的大小；飞书限制约 30 KB。"""
+    return len(_dumps(card).encode())
 
 
 # ── 人员信息卡片 ──────────────────────────────────────────────

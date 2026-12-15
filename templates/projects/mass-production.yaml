@@ -1,0 +1,40 @@
+name: 客户量产交付
+order: 1
+description: 给车企客户交付量产软件或域控，有合同、样件和量产节点
+profile:
+  client:
+    ask: 客户是哪家车企？有一级供应商在中间的也写上。
+  phase:
+    ask: 现在处于哪个阶段？以客户认可的阶段为准。
+  goals:
+    ask: 客户按什么验收？写量产节点、功能和质量指标。
+    reason: 例：2027 年 6 月随车型量产；高速领航误触发率不超过约定值
+  deliverables:
+    ask: 要交付给客户的东西有哪些？如样件、软件版本、测试报告、过程文档。
+  scope_out:
+    ask: 合同或对外承诺里，明确不归我们做的有哪些？
+  focus:
+    reason: 例：客户变更、样件和量产节点、供应商到货、对外承诺的日期
+clues:
+  - 合同、技术协议、SOW、报价和需求清单
+  - 项目计划、里程碑表、APQP 或阶段门材料
+  - 客户会议纪要、周报、问题清单
+  - 立项报告、项目启动会材料、通讯录
+meetings:
+  - {name: 客户周例会, frequency: 每周, attendees: 客户接口人、项目经理、技术负责人}
+  - {name: 内部周例会, frequency: 每周, attendees: 项目经理、技术负责人、核心成员}
+  - {name: 问题跟踪会, frequency: 每周, attendees: 技术负责人、核心成员、供应商接口}
+roles: [客户接口人, 技术负责人]
+milestones:
+  - {title: 项目启动会, week: 1}
+  - {title: 需求冻结, week: 6}
+  - {title: A 样交付, week: 16}
+  - {title: B 样交付, week: 30}
+  - {title: 功能冻结, week: 40}
+  - {title: 客户验收, week: 48}
+  - {title: 量产启动, week: 56}
+extract_include:
+  - 客户提出的需求变更、验收意见和对外承诺的日期
+  - 样件、软件版本和供应商到货的交付时间
+extract_exclude:
+  - 报价明细和商务条款的逐条内容（影响交付范围或日期的除外）

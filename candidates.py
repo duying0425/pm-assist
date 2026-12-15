@@ -95,20 +95,28 @@ def _display(item: dict) -> dict:
     return extra
 
 
+UNDECIDED = ("expired", "failed")   # 没有人做过决定的：重新起草时可以再提
+
+
 def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = "", batch: str = "",
-            origin_ref: str = "") -> tuple[int | None, dict | None]:
-    """Returns (new id, None) or (None, the existing candidate it repeats)."""
+            origin_ref: str = "", revive: bool = False) -> tuple[int | None, dict | None]:
+    """Returns (new id, None) or (None, the existing candidate it repeats). With `revive`, a repeated change that
+    expired or failed without a decision goes back into the queue and counts as new."""
     change = ledger.from_proposal(item, project)
     fingerprint = ledger.fingerprint(change)
     # A chat card may repeat a change someone ignored before (the person is asking again); a background
     # source may not. Either way a change already waiting for review is not queued twice.
     existing = db.find_candidate(conn, project, fingerprint, statuses=("pending",) if batch else ())
-    if existing:
+    if existing and not (revive and existing["status"] in UNDECIDED):
         return None, existing
     payload = {**change.payload, **_display(item)}
     similar = ledger.similar(change, project)
     if similar:
         payload["similar"] = similar
+    if existing:
+        db.revive_candidate(conn, existing["id"], origin=origin, origin_ref=item.get("origin_ref") or origin_ref,
+                            payload=payload, reason=payload.get("reason", ""))
+        return existing["id"], None
     candidate_id = db.insert_candidate(
         conn, project=project, origin=origin, origin_ref=item.get("origin_ref") or origin_ref, op=change.op,
         target_type=change.target_type, payload=payload, reason=payload.get("reason", ""),
@@ -139,16 +147,17 @@ def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict],
     return feishu.build_candidates_card(db.get_candidates(ids))
 
 
-def queue(project: str, origin: str, proposals: list[dict]) -> tuple[list[int], list[str]]:
+def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = False) -> tuple[list[int], list[str]]:
     """Queue a background source's proposals for a project now (absorption calls this after reading).
 
     Returns (new candidate ids, reasons for the ones not queued). A change seen before in any state is not
-    queued again, so an ignored change stays quiet until the material says something different."""
+    queued again, so an ignored change stays quiet until the material says something different. `revive` is for
+    a run somebody asked for: changes that expired or failed before anyone decided are proposed again."""
     ids, dropped = [], []
     for item in proposals:
         try:
             with db.transaction(write=True) as conn:
-                candidate_id, _ = _insert(conn, project, origin, item)
+                candidate_id, _ = _insert(conn, project, origin, item, revive=revive)
         except ValueError as exc:
             dropped.append(str(exc))
             continue
@@ -199,8 +208,10 @@ def _done_text(candidate: dict) -> str:
             "failed": f"未入库：{candidate.get('error', '')}"}.get(candidate["status"], "已处理")
 
 
-def review(candidate_id: int, actor: str, *, approve: bool) -> dict:
-    """Approve or ignore one change. Returns {"ok", "message", "status"}; repeated clicks are harmless."""
+def review(candidate_id: int, actor: str, *, approve: bool, amend: dict | None = None) -> dict:
+    """Approve or ignore one change. Returns {"ok", "message", "status"}; repeated clicks are harmless.
+
+    `amend` holds payload values the reviewer changed on the card; the result is validated like any proposal."""
     user = db.get_user(actor) if actor else None
     try:
         with db.transaction(write=True) as conn:
@@ -221,7 +232,7 @@ def review(candidate_id: int, actor: str, *, approve: bool) -> dict:
                 return {"ok": True, "status": "ignored", "message": f"已忽略{_label(candidate)}"}
             conn.execute("SAVEPOINT candidate_apply")
             try:
-                change = ledger.from_proposal(candidate["payload"], candidate["project"])
+                change = ledger.from_proposal({**candidate["payload"], **(amend or {})}, candidate["project"])
                 target_id = ledger.apply(change, project=candidate["project"], actor=actor, conn=conn)
             except (ValueError, workspace.WorkspaceError) as exc:
                 conn.execute("ROLLBACK TO candidate_apply")
@@ -229,6 +240,8 @@ def review(candidate_id: int, actor: str, *, approve: bool) -> dict:
                 db.finish_candidate(conn, candidate_id, "failed", reviewer=actor, error=str(exc))
                 return {"ok": False, "status": "failed", "message": f"{_label(candidate)}未入库：{exc}"}
             conn.execute("RELEASE candidate_apply")
+            if amend:
+                db.amend_candidate(conn, candidate_id, {**change.payload, **_display(candidate["payload"])})
             db.finish_candidate(conn, candidate_id, "approved", reviewer=actor, target_id=target_id)
             return {"ok": True, "status": "approved", "target_id": target_id, "message": f"已入库{_label(candidate)}"}
     except Exception:

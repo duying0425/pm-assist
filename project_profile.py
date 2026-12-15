@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +66,7 @@ class Field:
     inject: tuple[str, ...] = CONSUMERS
     visible: tuple[str, ...] = VIEWERS
     placeholder: str = ""
+    draft: bool = False                   # 能从资料里起草（bootstrap.py）；PM 自己的偏好、要人指定的不起草
 
     def options(self) -> tuple[str, ...]:
         return tuple(self.choices()) if callable(self.choices) else tuple(self.choices)
@@ -163,11 +165,20 @@ def _cells(row: Any, columns: tuple[tuple[str, str], ...]) -> dict:
 
 
 _FIELDS: dict[str, Field] = {}
+_HOOKS: dict[str, list[Callable]] = {}
+
+
+def on_change(key: str):
+    """登记某一栏改动后的处理：fn(项目, 旧值, 新值（清空为 None）, 操作人, conn)，和这次改动在同一事务里。"""
+    def register(fn):
+        _HOOKS.setdefault(key, []).append(fn)
+        return fn
+    return register
 
 
 def define(key: str, *, label: str, kind: str, description: str = "", limit: int = 0, line_chars: int = 120,
            choices=(), columns=(), check=None, ask: str = "", required: bool = False,
-           inject=CONSUMERS, visible=VIEWERS, placeholder: str = "") -> Field:
+           inject=CONSUMERS, visible=VIEWERS, placeholder: str = "", draft: bool = False) -> Field:
     """登记一个档案栏目。声明有误（类型、消费方、可见性、上限）在导入时就报错。"""
     if kind not in KINDS:
         raise ValueError(f"profile field {key}: unknown kind {kind!r}")
@@ -182,7 +193,7 @@ def define(key: str, *, label: str, kind: str, description: str = "", limit: int
     item = Field(key=key, label=label, kind=kind, description=description, limit=limit, line_chars=line_chars,
                  choices=choices if callable(choices) else tuple(choices),
                  columns=tuple((str(k), str(l)) for k, l in columns), check=check, ask=ask, required=required,
-                 inject=tuple(inject), visible=tuple(visible), placeholder=placeholder)
+                 inject=tuple(inject), visible=tuple(visible), placeholder=placeholder, draft=draft)
     existing = _FIELDS.get(key)
     if existing is not None and (existing.kind, existing.label) != (item.kind, item.label):
         raise ValueError(f"profile field {key} is already declared differently")
@@ -221,23 +232,23 @@ def _glossary(line: str) -> str | None:
 
 
 # ── 首版栏目（《冷启动改善方案》「项目档案」）。顺序即显示和注入顺序。 ──
-define("summary", label="一句话定位与交付", kind="text", limit=120, required=True,
+define("summary", label="一句话定位与交付", kind="text", limit=120, required=True, draft=True,
        ask="这个项目一句话是做什么、交付什么的？", placeholder="例：为某车企开发 L2+ 行泊一体域控软件，交付量产版本")
-define("client", label="客户或甲方", kind="text", limit=60, required=True,
+define("client", label="客户或甲方", kind="text", limit=60, required=True, draft=True,
        ask="客户是哪家？没有就写「内部项目」。", placeholder="单位名称；内部项目写「内部项目」")
-define("phase", label="当前阶段", kind="choice", required=True, ask="现在处于哪个阶段？",
+define("phase", label="当前阶段", kind="choice", required=True, draft=True, ask="现在处于哪个阶段？",
        choices=("立项", "需求", "设计", "开发", "联调测试", "验收", "量产维护", "收尾"),
        description="下一阶段门的日期作为里程碑记在台账里。")
-define("goals", label="目标与验收标准", kind="lines", limit=5, required=True, ask="做到什么算成功？")
-define("deliverables", label="关键交付物", kind="lines", limit=8, ask="交付给客户的主要东西有哪些？")
-define("scope_out", label="明确不做的", kind="lines", limit=8, ask="有没有合同或对外承诺之外、明确不做的？")
+define("goals", label="目标与验收标准", kind="lines", limit=5, required=True, draft=True, ask="做到什么算成功？")
+define("deliverables", label="关键交付物", kind="lines", limit=8, draft=True, ask="交付给客户的主要东西有哪些？")
+define("scope_out", label="明确不做的", kind="lines", limit=8, draft=True, ask="有没有合同或对外承诺之外、明确不做的？")
 define("focus", label="PM 关注点", kind="lines", limit=5, ask="你最想让我盯住哪几类事？",
        description="写 3～5 条；资料吸收和早报排序以它为主要依据。", visible=("pm",))
 define("ignore", label="不用管的内容和目录", kind="lines", limit=8, ask="哪些资料或内容不用进台账？",
        visible=("pm",), inject=("agent", "absorb", "routing"))
-define("glossary", label="术语与简称", kind="lines", limit=20, line_chars=80, check=_glossary,
+define("glossary", label="术语与简称", kind="lines", limit=20, line_chars=80, check=_glossary, draft=True,
        ask="这个项目常用哪些代号、简称？", placeholder="每行一条：简称=全称")
-define("regular_meetings", label="例会", kind="records", limit=8, line_chars=60, ask="有哪些固定例会？",
+define("regular_meetings", label="例会", kind="records", limit=8, line_chars=60, draft=True, ask="有哪些固定例会？",
        columns=(("name", "名称或关键词"), ("frequency", "频率"), ("attendees", "常规参会人")),
        placeholder="每行一个：周例会 | 每周一 | 张三、李四")
 define("authoritative_docs", label="权威资料", kind="lines", limit=10, line_chars=200, check=_relative_path,
@@ -264,12 +275,24 @@ def save(project: str, key: str, raw: Any, *, actor: str = "", source: str = "ma
          conn=None) -> bool:
     """校验后写一栏；值没变返回 False。权限由调用方检查（access.can_manage_project）。"""
     item = lookup(key)
-    return db.set_profile_value(project, item.key, item.parse(raw), actor=actor, source=source,
-                                source_ref=source_ref, conn=conn)
+    return _write(project, item, item.parse(raw), actor=actor, source=source, source_ref=source_ref, conn=conn)
 
 
 def clear(project: str, key: str, *, actor: str = "", source: str = "manual", conn=None) -> bool:
-    return db.delete_profile_value(project, lookup(key).key, actor=actor, source=source, conn=conn)
+    return _write(project, lookup(key), None, actor=actor, source=source, conn=conn)
+
+
+def _write(project: str, item: Field, value: Any, *, actor: str, source: str, source_ref: str = "", conn=None) -> bool:
+    """写（或 None 时清空）一栏并调登记的处理，同一事务；没有变化时什么都不做。"""
+    with nullcontext(conn) if conn is not None else db.transaction(write=True) as conn:
+        old = get(project, conn=conn).get(item.key)
+        options = {"actor": actor, "source": source, "source_ref": source_ref, "conn": conn}
+        done = (db.delete_profile_value(project, item.key, **options) if value is None else
+                db.set_profile_value(project, item.key, value, **options))
+        if done:
+            for hook in _HOOKS.get(item.key, ()):
+                hook(project, old, value, actor, conn)
+    return done
 
 
 def update(project: str, values: dict, *, actor: str = "", source: str = "manual") -> list[str]:
@@ -283,10 +306,7 @@ def update(project: str, values: dict, *, actor: str = "", source: str = "manual
     changed = []
     with db.transaction(write=True) as conn:
         for item, value in checked:
-            done = (db.delete_profile_value(project, item.key, actor=actor, source=source, conn=conn)
-                    if value is None else
-                    db.set_profile_value(project, item.key, value, actor=actor, source=source, conn=conn))
-            if done:
+            if _write(project, item, value, actor=actor, source=source, conn=conn):
                 changed.append(item.label)
     return changed
 

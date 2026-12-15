@@ -19,6 +19,7 @@ import agent
 import ai_client
 import absorb
 import agent_work
+import bootstrap
 import candidates
 import commands
 import db
@@ -667,6 +668,11 @@ async def lifespan(app: FastAPI):
     onboarding.NOTIFY = _send_card_to_user
     _scheduler.add_job(onboarding.push, "interval", minutes=2, id="onboarding_push",
                        max_instances=1, coalesce=True)
+    # 冷启动 P5c：起草档案与基线建档逐步执行，重启后从断点接着做
+    bootstrap.recover()
+    bootstrap.NOTIFY = _send_card_to_user
+    _scheduler.add_job(bootstrap.run_next, "interval", seconds=20, id="bootstrap_runs", max_instances=1, coalesce=True)
+    _scheduler.add_job(bootstrap.tick, "interval", minutes=5, id="bootstrap_tick", max_instances=1, coalesce=True)
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
     startup_notice = None
@@ -915,6 +921,9 @@ async def _handle_card_callback(body: dict) -> dict:
     if str(action).startswith("onboarding_"):
         message_id = body.get("open_message_id", "")
         return await _answer_in_time(lambda: onboarding.handle_card(value, actor, message_id), message_id)
+    if str(action).startswith("bootstrap_"):
+        form = body.get("action", {}).get("form_value")
+        return await _answer_in_time(lambda: bootstrap.handle_card(value, form, actor), body.get("open_message_id", ""))
     refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
@@ -1511,6 +1520,9 @@ async def _handle_card_trigger(event: dict) -> dict:
             return await _answer_in_time(lambda: absorb.handle_card(value, actor, message_id), message_id)
         if str(action).startswith("onboarding_"):
             return await _answer_in_time(lambda: onboarding.handle_card(value, actor, message_id), message_id)
+        if str(action).startswith("bootstrap_"):
+            form = event.get("action", {}).get("form_value")
+            return await _answer_in_time(lambda: bootstrap.handle_card(value, form, actor), message_id)
         refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal

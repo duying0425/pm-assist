@@ -1,0 +1,9 @@
+name: 通用
+order: 9
+description: 不属于上面两类，或还说不准
+clues:
+  - 立项或启动材料、项目计划、目标说明
+  - 会议纪要、周报
+  - 人员分工和通讯录
+meetings:
+  - {name: 周例会, frequency: 每周, attendees: 项目经理、核心成员}

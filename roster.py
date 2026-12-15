@@ -18,6 +18,7 @@ import people
 
 # ── 画像信号的权重与打分系数。评测稳定后再决定是否进后台 ──
 MEMBER = 1.0          # 项目成员，含另外加入该项目的人
+STAKEHOLDER = 1.0     # 登记为该项目干系人（project_people），包括客户和供应商
 LEDGER_OWNER = 0.6    # 该项目未关闭待办、启用事项的负责人
 HISTORY_FIRST = 0.4   # 出现在该项目的一份历史资料里
 HISTORY_EACH = 0.2    # 每多出现一份再加
@@ -61,13 +62,15 @@ def register_source(kind: str, *, label: str, unit: str, fetch: Callable[..., li
 @dataclass(frozen=True)
 class Signal:
     weight: float
-    kind: str                  # member | ledger | history | history_owner
+    kind: str                  # member | stakeholder | ledger | history | history_owner
     count: int = 0             # history: how many items
     source: Source | None = None
 
     def text(self, days: int) -> str:
         if self.kind == "member":
             return "项目成员"
+        if self.kind == "stakeholder":
+            return "项目干系人"
         if self.kind == "ledger":
             return "台账负责人"
         if self.kind == "history":
@@ -217,6 +220,9 @@ def build(projects: Iterable[str], *, uploader: str = "", conn=None, index: peop
     for project in roster.projects:
         for user in db.list_users(status="active", project=project, conn=conn):
             roster.add(index.user_identity(user["open_id"]), project, Signal(MEMBER, "member"))
+        for row in db.list_project_people(project, conn=conn):
+            if row["person_active"]:
+                roster.add(f"p:{row['person_id']}", project, Signal(STAKEHOLDER, "stakeholder"))
     for row in db.project_owner_names(conn, roster.projects):
         resolved = index.resolve(row["owner"])
         if resolved.status == "exact":
