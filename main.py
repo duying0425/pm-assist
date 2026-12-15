@@ -24,6 +24,7 @@ import candidates
 import commands
 import db
 import feishu
+import handover
 import intake
 import ledger
 import onboarding
@@ -32,6 +33,8 @@ import project_profile
 import projects
 import routing
 import sources
+import trial
+import trust
 import workspace
 from intake_handlers import meetings
 from web_admin import router as admin_router
@@ -602,10 +605,19 @@ async def _run_due_schedules():
                 with db.get_conn() as conn:
                     conn.execute("UPDATE agent_schedules SET status='cancelled' WHERE id=?", (row["id"],))
                 continue
-            project = _resolve_project(row["chat_id"], user, "p2p")
+            # 交接转来的任务可能还不知道发到哪个会话：先提醒本人，TA 私聊过一句之后照常回答
+            chat_id = row["chat_id"] or await asyncio.to_thread(db.private_chat, row["open_id"])
+            if not chat_id:
+                await feishu.send_reply_to_user(
+                    row["open_id"], f"⏰ 定时任务 #{row['id']}（{row['project']}）到时间了：{row['prompt']}\n\n"
+                    "要我现在查，把这句话直接发给我；以后到点我会直接给出结果。", FEISHU_APP_ID, FEISHU_APP_SECRET)
+                continue
+            # 按任务自己的项目执行；已经不在这个项目里时才用当前项目
+            project = row["project"] if row["project"] in access.projects_of(user) else \
+                _resolve_project(chat_id, user, "p2p")
             text = f"〔定时任务 #{row['id']}〕{row['prompt']}"
-            question_id = db.add_message(row["chat_id"], "user", text, project=project or "")
-            await _agent_turn(row["chat_id"], "p2p", user, project, text, question_id)
+            question_id = db.add_message(chat_id, "user", text, project=project or "")
+            await _agent_turn(chat_id, "p2p", user, project, text, question_id)
         except Exception:
             log.exception("schedule %s failed", row["id"])
 
@@ -847,6 +859,26 @@ async def _answer_in_time(work: Callable[[], dict], message_id: str) -> dict:
     log.warning("card handler over %.1fs, answering first message=%s", CARD_ANSWER_SECONDS, message_id)
     return {"toast": {"type": "info", "content": "正在处理，完成后卡片会自动更新"}}
 
+
+# 按钮动作按前缀交给各模块：处理函数(按钮 value, 点击人, 消息编号, 表单内容)，同步执行，回 toast 和要换上的卡片。
+_CARD_MODULES: dict[str, Callable[[dict, str, str, dict | None], dict]] = {
+    "intake_assign": lambda value, actor, message_id, form: routing.handle_assign(value, actor),
+    "candidate_": lambda value, actor, message_id, form: candidates.handle_card(value, actor),
+    "absorb_": lambda value, actor, message_id, form: absorb.handle_card(value, actor, message_id),
+    "onboarding_": lambda value, actor, message_id, form: onboarding.handle_card(value, actor, message_id),
+    "bootstrap_": lambda value, actor, message_id, form: bootstrap.handle_card(value, form, actor),
+    "handover_": lambda value, actor, message_id, form: handover.handle_card(value, actor),
+    "trial_": lambda value, actor, message_id, form: trial.handle_card(value, actor),
+    "trust_": lambda value, actor, message_id, form: trust.handle_card(value, actor),
+}
+
+
+def _module_card(action, value: dict, actor: str, message_id: str, form: dict | None):
+    """动作属于哪个模块就返回它的处理过程（待 await），都不是时返回 None。"""
+    handler = next((run for prefix, run in _CARD_MODULES.items() if str(action).startswith(prefix)), None)
+    return handler and _answer_in_time(lambda: handler(value, actor, message_id, form), message_id)
+
+
 async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTasks) -> dict | None:
     value = payload.get("action", {}).get("value", {})
     action = value.get("action") if isinstance(value, dict) else None
@@ -911,19 +943,9 @@ async def _handle_card_callback(body: dict) -> dict:
     log.info("card callback action=%s chat_id=%s", action, chat_id)
 
     actor = feishu.card_operator(body)
-    if action == "intake_assign":
-        return await _answer_in_time(lambda: routing.handle_assign(value, actor), body.get("open_message_id", ""))
-    if str(action).startswith("candidate_"):
-        return await _answer_in_time(lambda: candidates.handle_card(value, actor), body.get("open_message_id", ""))
-    if str(action).startswith("absorb_"):
-        message_id = body.get("open_message_id", "")
-        return await _answer_in_time(lambda: absorb.handle_card(value, actor, message_id), message_id)
-    if str(action).startswith("onboarding_"):
-        message_id = body.get("open_message_id", "")
-        return await _answer_in_time(lambda: onboarding.handle_card(value, actor, message_id), message_id)
-    if str(action).startswith("bootstrap_"):
-        form = body.get("action", {}).get("form_value")
-        return await _answer_in_time(lambda: bootstrap.handle_card(value, form, actor), body.get("open_message_id", ""))
+    answer = _module_card(action, value, actor, body.get("open_message_id", ""), body.get("action", {}).get("form_value"))
+    if answer:
+        return await answer
     refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
@@ -1512,17 +1534,9 @@ async def _handle_card_trigger(event: dict) -> dict:
 
         actor = feishu.card_operator(event)
         message_id = event.get("context", {}).get("open_message_id", "")
-        if action == "intake_assign":
-            return await _answer_in_time(lambda: routing.handle_assign(value, actor), message_id)
-        if str(action).startswith("candidate_"):
-            return await _answer_in_time(lambda: candidates.handle_card(value, actor), message_id)
-        if str(action).startswith("absorb_"):
-            return await _answer_in_time(lambda: absorb.handle_card(value, actor, message_id), message_id)
-        if str(action).startswith("onboarding_"):
-            return await _answer_in_time(lambda: onboarding.handle_card(value, actor, message_id), message_id)
-        if str(action).startswith("bootstrap_"):
-            form = event.get("action", {}).get("form_value")
-            return await _answer_in_time(lambda: bootstrap.handle_card(value, form, actor), message_id)
+        answer = _module_card(action, value, actor, message_id, event.get("action", {}).get("form_value"))
+        if answer:
+            return await answer
         refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal
@@ -2269,7 +2283,7 @@ async def _handle_message(event: dict):
         message.get("parent_id", ""),
         message.get("root_id", ""),
     )
-    db.record_user_chat(sender_open_id, chat_id)
+    db.record_user_chat(sender_open_id, chat_id, chat_type)
 
     # 群聊中只响应 @Bot 的消息
     if chat_type == "group":
@@ -2703,8 +2717,7 @@ def _handle_leave(sender_open_id: str, user: dict) -> str:
     others = [p for p in access.projects_of(user) if p != project]
     if others:
         # 还负责其他项目：退出当前项目，切到下一个，角色不变
-        db.switch_user_project(sender_open_id, others[0])
-        db.remove_user_project(sender_open_id, project)
+        projects.leave(sender_open_id, project)
         return f"✅ 已退出项目「{project}」，当前项目切换为「{others[0]}」。你仍在：{'、'.join(others)}。"
     db.update_user(sender_open_id, project="", role="member")
     name = user.get("name", sender_open_id[:8])
@@ -3682,18 +3695,9 @@ def _admin_user_extra_project(sub: str, who: str, project_name: str) -> str:
             names = "、".join(p["name"] for p in db.list_projects(active_only=True)
                              if not access.is_unbound(p["name"])) or "（暂无）"
             return f"找不到项目「{project_name}」，当前可用：{names}"
-        if not user.get("project"):
-            db.update_user(open_id, project=project_name)
-        elif project_name != user.get("project"):
-            db.add_user_project(open_id, project_name)
+        projects.join(open_id, project_name)
     else:
-        if project_name == user.get("project"):
-            others = [p for p in access.projects_of(user) if p != project_name]
-            if others:
-                db.switch_user_project(open_id, others[0])
-            else:
-                db.update_user(open_id, project="")
-        db.remove_user_project(open_id, project_name)
+        projects.leave(open_id, project_name)
     joined = access.projects_of(db.get_user(open_id))
     return f"✓ {name} 现在的项目：{'、'.join(joined) or '无'}（当前：{(db.get_user(open_id) or {}).get('project') or '无'}）"
 
@@ -4140,6 +4144,12 @@ async def _cmd_profile(inv: commands.Invocation):
                   subcommands=onboarding.SUBCOMMANDS, p2p_only=True)
 async def _cmd_onboarding(inv: commands.Invocation):
     return await asyncio.to_thread(onboarding.command, inv.user, inv.text)
+
+
+@commands.command("handover", level=commands.STAFF, summary="看交接简报，把项目交接给另一位 PM（私聊）",
+                  help=handover.HELP, p2p_only=True)
+async def _cmd_handover(inv: commands.Invocation):
+    return await asyncio.to_thread(handover.command, inv.user, inv.text)
 
 
 @commands.command("workspace", level=commands.STAFF, summary="查看和检索项目工作区（私聊）",

@@ -261,6 +261,7 @@ def init_db(conn=None):
             CREATE TABLE IF NOT EXISTS user_chat_ids (
                 open_id TEXT NOT NULL,
                 chat_id TEXT NOT NULL,
+                chat_type TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (open_id, chat_id)
             );
             CREATE TABLE IF NOT EXISTS workspace_selections (
@@ -451,6 +452,9 @@ def init_db(conn=None):
         job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_jobs)")}
         if "notified" not in job_columns:
             conn.execute("ALTER TABLE workspace_jobs ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")
+        # 迁移：会话是私聊还是群聊（旧行为空，下次收到消息时补上）
+        if "chat_type" not in {row["name"] for row in conn.execute("PRAGMA table_info(user_chat_ids)")}:
+            conn.execute("ALTER TABLE user_chat_ids ADD COLUMN chat_type TEXT NOT NULL DEFAULT ''")
         # upgrade: add dimension column if coming from old schema
         if "dimension" not in {r["name"] for r in conn.execute("PRAGMA table_info(facts)")}:
             conn.execute("ALTER TABLE facts ADD COLUMN dimension TEXT NOT NULL DEFAULT ''")
@@ -806,14 +810,23 @@ def ledger_counts() -> dict:
         return dict(conn.execute("SELECT (SELECT COUNT(*) FROM todos) AS todos, (SELECT COUNT(*) FROM facts) AS facts").fetchone())
 
 
-def record_user_chat(open_id: str, chat_id: str):
+def record_user_chat(open_id: str, chat_id: str, chat_type: str = ""):
     if not open_id or not chat_id:
         return
     with get_conn() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO user_chat_ids(open_id, chat_id) VALUES(?,?)",
-            (open_id, chat_id),
+            "INSERT INTO user_chat_ids(open_id, chat_id, chat_type) VALUES(?1,?2,?3) ON CONFLICT(open_id, chat_id)"
+            " DO UPDATE SET chat_type=excluded.chat_type WHERE excluded.chat_type!='' AND chat_type!=excluded.chat_type",
+            (open_id, chat_id, chat_type),
         )
+
+
+def private_chat(open_id: str, *, conn=None) -> str:
+    """与此人的私聊会话编号；还没私聊过（或本列加上之后还没发过消息）时为空。"""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT chat_id FROM user_chat_ids WHERE open_id=? AND chat_type='p2p'"
+                           " ORDER BY rowid DESC LIMIT 1", (open_id,)).fetchone()
+    return row["chat_id"] if row else ""
 
 
 def get_chat_ids_for_user(open_id: str) -> list[str]:
@@ -1092,6 +1105,11 @@ def add_todo(title: str, body: str = "", priority: str = "medium", owner: str = 
 def _write_connection():
     with closing(get_conn()) as conn, conn:
         yield conn
+
+
+def _writing(conn=None):
+    """The caller's transaction when given, else a connection of its own that commits at the end."""
+    return nullcontext(conn) if conn is not None else _write_connection()
 
 
 def get_todo(todo_id: int, *, conn=None) -> dict | None:
@@ -2001,14 +2019,14 @@ def upsert_user(open_id: str, name: str = "", role: str = "pending",
         return cur.lastrowid
 
 
-def update_user(open_id: str, **kwargs):
+def update_user(open_id: str, *, conn=None, **kwargs):
     allowed = {"name", "role", "project", "status"}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if not fields:
         return
     sets = ", ".join(f"{k}=?" for k in fields)
     vals = list(fields.values())
-    with get_conn() as conn:
+    with _writing(conn) as conn:
         conn.execute(
             f"UPDATE users SET {sets}, updated_at=datetime('now','localtime') WHERE open_id=?",
             (*vals, open_id),
@@ -2042,19 +2060,19 @@ def get_user_projects(open_id: str, *, conn=None) -> list[str]:
             "SELECT project FROM user_projects WHERE open_id=? ORDER BY created_at, rowid", (open_id,))]
 
 
-def add_user_project(open_id: str, project: str) -> None:
-    with _write_connection() as conn:
+def add_user_project(open_id: str, project: str, *, conn=None) -> None:
+    with _writing(conn) as conn:
         conn.execute("INSERT OR IGNORE INTO user_projects(open_id, project) VALUES(?,?)", (open_id, project))
 
 
-def remove_user_project(open_id: str, project: str) -> None:
-    with _write_connection() as conn:
+def remove_user_project(open_id: str, project: str, *, conn=None) -> None:
+    with _writing(conn) as conn:
         conn.execute("DELETE FROM user_projects WHERE open_id=? AND project=?", (open_id, project))
 
 
-def switch_user_project(open_id: str, project: str) -> None:
+def switch_user_project(open_id: str, project: str, *, conn=None) -> None:
     """Make `project` the current one; the previous current project stays joined."""
-    with _write_connection() as conn:
+    with _writing(conn) as conn:
         row = conn.execute("SELECT project FROM users WHERE open_id=?", (open_id,)).fetchone()
         previous = (row["project"] if row else "") or ""
         if previous and previous != project:
@@ -2696,8 +2714,8 @@ def get_candidates(ids: list[int], *, conn=None) -> list[dict]:
 
 def list_candidates(*, projects: list[str] | None = None, status: str | None = "pending",
                     batch: str | None = None, origin_ref: str | None = None, background: bool = False,
-                    unpushed: bool = False, reviewed_since: str | None = None, limit: int | None = None,
-                    conn=None) -> list[dict]:
+                    unpushed: bool = False, reviewed_since: str | None = None, origin: str | None = None,
+                    created_since: str | None = None, limit: int | None = None, conn=None) -> list[dict]:
     """projects=None means every project; background=True means not tied to a chat card (batch='')."""
     clauses, params = [], []
     if projects is not None:
@@ -2721,6 +2739,12 @@ def list_candidates(*, projects: list[str] | None = None, status: str | None = "
     if reviewed_since:
         clauses.append("reviewed_at>=?")
         params.append(reviewed_since)
+    if origin is not None:
+        clauses.append("origin=?")
+        params.append(origin)
+    if created_since:
+        clauses.append("created_at>=?")
+        params.append(created_since)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     sql = f"SELECT * FROM candidates {where} ORDER BY id"
     if limit:
@@ -3285,9 +3309,9 @@ def get_onboarding_mark(subject_kind: str, subject: str, step: str) -> dict | No
 
 
 def set_onboarding_mark(subject_kind: str, subject: str, step: str, state: str = "on", *, until: str = "",
-                        note: str = "", count: int = 0, actor: str = "", at: str | None = None) -> None:
+                        note: str = "", count: int = 0, actor: str = "", at: str | None = None, conn=None) -> None:
     """写一条标记，已有则整条覆盖（保留 created_at）。at 为写入时间（UTC 文本），默认当前时间。"""
-    with _write_connection() as conn:
+    with _writing(conn) as conn:
         conn.execute(
             "INSERT INTO onboarding_marks(subject_kind, subject, step, state, until, note, count, actor, created_at,"
             " updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8, COALESCE(?9, CURRENT_TIMESTAMP),"
@@ -3525,3 +3549,43 @@ def bootstrap_baseline(project: str, *, conn=None) -> str:
     """最近一次开始读基线资料的时间（UTC 文本）；没做过基线返回空串。"""
     with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         return conn.execute("SELECT MAX(baseline_at) FROM bootstrap_runs WHERE project=?", (project,)).fetchone()[0] or ""
+
+
+# ── 冷启动（P5d）：交接与渐进信任。业务规则在 handover.py / trust.py，这里只放 SQL。──────────────
+
+def set_workspace_owner(project_id: int, node: str, open_id: str, *, conn=None) -> bool:
+    """资料作者；open_id 为空表示未指定。项目没绑工作区时返回 False。"""
+    with _writing(conn) as conn:
+        return conn.execute("UPDATE project_workspaces SET owner=? WHERE project_id=? AND node=?",
+                            (open_id, project_id, node)).rowcount > 0
+
+
+def set_source_author(project: str, previous: str, open_id: str, *, conn=None) -> int:
+    """把登记为 previous 写的资料和没记作者的资料改记为 open_id 写的；别人写的不动。"""
+    with _writing(conn) as conn:
+        return conn.execute("UPDATE source_items SET author=? WHERE project=? AND author IN ('', ?)",
+                            (open_id, project, previous)).rowcount
+
+
+def list_schedules(open_id: str, project: str, *, conn=None) -> list[dict]:
+    """某人在某项目下还生效的定时任务。"""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM agent_schedules WHERE open_id=? AND project=? AND status='active' ORDER BY next_run, id",
+            (open_id, project))]
+
+
+def move_schedules(ids: list[int], open_id: str, chat_id: str, *, conn=None) -> None:
+    """定时任务转给另一个人，以后发到 TA 的私聊；chat_id 为空表示还不知道是哪个会话，到点时再查。"""
+    if ids:
+        with _writing(conn) as conn:
+            conn.execute(f"UPDATE agent_schedules SET open_id=?, chat_id=? WHERE id IN ({','.join('?' * len(ids))})",
+                         (open_id, chat_id, *ids))
+
+
+def list_people_routings(*, conn=None) -> list[dict]:
+    """按参会人打过分的会议：现在的归属和历次分拣（routing_history 已解析）。"""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        rows = conn.execute("SELECT id, project, status, visibility, routed_by, routing_history FROM meetings"
+                            " WHERE routing_history LIKE '%\"people\"%' ORDER BY id").fetchall()
+    return [{**dict(row), "routing_history": _json.loads(row["routing_history"] or "[]")} for row in rows]

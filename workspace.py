@@ -509,9 +509,12 @@ def set_absorb_skips(user, project_name, op, pattern):
 def set_owner(user, project_name, owner):
     """温故知新 2：资料作者。资料里的「我」按此人理解；open_id 为空表示未指定。"""
     project = _binding_row(user, project_name)
-    with db.get_conn() as conn:
-        conn.execute("UPDATE project_workspaces SET owner=? WHERE project_id=? AND node=?",
-                     (owner.get("open_id", "") if owner else "", project["id"], NODE))
+    import sources
+
+    before, after = sources.project_owner(project["name"]), owner.get("open_id", "") if owner else ""
+    with db.transaction(write=True) as conn:
+        db.set_workspace_owner(project["id"], NODE, after, conn=conn)
+        db.set_source_author(project["name"], before, after, conn=conn)   # 改正作者：已登记的资料一起改
     return f"{project['name']} 的资料作者：{owner.get('name') or owner['open_id'] if owner else '未指定'}"
 
 

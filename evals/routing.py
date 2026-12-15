@@ -34,7 +34,7 @@ import people  # noqa: E402
 import roster  # noqa: E402
 import routing  # noqa: E402
 
-GOLD = frozenset({"explicit", "name", "manual", meetings.MOVE_COMMAND})
+GOLD = meetings.CONFIRMED_ROUTES
 GRID = [(score, margin, size) for score in (1.0, 1.5, 2.0, 3.0) for margin in (1.5, 2.0, 3.0) for size in (1, 2)]
 FREQUENT = 3  # a name in at least this many meetings, not on record, is worth registering
 

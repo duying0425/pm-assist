@@ -11,7 +11,7 @@ MIGRATED_COLUMNS = [
     ("meetings", "transcript_source_id"), ("conversations", "project"), ("conversations", "uses_files"),
     ("conversations", "trace"), ("workspace_jobs", "notified"), ("project_workspaces", "model_read"),
     ("project_workspaces", "excludes"), ("project_workspaces", "owner"), ("project_workspaces", "absorb_skips"),
-    ("workspace_selections", "context"),
+    ("workspace_selections", "context"), ("user_chat_ids", "chat_type"),
 ]
 
 

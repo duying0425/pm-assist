@@ -471,7 +471,7 @@ class ReviewTests(OnboardingCase):
         self.fill_profile()
         self.settle()
         view = onboarding.overview("甲")
-        self.assertEqual((True, "已就绪"), (view["ready"], view["stage"]))
+        self.assertEqual((True, "已转正"), (view["ready"], view["stage"]))   # 没有工作区要读，不用试用期
         self.assertTrue(self.questions())                                # 还有可补的，但不主动问
         self.assertEqual([], self.push(noon(1)))
         with db.get_conn() as conn:

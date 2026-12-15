@@ -48,6 +48,7 @@ schema_prefix = "pm-meeting"
 label = "会议"
 id_alias = "meeting_id"
 MOVE_COMMAND = "/meeting move"
+CONFIRMED_ROUTES = frozenset({"explicit", "name", "manual", MOVE_COMMAND})   # 归属靠得住的分拣方式，用来对照别的规则
 
 
 class MeetingSourceUnavailable(intake.IntakeError):
@@ -1232,6 +1233,23 @@ def _meeting_list_text(user: dict, args: list[str]) -> str:
             f"逐字稿 {row.get('transcript_lines', 0)} 行"
         )
     return "\n".join(lines)
+
+
+def people_comparisons(since: datetime) -> list[dict]:
+    """按参会人的判断和会议最后的归属对照：[{id, guess, project}]，信任阶梯（trust.py）用。
+
+    只算归属靠得住的会议（CONFIRMED_ROUTES）；判断取最近一次打分，since 之前打的不算，没判断出项目的不算。"""
+    rows = []
+    for meeting in db.list_people_routings():
+        if (meeting["status"] != "active" or meeting["visibility"] != "project"
+                or meeting["routed_by"] not in CONFIRMED_ROUTES):
+            continue
+        scored = next((entry for entry in reversed(meeting["routing_history"])
+                       if "choice" in ((entry.get("detail") or {}).get("people") or {})), None)
+        if not scored or not scored["detail"]["people"]["choice"] or datetime.fromisoformat(scored["at"]) < since:
+            continue
+        rows.append({"id": meeting["id"], "guess": scored["detail"]["people"]["choice"], "project": meeting["project"]})
+    return rows
 
 
 def _meeting_show_text(user: dict, value: str) -> str:

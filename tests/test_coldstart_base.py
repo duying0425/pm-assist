@@ -234,7 +234,7 @@ class LedgerTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["admin"], [u["open_id"] for u in access.reviewers("719", "project_person",
                                                                             candidate["payload"])])
         self.assertFalse(candidates.review(candidate["id"], "pm", approve=True)["ok"])
-        self.assertIn(candidate["id"], [c["id"] for c in candidates._reviewable(db.get_user("admin"))])
+        self.assertIn(candidate["id"], [c["id"] for c in candidates.reviewable(db.get_user("admin"))])
         self.assertTrue(candidates.review(candidate["id"], "admin", approve=True)["ok"])
         node = people.find_node(people.Org(), "赵六", "person")
         self.assertEqual("架构师", db.org_attributes(node)["role"])

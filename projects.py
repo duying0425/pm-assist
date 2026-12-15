@@ -1,5 +1,7 @@
 """项目创建收口：建项目的入口（/admin project add、管理员 /join、创建项目审批卡、后台新建项目）都调 ``create``。
 
+加入和退出项目的规则（当前项目怎么换）也在这里：``join`` / ``leave``。
+
 有了唯一的「项目已创建」时机，冷启动的启动清单（P5b ``onboarding``）和项目模板（P5c）用 ``on_created(fn)``
 登记钩子，不再分别改四个入口。钩子在项目写入并提交后依次调用，出错只记日志，不影响项目已建好。
 """
@@ -55,3 +57,29 @@ def create(name: str, *, description: str = "", created_by: str = "") -> int:
             log.exception("project created hook failed project=%s hook=%s", name, getattr(hook, "__name__", hook))
     log.info("project created name=%s id=%s by=%s", name, project_id, created_by or "-")
     return project_id
+
+
+def join(open_id: str, project: str, *, conn=None) -> bool:
+    """加入项目：还没有当前项目时设为当前项目，否则加为另一个项目。本来就在里面返回 False。权限由调用方检查。"""
+    user = db.get_user(open_id, conn=conn)
+    if not user.get("project"):
+        db.remove_user_project(open_id, project, conn=conn)
+        db.update_user(open_id, project=project, conn=conn)
+        return True
+    if project == user["project"] or project in db.get_user_projects(open_id, conn=conn):
+        return False
+    db.add_user_project(open_id, project, conn=conn)
+    return True
+
+
+def leave(open_id: str, project: str, *, conn=None) -> None:
+    """退出项目：退出的是当前项目时换成另一个，没有了就清空。角色不变。"""
+    user = db.get_user(open_id, conn=conn)
+    if project == user.get("project"):
+        others = [name for name in db.get_user_projects(open_id, conn=conn) if name != project
+                  and not access.is_unbound(name)]
+        if others:
+            db.switch_user_project(open_id, others[0], conn=conn)
+        else:
+            db.update_user(open_id, project="", conn=conn)
+    db.remove_user_project(open_id, project, conn=conn)

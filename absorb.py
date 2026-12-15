@@ -576,18 +576,25 @@ class Piece:
     text: str
     sha: str
     chars: int
+    author: str = ""      # 登记时的资料作者（open_id）；项目换过人时，以前的资料仍是原来的人写的
 
 
 def extract_messages(project: str, memory: Memory, pieces: list[Piece], today: date, *,
                      system: str = "") -> list[dict]:
     """一次提取调用的消息；档案已填的项目附上档案。system 不给时用日常提取的提示（基线建档用自己的）。"""
     nonce = secrets.token_hex(3)
-    blocks = []
+    names = {open_id: (db.get_user(open_id) or {}).get("name") or "" for open_id in {p.author for p in pieces} if open_id}
+    blocks, others = [], False
     for number, piece in enumerate(pieces, 1):
+        writer = names.get(piece.author) or ""
+        marked = f" · 作者：{writer}" if writer and writer != memory.author else ""
+        others = others or bool(marked)
         blocks.append(f"<<<资料{number}-{nonce} 路径：{piece.ref} · 资料日期：{piece.date or '未知'} · "
-                      f"定位：{piece.locator}>>>\n{piece.text}\n<<<资料{number}-{nonce} 结束>>>")
+                      f"定位：{piece.locator}{marked}>>>\n{piece.text}\n<<<资料{number}-{nonce} 结束>>>")
     author = (f"{memory.author}（资料里的「我」「本人」指此人）" if memory.author
               else "未知（资料里的「我」「本人」不认定是谁，相应负责人留空）")
+    if others:
+        author += "；定位后面标了作者的资料，「我」「本人」指标出的那个人"
     import project_profile
 
     profile = project_profile.for_consumer(project, "absorb", "pm")
@@ -840,7 +847,8 @@ def read_material(scope, item: dict, *, everything: bool = False) -> Material:
         segments.append([sha, chars])
         if sha not in absorbed and sha not in seen:
             seen.add(sha)
-            pieces.append(Piece(item["ref"], item["source_date"], segment.locator, segment.text, sha, chars))
+            pieces.append(Piece(item["ref"], item["source_date"], segment.locator, segment.text, sha, chars,
+                                item["author"]))
     return Material(item, hashlib.sha256(data).hexdigest(), identity[3], identity[2] / 1e9, segments, pieces)
 
 

@@ -123,12 +123,15 @@ pm-assist/
 ├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
 ├── project_profile.py # 冷启动：项目档案栏目注册表（project_profile.define）、校验写入、按消费方和可见性生成注入文本、/profile
 ├── stakeholders.py  # 冷启动：项目干系人（project_people），角色清单可配置，影响力只给 PM 视角
-├── projects.py      # 新建项目唯一入口 projects.create（四个入口共用）和 on_created 钩子
+├── projects.py      # 新建项目唯一入口 projects.create（四个入口共用）和 on_created 钩子；加入、退出项目 join / leave
 ├── onboarding.py    # 冷启动 P5b 引擎：清单项声明 step、就绪度、问答与撤销、停滞与挂起、推送、卡片、/onboarding
 ├── onboarding_steps.py # 首版清单项（项目和用户）的检查、提问和写入
 ├── bootstrap.py     # 冷启动 P5c 编排：挑资料 → 起草档案 → 补挑 → 基线，逐步等 PM 确认；自动吸收的前置条件与降级启动
 ├── bootstrap_draft.py # P5c 的提示、草稿合并、从会议认人认例会、基线取舍规则
 ├── bootstrap_cards.py # P5c 的表单卡和提交处理
+├── handover.py      # 冷启动 P5d：/handover 交接（成员、资料作者、定时任务一个事务）、交接简报
+├── trial.py         # 冷启动 P5d：新项目资料吸收的试用期，按样本结束，小结卡由 PM 决定
+├── trust.py         # 冷启动 P5d：按表现建议放手或收回一档（trust.capability 登记），只发建议卡
 ├── templates.py     # 项目类型模板的读取、校验和应用（templates/projects/*.yaml，发布时必须带上）
 ├── gates.py         # 从资料提取的建议送审前的门槛（重要性、引文），gates.register 登记
 ├── reconcile.py     # 对账：新提的和已有台账、近期建议比对；目前基线建档使用
@@ -312,7 +315,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **project_people**（冷启动 P5a）：`project / person_id（org_units 人员）/ role / side / duty / influence / active / source / source_ref`，`(project, person_id, role)` 唯一。角色可选值是设置项 `project_person_roles`。
 
-**onboarding_marks**（冷启动 P5b）：`subject_kind(project|user) / subject / step / state / until / note / count / actor / created_at / updated_at`，主键 `(subject_kind, subject, step)`，时间列 UTC。人对清单项的处理（skipped | later | na）和 `~` 开头的系统记号；清单项完成与否每次查数据算，不存。
+**onboarding_marks**（冷启动 P5b）：`subject_kind(project|user) / subject / step / state / until / note / count / actor / created_at / updated_at`，主键 `(subject_kind, subject, step)`，时间列 UTC。人对清单项的处理（skipped | later | na）和 `~` 开头的系统记号（`~enrolled`、`~suspend`、`~paused` 和 `~degraded` 的时段、`~trial`、`~trust:能力`、`~handover:项目`；全局能力的 subject_kind 为 `system`）；清单项完成与否每次查数据算，不存。
 
 **assistant_questions**（冷启动 P5b）：`id（对外 Q 编号）/ subject_kind / subject / step / key / text / kind(choice|short|open) / options / reason / status(pending|asked|answered|skipped|expired) / asked_at / answered_at / answer(JSON：value、text、undo、pending) / answered_by / created_at`，时间列 UTC。同一对象同一 key 只有一道未答题（部分唯一索引）。
 
@@ -322,7 +325,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
 
-**user_chat_ids**：`open_id / chat_id`（联合唯一），用户与会话的多对多关系。每次收到消息自动写入，供 Web 管理后台统计每用户的会话数和消息数。
+**user_chat_ids**：`open_id / chat_id`（联合唯一）`/ chat_type`（p2p | group，旧行为空，下次收到消息时补上），用户与会话的多对多关系；`db.private_chat(open_id)` 取此人的私聊。每次收到消息自动写入，供 Web 管理后台统计每用户的会话数和消息数。
 
 `init_db()` 自动创建全部表和索引（幂等），含 facts/todos/conversations/processed_events 四个查询索引。
 
@@ -412,6 +415,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **启动清单与问答建档（冷启动 P5b）**：清单项用 `onboarding.step(...)` 声明，命令、卡片、后台、早报和对话提示都读 `onboarding.overview` / `status`。`onboarding.push` 每 2 分钟运行；新建项目经 `projects.on_created` 自动打开项目级设置 `onboarding_mode`，已有项目默认 off。模型输出不直接写表，唯一例外是人对助手所提问题的回答（`onboarding.answer`，按钮或工具 `answer_question`）：档案栏目、已有人员的干系人登记、本人别名直接写入并可撤销，其余仍进待审建议。说明见 `docs/项目自动化/冷启动.md`。
 
 **起草档案与基线建档（冷启动 P5c）**：形状固定，在 `bootstrap.py` 编排，不进对话工具循环。`bootstrap.run_next` 每 20 秒执行排队的一步并发卡，`bootstrap.tick` 每 5 分钟自动开始、推进在收件箱里处理完的、结束降级。读正文前必须先由 PM 确认资料清单；起草和基线的结果都是待审建议，表单卡只是把同一批放在一起确认（`candidates.review(amend=)` 按改后的值校验）。新建项目自动打开 `absorb_requires_profile`，`absorb.register_guard` 在档案和基线没做完前挡住每日自动吸收，不挡 `/absorb run`；已有项目默认不受影响。
+
+**交接、试用期与信任建议（冷启动 P5d）**：`handover.execute` 在一个事务里改成员、资料作者和定时任务；简报全部取自台账现状，不调模型。资料作者按份记在 `source_items.author`，吸收提示把作者不同的资料单独标出，交接后旧资料里的「我」仍是原 PM。`trial.py` 按审过的条数结束试用期，`trust.py` 管之后的放手和收回；都只发建议卡，改设置要人点。各模块的定时卡片用 `onboarding.register_planner` 登记，由 `onboarding.push` 统一发；卡片按钮按前缀登记在 `main._CARD_MODULES`。说明见 `docs/项目自动化/冷启动.md`「P5d 已完成的内容」。
 
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 
@@ -532,9 +537,14 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /onboarding [项目]                         上手清单、项目启动清单和待答问题
 /onboarding ask [项目]                     现在发一张问答卡
 /onboarding draft 项目                     读几份资料起草档案和台账基线（P5c，逐步确认）；找不到卡片时重发
+/onboarding trial 项目                     资料吸收的试用期进展，调出小结卡（P5d）
 /onboarding skip|na|restore 项目 清单项      跳过、标为不适用、撤销标记
 /onboarding later 项目 清单项 [天数]         过几天再问（默认 7 天）
 /onboarding suspend 项目 日期或天数          挂起；/onboarding resume 项目 恢复
+
+# 项目交接（冷启动 P5d，私聊）
+/handover 项目                             交接简报
+/handover 项目 新PM [原PM]                 出交接确认卡；PM 只能交自己负责的项目，管理员可替别人交接
 
 # 收件箱：待审建议（私聊）
 /inbox             打开收件箱：本人可审项目的待审建议（待审建议卡）
@@ -689,6 +699,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 21 | 资料吸收确认（温故知新 2b） | `build_absorb_card(project, status, body, run_id=, actionable=)`，内容由 `absorb.card(run)` 生成 | 每天扫描后发项目 PM 和管理员（`absorb_mode=confirm`），或 `/absorb run`；列改动的资料、待读字数、预计调用次数、今日余量和台账缺口；按钮 `absorb_start` / `absorb_decline` 只带 `run` 编号；完成后原地更新为结果 |
 | 22 | 项目启动（冷启动 P5b） | `build_onboarding_card(title, body, questions=, buttons=, color=)`，文字由 `onboarding.py` 生成 | 启动卡、问答卡、停滞卡、欢迎卡、周小结等共用；每题带选项和「跳过」，已答的带「撤销」，点击后按当前状态重画 |
 | 23 | 起草与基线（冷启动 P5c） | `build_form_card(...)`，内容由 `bootstrap_cards.build(run, viewer)` 生成 | 选资料、档案草稿、补挑资料、基线清单、结果和出错共用；表单提交，超过飞书单卡上限时自动缩短出处说明 |
+| 24 | 交接、试用期、信任建议（冷启动 P5d） | 复用 `build_onboarding_card` | 交接确认卡、交接简报、交接通知、试用期小结、信任建议 |
 
 **卡片交互 action 汇总**：
 
@@ -712,6 +723,9 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `onboarding_answer` / `onboarding_skip` / `onboarding_undo` | `value` 带 `q`（题号）、`qs`（整张卡的题号）、`answer`。项目的题限该项目的 PM 和管理员，关于本人的题限本人；重复点击只生效一次 |
 | `onboarding_now` / `onboarding_suspend` | 停滞卡按钮，`value` 带 `project`、`days`；限该项目的 PM 和管理员 |
 | `bootstrap_pick` / `decline` / `draft` / `refresh` / `refresh_skip` / `baseline` / `retry` | 都带 `bootstrap_` 前缀，`value` 带 `run`，内容在 `form_value`。限该项目的 PM 和管理员；阶段对不上时只显示当前状态。基线只处理这张卡上列出过的条目（`shown`） |
+| `handover_go` / `handover_cancel` / `handover_read` | `value` 带 `project`、`to`、`from`、`keep`、`at`。前两个限原 PM 和管理员，一天内有效，重复点击只生效一次；「看过了」限收到简报的人 |
+| `trial_auto` / `trial_keep` / `trial_again` / `trial_now` | 试用期小结卡，`value` 带 `project`；限该项目的 PM 和管理员 |
+| `trust_accept` / `trust_keep` | 信任建议卡，`value` 带 `key`、`project`、`from`、`to`；项目的设置限该项目的 PM 和管理员，全局的只限管理员；设置已改过时不再生效 |
 | `bootstrap_degrade` | 停滞卡上的「先开始吸收资料」，`value` 带 `project` |
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
@@ -815,7 +829,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口（v1.9.8）、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
-- [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档（P5a 到 P5c 在分支 `claude/coldstart` 本地提交，未发布；P5c 待用真实模型跑 `python -m evals.coldstart` 验收）→ P5d 新 PM、交接与试用期 → P5e 已有项目接入（默认 off / shadow）
+- [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档→ P5d 新 PM、交接与试用期（P5a 到 P5d 在分支 `claude/coldstart` 本地提交，未发布；P5c 待用真实模型跑 `python -m evals.coldstart` 验收，P5d 的首周采纳率待真实项目验收）→ P5e 已有项目接入（默认 off / shadow）
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`

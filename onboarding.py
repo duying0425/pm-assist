@@ -111,6 +111,52 @@ def workdays_between(start: date, end: date) -> int:
     return sum((start + timedelta(days=n)).weekday() < 5 for n in range(1, (end - start).days + 1))
 
 
+# ── 时段：挂起、降级启动这类「从什么时候到什么时候」存在一条标记的 note 里，「开始/结束」（UTC）用分号隔开，
+#    最后一段没有结束就是还在进行。试用期按它们扣掉不该算的时间和样本。──────────
+
+PAUSED = "~paused"      # 项目挂起过的时段（~suspend 只管现在是不是挂起，恢复就删）
+Span = tuple[datetime, datetime | None]
+
+
+def spans(project: str, step_key: str) -> list[Span]:
+    mark = db.get_onboarding_mark("project", project, step_key)
+    parts = [part.partition("/") for part in (mark["note"] if mark else "").split(";") if part]
+    return [(_parse(start), _parse(end) if end else None) for start, _, end in parts]
+
+
+def open_span(project: str, step_key: str, now: datetime, actor: str = "") -> None:
+    """记下一段开始（标记 state=on）；上一段还没结束时不重复记。"""
+    known = spans(project, step_key)
+    if not known or known[-1][1]:
+        mark = db.get_onboarding_mark("project", project, step_key)
+        db.set_onboarding_mark("project", project, step_key, actor=actor, at=_stamp(now),
+                               note=(f"{mark['note']};" if mark else "") + f"{_stamp(now)}/")
+
+
+def close_span(project: str, step_key: str, now: datetime) -> None:
+    """记下这一段结束（标记 state=ended）；没有进行中的时什么也不做。"""
+    known = spans(project, step_key)
+    if known and not known[-1][1]:
+        mark = db.get_onboarding_mark("project", project, step_key)
+        db.set_onboarding_mark("project", project, step_key, "ended", actor=mark["actor"], at=_stamp(now),
+                               note=mark["note"] + _stamp(now))
+
+
+def within(moment: datetime, periods: Sequence[Span]) -> bool:
+    return any(start <= moment and (end is None or moment < end) for start, end in periods)
+
+
+def time_outside(start: datetime, end: datetime, periods: Sequence[Span]) -> timedelta:
+    """start 到 end 之间不落在这些时段里的时间；时段重叠的只扣一次。"""
+    left, at = timedelta(), start
+    for begun, over in sorted(periods, key=lambda span: span[0]):
+        if begun >= end:
+            break
+        left += max(begun - at, timedelta())
+        at = max(at, min(over or end, end))
+    return left + max(end - at, timedelta())
+
+
 # ── 清单项声明 ──────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -157,22 +203,23 @@ class Step:
     roles: tuple[str, ...] = ()                    # 用户清单项只对这些角色生效；空 = 全部
     ask_weight: float = 0                          # 问题排序用的权重，默认同 weight
     review: bool = False                           # 复核已有内容的项：项目已就绪后只主动问这一类
+    when: Callable[[str], bool] | None = None      # 只在此条件成立时才列这一项（如「接手过已有项目」）；None = 总是
 
 
 _STEPS: dict[str, Step] = {}
 _UNDO: dict[str, Callable[[str, dict, str], None]] = {}
-_STAGES: list[tuple[str, Callable[[str, dict], bool]]] = []
+_STAGES: list[tuple[str, Callable[[str, dict], bool], Callable[[str, datetime], str] | None]] = []
 
 
 def step(key: str, *, subject: str, label: str, weight: int, check, hint, questions=None, answer=None,
-         after=(), templates=(), roles=(), ask_weight: float = 0, review: bool = False) -> Step:
+         after=(), templates=(), roles=(), ask_weight: float = 0, review: bool = False, when=None) -> Step:
     """登记一个清单项；声明有误或同键不同义在导入时报错。"""
     if subject not in ("project", "user") or weight < 0:
         raise ValueError(f"onboarding step {key}: bad subject or weight")
     if bool(questions) != bool(answer):
         raise ValueError(f"onboarding step {key}: questions and answer go together")
     item = Step(key, subject, label, weight, check, hint, questions, answer, tuple(after), tuple(templates),
-                tuple(roles), ask_weight or weight, review)
+                tuple(roles), ask_weight or weight, review, when)
     existing = _STEPS.get(key)
     if existing and (existing.subject, existing.label) != (subject, label):
         raise ValueError(f"onboarding step {key} is already declared differently")
@@ -188,9 +235,11 @@ def undo_handler(kind: str):
     return register
 
 
-def stage_def(name: str, done: Callable[[str, dict], bool]) -> None:
-    """登记一个启动阶段，按登记顺序判断；done(项目名, {清单项键: status 行})。P5c、P5d 在这里接着登记。"""
-    _STAGES.append((name, done))
+def stage_def(name: str, done: Callable[[str, dict], bool],
+              detail: Callable[[str, datetime], str] | None = None) -> None:
+    """登记一个启动阶段，按登记顺序判断；done(项目名, {清单项键: status 行})，
+    detail(项目名, 现在) 给出处在这一阶段时的一句进展（如「已审 12/20 条」）。"""
+    _STAGES.append((name, done, detail))
 
 
 def _template(project: str) -> str:
@@ -203,10 +252,12 @@ def steps(kind: str, subject: str) -> list[Step]:
     if kind == "user":
         role = (db.get_user(subject) or {}).get("role")
         return [item for item in _STEPS.values()
-                if item.subject == "user" and (not item.roles or role in item.roles)]
+                if item.subject == "user" and (not item.roles or role in item.roles)
+                and (not item.when or item.when(subject))]
     template = _template(subject)
     return [item for item in _STEPS.values()
-            if item.subject == "project" and (not item.templates or template in item.templates)]
+            if item.subject == "project" and (not item.templates or template in item.templates)
+            and (not item.when or item.when(subject))]
 
 
 # ── 状态、就绪度 ─────────────────────────────────────────────
@@ -274,29 +325,36 @@ def overview(project: str, *, now: datetime | None = None) -> dict:
     until, last = suspended(project, now=now), last_progress(project)
     ready = percent >= READY_PERCENT.get()
     by_key = {row["key"]: row for row in rows}
-    unfinished = next((name for name, done in _STAGES if not done(project, by_key)), None)
+    unfinished, detail = next(((name, detail) for name, done, detail in _STAGES if not done(project, by_key)),
+                              (None, None))
     idle = workdays_between(_day(last), _day(now)) if last else 0
     stalled = enrolled(project) and not until and not ready and idle >= STALL_DAYS.get(project=project)
     return {"project": project, "enrolled": enrolled(project), "steps": rows, "readiness": percent, "ready": ready,
-            "stage": "挂起" if until else unfinished or ("已就绪" if ready else "补全中"), "suspended_until": until,
+            "stage": "挂起" if until else unfinished or ("已转正" if ready else "补全中"),
+            "stage_detail": detail(project, now) if detail and not until else "", "suspended_until": until,
             "last_progress": _day(last).isoformat() if last else "", "idle_workdays": idle, "stalled": stalled}
 
 
-def suspend(project: str, until: date, actor: str) -> str:
-    if until < _day(_now()):
+def suspend(project: str, until: date, actor: str, *, now: datetime | None = None) -> str:
+    now = _now(now)
+    if until < _day(now):
         raise ValueError("挂起的截止日期已经过了。")
     end = datetime.combine(until, time.max, tzinfo=db.SHANGHAI)
-    db.set_onboarding_mark("project", project, "~suspend", until=_stamp(end), actor=actor)
+    db.set_onboarding_mark("project", project, "~suspend", until=_stamp(end), actor=actor, at=_stamp(now))
+    open_span(project, PAUSED, now, actor)
     return f"「{project}」的启动清单已挂起到 {until.isoformat()}，期间不发问题和提醒；有推进或到期时自动恢复。"
 
 
 def resume(project: str, *, now: datetime | None = None) -> str:
     """结束挂起（人工、到期或又有推进）：停滞从现在重新计时。"""
-    if not db.delete_onboarding_mark("project", project, "~suspend"):
+    now, paused = _now(now), db.get_onboarding_mark("project", project, "~suspend")
+    if not paused:
         return f"「{project}」没有挂起。"
+    db.delete_onboarding_mark("project", project, "~suspend")
+    close_span(project, PAUSED, min(now, _parse(paused["until"])))
     begun = db.get_onboarding_mark("project", project, "~enrolled") or {"actor": ""}
-    db.set_onboarding_mark("project", project, "~enrolled", actor=begun["actor"], at=_stamp(_now(now)))
-    _moving_again(project, _now(now))
+    db.set_onboarding_mark("project", project, "~enrolled", actor=begun["actor"], at=_stamp(now))
+    _moving_again(project, now)
     return f"「{project}」的启动清单已恢复。"
 
 
@@ -500,20 +558,44 @@ def on_project_created(record: dict) -> None:
     db.set_onboarding_mark("project", record["name"], "~enrolled", actor=creator)
 
 
+_ACTIVATED: list[Callable[[str], None]] = []
+
+
+def on_activated(hook: Callable[[str], None]) -> Callable[[str], None]:
+    """登记「新用户已激活」钩子，参数是 open_id；角色和项目这时已经写好。可当装饰器用。"""
+    _ACTIVATED.append(hook)
+    return hook
+
+
 def on_user_activated(open_id: str) -> None:
     """新用户激活；重复激活不重来。"""
-    if not db.get_onboarding_mark("user", open_id, "~enrolled"):
-        db.set_onboarding_mark("user", open_id, "~enrolled")
+    if db.get_onboarding_mark("user", open_id, "~enrolled"):
+        return
+    db.set_onboarding_mark("user", open_id, "~enrolled")
+    for hook in _ACTIVATED:
+        try:
+            hook(open_id)
+        except Exception:
+            log.exception("user activated hook failed open_id=%s hook=%s", open_id, hook.__name__)
 
 
 # ── 定时推送 ────────────────────────────────────────────────
 
 @dataclass(frozen=True)
 class Delivery:
-    kind: str                    # 统计用：start | questions | stall | welcome | work_root | nudge | weekly
+    kind: str                    # 统计用：start | questions | stall | welcome | work_root | nudge | weekly | …
     recipients: list[str]
     card: dict
     record: Callable[[], None]   # 发完记一笔。个别人发送失败只记日志、不重发，缺的可用 /onboarding 再看
+
+
+Planner = Callable[[str, datetime], list[Delivery]]
+_PLANNERS: list[tuple[Callable[[], list[str]], Planner]] = []
+
+
+def register_planner(subjects: Callable[[], list[str]], plan: Planner) -> None:
+    """登记一类定时卡片：每次推送对 subjects() 里的每个对象调 plan(对象, 现在)，发出它返回的卡。按登记顺序发。"""
+    _PLANNERS.append((subjects, plan))
 
 
 async def push(now: datetime | None = None) -> dict[str, int]:
@@ -546,11 +628,18 @@ def _end_suspensions(now: datetime) -> None:
             resume(row["subject"], now=now)
 
 
-def _targets() -> list[tuple[Callable[[str, datetime], list[Delivery]], str]]:
-    started = [(_plan_project, row["name"]) for row in db.list_projects(active_only=True) if enrolled(row["name"])]
-    people = [(_plan_user, row["subject"]) for row in db.list_onboarding_marks("user", step="~enrolled")
-              if access.is_active_user(db.get_user(row["subject"]))]
-    return people + started   # 新 PM 先看到欢迎卡，再看到项目的启动卡
+def _targets() -> list[tuple[Planner, str]]:
+    return [(plan, subject) for subjects, plan in _PLANNERS for subject in subjects()]
+
+
+def started() -> list[str]:
+    """正在走启动流程的项目。"""
+    return [row["name"] for row in db.list_projects(active_only=True) if enrolled(row["name"])]
+
+
+def _newcomers() -> list[str]:
+    return [row["subject"] for row in db.list_onboarding_marks("user", step="~enrolled")
+            if access.is_active_user(db.get_user(row["subject"]))]
 
 
 def leads(project: str) -> list[str]:
@@ -654,6 +743,10 @@ def _plan_user(open_id: str, now: datetime) -> list[Delivery]:
     return plan
 
 
+register_planner(_newcomers, _plan_user)     # 新 PM 先看到欢迎卡，再看到项目的启动卡
+register_planner(started, _plan_project)
+
+
 def _own_started(user: dict) -> list[str]:
     return [name for name in access.projects_of(user) if enrolled(name) and access.can_manage_project(user, name)]
 
@@ -691,9 +784,13 @@ def _button(text: str, value: dict, style: str = "default") -> dict:
     return {"tag": "button", "type": style, "text": {"tag": "plain_text", "content": text}, "value": value}
 
 
+def _stage(view: dict) -> str:
+    return view["stage"] + (f"：{view['stage_detail']}" if view["stage_detail"] else "")
+
+
 def start_card(view: dict) -> dict:
     return _build(f"🚀 项目启动 · {view['project']}", [
-        f"**就绪度 {view['readiness']}% · {view['stage']}**", *_checklist(view["steps"]), "",
+        f"**就绪度 {view['readiness']}% · {_stage(view)}**", *_checklist(view["steps"]), "",
         "**三件下一步**", *_next_steps(view["steps"]), "",
         "下面是建档问题，每题都可以跳过，也可以在私聊里直接回答。"])
 
@@ -774,7 +871,7 @@ def weekly_card(user: dict, activity: dict) -> dict:
     for name in _own_started(user):
         view = overview(name)
         missing = "、".join(row["label"] for row in gaps(view["steps"])[:3])
-        lines.append(f"- 「{name}」启动清单：{view['readiness']}%（{view['stage']}）" + (f"，还缺{missing}" if missing else ""))
+        lines.append(f"- 「{name}」启动清单：{view['readiness']}%（{_stage(view)}）" + (f"，还缺{missing}" if missing else ""))
     return _build("📊 启动周小结", [*lines, "", f"最近 7 天：对话 {activity['turns']} 轮，上传纪要 {activity['uploads']} 份，"
                                            f"审了 {activity['reviews']} 条建议。"])
 
@@ -827,7 +924,7 @@ def report_section(project: str | None, today: date | None = None) -> str:
     if view["ready"] or view["suspended_until"]:
         return ""
     missing = "、".join(row["label"] for row in gaps(view["steps"])[:3])
-    return f"🚀 启动清单 {view['readiness']}%（{view['stage']}）：还缺{missing} · 私聊发 /onboarding {project} 查看"
+    return f"🚀 启动清单 {view['readiness']}%（{_stage(view)}）：还缺{missing} · 私聊发 /onboarding {project} 查看"
 
 
 def prompt_section(user: dict, project: str | None, chat_type: str) -> str:
@@ -856,6 +953,7 @@ HELP = (
     "- `/onboarding [项目]` 你的上手清单；项目的 PM 和管理员另看项目启动清单和待答问题\n"
     "- `/onboarding ask [项目]` 现在发一张问答卡；不写项目时问关于你的和当前项目的\n"
     "- `/onboarding draft 项目` 读几份资料起草项目档案和台账基线；读之前先给你看清单，写入前都要你确认\n"
+    "- `/onboarding trial 项目` 看资料吸收的试用期到哪了，调出试用期小结\n"
     "- `/onboarding skip 项目 清单项` 跳过一项\n"
     "- `/onboarding na 项目 清单项` 标为不适用，如 `/onboarding na 项目 例会`\n"
     "- `/onboarding later 项目 清单项 [天数]` 过几天再问（默认 7 天）\n"
@@ -864,7 +962,7 @@ HELP = (
     "- `/onboarding resume 项目` 提前恢复\n\n"
     "直接回复待答问题也可以，如「Q12：张三」。新建的项目自动走启动流程，已有项目在后台「项目」页打开。"
 )
-SUBCOMMANDS = ("ask", "draft", "skip", "later", "na", "restore", "suspend", "resume")
+SUBCOMMANDS = ("ask", "draft", "trial", "skip", "later", "na", "restore", "suspend", "resume")
 _COMMAND_MARKS = {"skip": "skipped", "later": "later", "na": "na", "restore": "clear"}
 
 
@@ -885,6 +983,9 @@ def command(user: dict, text: str) -> dict | str:
         if action == "draft":
             import bootstrap
             return bootstrap.command(user, project)
+        if action == "trial":
+            import trial
+            return trial.command(project)
         if action == "suspend" and len(args) == 2:
             until = (_day(_now()) + timedelta(days=int(args[1])) if args[1].isdecimal() and len(args[1]) <= 3
                      else workspace.parse_day(args[1], "日期"))
@@ -915,7 +1016,7 @@ def _show(user: dict, project: str) -> str:
                                 *_checklist(rows)]
     for name in [project] if project else _own_started(user):
         view = overview(name)
-        lines += ["", f"**「{name}」启动清单 {view['readiness']}%（{view['stage']}）**", *_checklist(view["steps"])]
+        lines += ["", f"**「{name}」启动清单 {view['readiness']}%（{_stage(view)}）**", *_checklist(view["steps"])]
         if view["suspended_until"]:
             lines.append(f"挂起到 {view['suspended_until']}，`/onboarding resume {name}` 提前恢复")
         elif view["stalled"]:
@@ -939,7 +1040,7 @@ def admin_view(project: str) -> dict:
 
 def started_projects() -> list[dict]:
     """管理员看的全部启动中项目，停滞的在前。"""
-    views = [overview(row["name"]) for row in db.list_projects(active_only=True) if enrolled(row["name"])]
+    views = [overview(name) for name in started()]
     return [{key: view[key] for key in ("project", "stage", "readiness", "last_progress", "idle_workdays", "stalled")}
             for view in sorted(views, key=lambda view: (not view["stalled"], view["readiness"]))]
 

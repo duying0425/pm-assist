@@ -288,7 +288,7 @@ def handle_card(value: dict, actor: str) -> dict:
     remaining = None
     if value.get("inbox"):
         user = db.get_user(actor) if actor else None
-        remaining = sum(1 for c in _reviewable(user) if c["id"] not in set(shown) and not _stale(c))
+        remaining = sum(1 for c in reviewable(user) if c["id"] not in set(shown) and not _stale(c))
     card = feishu.build_candidates_card(db.get_candidates(shown), remaining=remaining)
     return {"toast": toast, "card": {"type": "raw", "data": card}}
 
@@ -412,21 +412,22 @@ def expire(now: datetime | None = None) -> int:
     return count
 
 
-def _reviewable(user: dict | None) -> list[dict]:
+def reviewable(user: dict | None, project: str | None = None) -> list[dict]:
     """Pending changes this user may act on: their projects' changes, and for admins the organization
     changes from every project."""
     rows = {c["id"]: c for c in db.list_candidates(projects=access.review_projects(user))}
     if access.is_active_admin(user):
         rows.update({c["id"]: c for c in db.list_candidates() if access.needs_admin(c["target_type"], c["payload"])})
     return [c for _, c in sorted(rows.items())
-            if access.can_review(user, c["project"], c["target_type"], c["payload"])]
+            if (project is None or c["project"] == project)
+            and access.can_review(user, c["project"], c["target_type"], c["payload"])]
 
 
 def inbox_card(user: dict | None, *, exclude: list[int] | None = None) -> dict | None:
     """The user's reviewable pending changes, first page; None when there are none."""
     import feishu
 
-    pending = [c for c in _reviewable(user) if c["id"] not in set(exclude or ()) and not _stale(c)]
+    pending = [c for c in reviewable(user) if c["id"] not in set(exclude or ()) and not _stale(c)]
     if not pending:
         return None
     return feishu.build_candidates_card(pending[:PAGE], remaining=len(pending) - PAGE)
@@ -442,7 +443,7 @@ def command(user: dict, text: str) -> dict | str:
     if text.split()[1:2] == ["all"]:
         since = _stamp(_now() - timedelta(days=7))
         done = db.list_candidates(projects=projects, status=None, reviewed_since=since)
-        lines = [f"收件箱：待审建议 {len(_reviewable(user))} 条。最近 7 天处理 {len(done)} 条："]
+        lines = [f"收件箱：待审建议 {len(reviewable(user))} 条。最近 7 天处理 {len(done)} 条："]
         for c in done[-20:]:
             title = c["payload"].get("title") or c["payload"].get("entity_title") or c["payload"].get("name") or ""
             target = (f"（#{'T' if c['target_type'] == 'todo' else ''}{c['target_id']}）"

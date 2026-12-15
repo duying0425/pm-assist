@@ -880,6 +880,11 @@ def _suggestion_group(item: dict) -> str:
     return "other_fact"
 
 
+def suggestion_group_label(item: dict) -> str:
+    """一条建议在审核卡上属于哪一组，不带图标；统计和小结用。"""
+    return dict(_SUGGESTION_SECTIONS)[_suggestion_group(item)].partition(" ")[2]
+
+
 def _suggestion_row_text(item: dict) -> str:
     kind = item.get("kind", "")
     status = item.get("status", "pending")

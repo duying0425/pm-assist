@@ -901,7 +901,7 @@ function renderOnboarding(){
     document.getElementById('ob-actions').innerHTML='';
     return;
   }
-  const meta=[bdg(v.stage,'#e0e7ff','#3730a3'), obBar(v.readiness), `<span>${v.readiness}%（达到 ${v.ready_percent}% 算就绪）</span>`];
+  const meta=[bdg(v.stage+(v.stage_detail?'：'+v.stage_detail:''),'#e0e7ff','#3730a3'), obBar(v.readiness), `<span>${v.readiness}%（达到 ${v.ready_percent}% 算就绪）</span>`];
   if(v.last_progress) meta.push(`<span>最近推进 ${esc(v.last_progress)}</span>`);
   if(v.stalled) meta.push(bdg(`已 ${v.idle_workdays} 个工作日没有推进`,'#fee2e2','#991b1b'));
   if(v.suspended_until) meta.push(bdg(`挂起到 ${v.suspended_until}`,'#fef3c7','#92400e'));

@@ -40,6 +40,8 @@ EXPECTED = {
     "onboarding_summary_weeks",
     "absorb_min_importance", "reconcile_same", "reconcile_near", "absorb_requires_profile", "bootstrap_max_docs",
     "bootstrap_doc_chars", "bootstrap_daily_calls", "bootstrap_min_importance", "bootstrap_refresh_days",
+    "trial_min_samples", "trial_min_days", "trial_max_weeks", "trust_up_percent", "trust_down_percent",
+    "trust_rest_days", "trust_routing_samples",
 }
 
 

@@ -590,7 +590,7 @@ def _require_profile(record: dict) -> None:
 
 # ── 降级启动：档案没齐，先开始吸收 ─────────────────────────────────────
 
-DEGRADED = "~degraded"     # 记号：state on 进行中 | ended 已结束；note 是各段「开始/结束」（UTC，分号隔开），P5d 分开算采纳率
+DEGRADED = "~degraded"     # 记号：state on 进行中 | ended 已结束；各段时间见 onboarding.spans，试用期不算这些时间和样本
 
 
 def degraded(project: str) -> bool:
@@ -607,12 +607,10 @@ def degrade(project: str, actor: str, now: datetime | None = None) -> str:
     """不等档案，先按重要性下限开始吸收；档案补齐后由 _restore 恢复。"""
     if not can_degrade(project):
         raise ValueError("资料吸收现在没有被挡着，不用这样开始。")
-    stamp, mode = _stamp(now or _now()), absorb.MODE.get(project=project)
-    mark = db.get_onboarding_mark("project", project, DEGRADED)
+    mode = absorb.MODE.get(project=project)
     settings.update(REQUIRES_PROFILE.key, False, actor, project=project)
     settings.update(absorb.MIN_IMPORTANCE.key, MIN_IMPORTANCE.get(), actor, project=project)
-    db.set_onboarding_mark("project", project, DEGRADED, actor=actor, at=stamp,
-                           note=(f"{mark['note']};" if mark else "") + f"{stamp}/")
+    onboarding.open_span(project, DEGRADED, now or _now(), actor)
     if mode != "off":
         absorb.request(project, queued=mode == "auto", now=now)   # 不等第二天早上
     return (f"「{project}」先开始吸收资料：只提重要性 {MIN_IMPORTANCE.get()} 分以上的"
@@ -621,13 +619,11 @@ def degrade(project: str, actor: str, now: datetime | None = None) -> str:
 
 def _restore(project: str, now: datetime) -> None:
     """降级中的项目档案补齐了：取消重要性下限，重新要求档案和基线。"""
-    mark = db.get_onboarding_mark("project", project, DEGRADED)
-    if not mark or mark["state"] != "on" or _core_missing(project):
+    if not degraded(project) or _core_missing(project):
         return
     settings.reset(absorb.MIN_IMPORTANCE.key, "", project=project)
     settings.update(REQUIRES_PROFILE.key, True, "", project=project)
-    db.set_onboarding_mark("project", project, DEGRADED, "ended", note=mark["note"] + _stamp(now),
-                           actor=mark["actor"], at=_stamp(now))
+    onboarding.close_span(project, DEGRADED, now)
     log.info("degraded absorption ended project=%s", project)
 
 
