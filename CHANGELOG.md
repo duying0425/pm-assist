@@ -1,5 +1,12 @@
 # pm-assist 变更历史
 
+## Hub OAuth 登录 — MCP 客户端用飞书账号登录（2026-12-15）
+
+部署：2026-12-15 17:56 在 NAS 切换，只重启 Hub 和重载网关，business 未动，版本号不变。Hub 镜像 `pm-assist:hub-d354eea`，发布目录 `releases/hub-oauth-d354eea`，切换前备份 `backups/20261215T095538Z-pre-hub-oauth-u34n32qt`。发布检查 95 项 Hub 测试在 Linux 通过；上线后三个接入应用的登录跳转、OAuth 元数据、公钥、chatlog MCP 的 401 指引均从公网核对。真实飞书登录和 claude.ai 接入待用户验证。
+
+- Hub 兼做 OAuth 2.1 授权服务器，claude.ai、Claude Code 等用飞书账号登录，拿一小时有效的令牌访问 `https://pm.tmhcorps.cn/chatlog/mcp`。说明见 `HUB_API.md`「OAuth 2.1 授权服务器」。
+- 第一次切换（17:50）自动回退：claude.ai 对 NAS 返回「本地区不可用」，Hub 取不到 Claude 的客户端元数据文档。改为在配置里预先登记 Claude 的两个客户端，并把这项检查提前到切换之前。
+
 ## v1.10.0 — 按参会人分拣：项目人员画像，默认只记录
 
 部署：2026-12-15 12:32 在 NAS 切换，镜像 `pm-assist:1.10.0-9a1c009`，发布目录 `releases/people-routing-9a1c009`，上一版 `1.9.8-93ed8ce`，一并带上表结构比对补丁（`909e691`）。发布检查 317 项测试在 Linux 通过；线上库副本迁移后表结构无缺失，43 项设置无无效值，21 场会议按只记录模式重新分拣（20 场有参会人打分，没有一场按参会人归入，最慢 22 毫秒）。上线后 `live.py`（含线上库表结构比对和一次不登记的分拣试运行）、公网 `/api/ingest` 和未登录的后台接口（401）均通过，切换前备份 `backups/20261215T043051Z-pre-people-routing-zuemwyje`。飞书现场效果待验证。

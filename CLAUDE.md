@@ -15,7 +15,9 @@
 业务运行在 NAS（Synology DS220+）的 Docker 中，2026-11-28 从阿里云迁入。
 - SSH：`ssh nas-cf`（经 Cloudflare Access，本地 `~/.ssh/config` 已配置；局域网的 `nas` 会在握手时被断开），用户 `duyingfang`，可直接用 `/usr/local/bin/docker`、`docker-compose`，无需 sudo
 - 部署目录：`/volume2/docker/pm-assist`
-  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，其余转 business）。容器只读、非 root（`1027:100`）
+  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business）。容器只读、非 root（`1027:100`）
+  - Hub 单独发布：镜像 `pm-assist:hub-d354eea`，代码由 `./app` 只读挂载（business 只用其中的 `.env`），状态在 `hub/`。部署与回退见 `HUB_API.md`「线上部署」
+  - chatlog-mcp（chatlogger 归档的只读 MCP 服务）：目录 `/volume2/docker/chatlog-mcp`，代码和说明在 chatlogger 仓库 `AGENTS.md`；它接在 `pm-assist-local` 网络上，删这个网络前要先停它
   - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、ADMIN_REDIRECT_URI 等
   - `business/`：业务的 `/state`（工作目录），含 `pm_assist.db`、每日备份 `backups/`、收件原件 `intake/`
   - `releases/<名称>-<提交>/`：每次发布的目录，含 `Dockerfile`、`app/`（相对上一镜像变化的文件）、`tests/`、`ship.py`、`live.py`、`check.log`、`switch.log`

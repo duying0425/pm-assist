@@ -155,7 +155,7 @@ Hub 兼做 OAuth 2.1 授权服务器：claude.ai 自定义连接器、Claude Cod
 
 1. **预登记**：`oauth.clients`。
 2. **动态注册**：回调地址须是 http 回环，或 https 且主机在 `oauth.redirect_hosts`。
-3. **客户端元数据文档**：`client_id` 本身是 https 地址，Hub 现取该文档。只访问 `oauth.trusted_client_hosts` 里的主机，不跟随重定向，总时长 5 秒、最大 10 KB，成功结果缓存 1 小时。claude.ai 和 Claude Code 走这一种（2026-12-15 实测可取到两份文档），所以 Hub 要能访问 `https://claude.ai`。
+3. **客户端元数据文档**：`client_id` 本身是 https 地址，Hub 现取该文档。只访问 `oauth.trusted_client_hosts` 里的主机，不跟随重定向，总时长 5 秒、最大 10 KB，成功结果缓存 1 小时。claude.ai 和 Claude Code 用的就是这种 `client_id`，但线上的 NAS 取不到文档：2026-12-15 实测，claude.ai 对它返回 302 到「本地区不可用」。所以线上把这两份公开文档的内容预先登记在 `oauth.clients`，`trusted_client_hosts` 留空，不再现取。Claude 换回调地址或客户端编号时要手工改这里。
 
 回调地址必须与登记的逐字相同；回环地址忽略端口。核实回调地址之前出的错只显示页面，绝不跳转。
 
@@ -170,10 +170,12 @@ Hub 兼做 OAuth 2.1 授权服务器：claude.ai 自定义连接器、Claude Cod
 
 `python -m hub_oauth_keys rotate` 生成新钥匙并立即用它签名，旧公钥继续公布，已发的令牌照常有效，不用重启；`python -m hub_oauth_keys list` 查看。超过一个访问令牌有效期后可以删掉旧的 PEM 文件。
 
-### 部署时要做的事
+### 线上部署（2026-12-15 起）
 
-1. **镜像**：Hub 容器缺 `PyJWT` 和 `cryptography`（2026-12-15 查看线上容器），离线构建要带上它们及依赖的 wheel。
-2. **网关**：把 `/.well-known/oauth-authorization-server/hub` 转给 Hub，见 `deploy/nginx.conf`。
-3. **配置**：在 `hub_config.json` 加 `oauth` 段，格式见 `hub_config.json.example`。
-4. **存储**：`HUB_OAUTH_DB_PATH`（默认 `data/hub_oauth.sqlite3`）和 `HUB_OAUTH_KEY_DIR`（默认 `data/oauth_keys/`）放在可写的持久目录，并纳入备份。容器是只读的，要指到挂载的状态目录。钥匙丢了会自动生成新的，已发的访问令牌随即失效。
-5. 只需重启 Hub，业务进程不受影响。
+- **地址**：issuer `https://pm.tmhcorps.cn/hub`；受保护资源 `https://pm.tmhcorps.cn/chatlog/mcp`（chatlog-mcp）。
+- **镜像**：`pm-assist:hub-d354eea`，在原 Hub 镜像 `1.4.1-0a39c8c` 上只加 PyJWT、cryptography 及其依赖。Hub 的代码仍由 `./app` 只读挂载提供，改代码就是更新 `app/` 里的文件再重启 Hub。
+- **网关**：`nginx.conf` 把 `/.well-known/oauth-authorization-server/hub` 转给 Hub，把 `/chatlog/mcp` 和 `/.well-known/oauth-protected-resource/chatlog/mcp` 转给 `chatlog-mcp:5001`。它是单文件挂载，要原地改写，换成新文件容器里看不到。
+- **配置**：`app/hub_config.json` 的 `oauth` 段，改完即生效，不用重启。
+- **存储**：`hub/hub_oauth.sqlite3`（`HUB_OAUTH_DB_PATH`）和 `hub/oauth_keys/`（`HUB_OAUTH_KEY_DIR`）。每日备份没有包含 `hub/`；丢了的后果是所有人重新登录授权。
+- **发布与回退**：发布目录 `releases/hub-oauth-d354eea`，`ship.py check` 在隔离容器里测试，`ship.py switch` 备份后切换、失败自动恢复。手工回退：把 `backups/20261215T095538Z-pre-hub-oauth-u34n32qt/` 里的 `compose.yaml`、`nginx.conf`、`app/` 下的文件按原路径写回，重启 `hub`，再 `nginx -s reload`。
+- 只重启 Hub，业务进程不受影响。

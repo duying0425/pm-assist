@@ -38,8 +38,20 @@
       }
     ],
     "redirect_hosts": ["claude.ai", "claude.com"],
-    "trusted_client_hosts": ["claude.ai", "claude.com"],
-    "clients": [],
+    "trusted_client_hosts": [],
+    "clients": [
+      {
+        "_说明": "claude.ai 网页、桌面和手机版。服务器取不到 claude.ai 的客户端文档时，这样预先登记；能取到就删掉这两项，把 trusted_client_hosts 写成 claude.ai、claude.com",
+        "client_id": "https://claude.ai/oauth/mcp-oauth-client-metadata",
+        "client_name": "Claude",
+        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+      },
+      {
+        "client_id": "https://claude.ai/oauth/claude-code-client-metadata",
+        "client_name": "Claude Code",
+        "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback"]
+      }
+    ],
     "dcr": true,
     "access_token_ttl": 3600,
     "refresh_token_ttl_days": 30
