@@ -104,6 +104,34 @@ class MultiProjectTests(IntakeTestCase):
         calls = {next(iter(c.args[0])): [i["title"] for i in c.args[1]] for c in sent.await_args_list}
         self.assertEqual({"pm": ["a", "b"], "pm-b": ["b"]}, calls)
 
+    async def test_morning_report_goes_to_project_leads_not_to_admins_as_such(self):
+        async def run():
+            cards, items = AsyncMock(), AsyncMock()
+            with patch.object(main, "ADMIN_OPEN_IDS", {"admin"}), patch("config.NOTIFY_OPEN_IDS", {"watcher"}), \
+                    patch.object(main, "_build_and_save_review", AsyncMock(return_value="报告")), \
+                    patch.object(main, "_collect_review_suggestion_items",
+                                 lambda report, name: [{"kind": "merge_fact", "title": name}]), \
+                    patch.object(main.ai_client, "generate_project_status", AsyncMock(return_value="正常")), \
+                    patch.object(main, "_broadcast_suggestion_items", items), \
+                    patch.object(main.feishu, "send_reply_to_user", cards):
+                await main._morning_review_and_report()
+            sent = {}
+            for call in cards.await_args_list:
+                name = call.args[1]["header"]["title"]["content"].split()[-1].removesuffix("早报")
+                sent.setdefault(call.args[0], set()).add(name)
+            return sent, {next(iter(c.args[0])): {i["title"] for i in c.args[1]} for c in items.await_args_list}
+
+        every = {p["name"] for p in db.list_projects()}
+        db.update_user("admin", project="")
+        cards, items = await run()
+        self.assertEqual(every, cards["watcher"])
+        self.assertEqual({"719", "雅迪2"}, cards["pm"])
+        self.assertNotIn("admin", cards)
+        self.assertNotIn("admin", items)
+        db.update_user("admin", project="第三个")
+        cards, items = await run()
+        self.assertEqual(({"第三个"}, {"第三个"}), (cards["admin"], items["admin"]))
+
 
 def card_click(who, action, **value):
     return {"operator": {"open_id": who}, "action": {"value": {"action": action, **value}}}

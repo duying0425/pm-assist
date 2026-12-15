@@ -370,7 +370,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - `direct` 模式：从 `action_candidates` JSON 自动执行动作（close/archive/done/cancel），不发确认卡片
 - 合法动作：`(risk,close)` / `(fact,archive)` / `(todo,done)` / `(todo,cancel)`；不执行 delete、新增、正文改写
 - 管理员触发洗盘 → 遍历所有活跃项目逐一洗，各项目报告独立发送；PM 触发洗盘 → 仅洗自己绑定的项目（未绑定项目则报错）
-- 建议卡片：PM 只收自己项目的建议；管理员收所有项目建议合并为一张卡片
+- 建议卡片：手动洗盘时 PM 只收自己项目的建议，管理员收所有项目建议合并成的一张卡片；随早报发的只给负责该项目的人
 
 ## AI 上下文注入顺序（agent.build_system）
 
@@ -610,10 +610,10 @@ INGEST_KEYS=doubao:ou_上传人的open_id:高熵随机密钥
 INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 ```
 - `ADMIN_OPEN_IDS`：有权使用 `/admin` 命令；审批卡片发给所有管理员
-- `NOTIFY_OPEN_IDS`：只收日报，无管理权限
+- `NOTIFY_OPEN_IDS`：收全部项目的早报，无管理权限
 - `INGEST_KEYS`：统一收件密钥，格式 `渠道:上传人open_id:密钥`，多项逗号分隔。格式错误项启动时跳过并只记录位置，不打印密钥。密钥对应的上传人必须是 active 的 `pm` 或 `super_admin`。
 - `INTAKE_STORE_DIR` 是统一收件的托管原件目录，默认 `<仓库>/data/intake`。原件按 `<kind>/<YYYY-MM>/<来源编号>-<哈希前 8 位>.<扩展名>` 存放。托管来源保存相对路径，读取兼容已有绝对路径。
-- APScheduler 早报发送给 `ADMIN_OPEN_IDS | NOTIFY_OPEN_IDS` 全量
+- APScheduler 早报：每个项目一张，发给负责该项目的人（`main._lead_ids`，即 `access.project_staff`：项目的 PM 和自己加入了该项目的管理员）和 `NOTIFY_OPEN_IDS`；管理员不因为是管理员而收到（2026-12-15 定），随早报的洗盘建议卡也只给负责人
 - 手动 `/review run` 发送给 `.env ADMIN_OPEN_IDS` + 数据库中 active 的 `super_admin` 和 `pm`
 - 获取 open_id：让对方发一条消息，从 `logs/app.log` 找 `sender=ou_xxx`
 
@@ -668,7 +668,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 12 | 里程碑列表 | `build_milestone_list_card(rows)` | `/schedule list`；每条附带「详情」按钮 |
 | 13 | 里程碑详情 | `build_milestone_show_card(fact, open_todos)` | `/schedule show`；底部含「🔗 在后台编辑」链接 |
 | 14 | AI 澄清问题 | `build_clarify_card(question, opts, chat_id, sender_open_id)` | 解析到 `===CLARIFY===` 块 |
-| 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today)` | 定时09:00 / `/review run` / `/status run` |
+| 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today, extra=)` | 定时09:00 / `/review run` / `/status run` |
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
 | 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型或参会人分好，即 `routing.CORRECTABLE`，附 `move_hint` 改正命令；按参会人直接归入的首张回执就带，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
 | 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason, people=, total=, clues=)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目和忽略（模型判断不属于该项目或与工作无关的资料也转到这里）；上传人不可用时发全部管理员。列出参会人（未登记的注明，`routing.people_view`），`hint` / `on` 模式下另列「参会人线索」（如「719：2 人；本田：1 人」，管理员代为分拣时不给）；参与方单位有值才显示 |

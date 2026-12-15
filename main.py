@@ -383,6 +383,11 @@ def _get_project_pm_ids(project: str) -> set[str]:
     return {user["open_id"] for user in access.project_staff(project) if user["role"] == "pm" and user["open_id"]}
 
 
+def _lead_ids(project: str) -> set[str]:
+    """早报的收件人：负责这个项目的人，即它的 PM 和自己加入了它的管理员。只因为是管理员的不算。"""
+    return {user["open_id"] for user in access.project_staff(project) if user["open_id"]}
+
+
 def _pm_ids_by_project(projects: list[dict]) -> dict[str, set[str]]:
     return {p["name"]: ids for p in projects if (ids := _get_project_pm_ids(p["name"]))}
 
@@ -464,14 +469,14 @@ async def _send_review_items_to_pms(items_by_project: dict[str, list[dict]], pm_
 
 
 async def _morning_review_and_report():
-    """每天09:00：按项目逐一洗盘，每个项目发一张卡给 admin+NOTIFY+该项目PM。
-    PM 只收自己项目的卡和建议；管理员收每个项目的卡 + 合并建议卡片。
+    """每天09:00：按项目逐一洗盘，每个项目一张卡，发给负责该项目的人（_lead_ids）和 NOTIFY_OPEN_IDS。
+    洗盘建议卡只发给负责该项目的人。管理员不因为是管理员而收到。
     """
     from config import NOTIFY_OPEN_IDS
     try:
         effective_mode = _get_review_mode()
 
-        pm_by_project = _pm_ids_by_project(db.list_projects(active_only=True))
+        leads = {proj["name"]: _lead_ids(proj["name"]) for proj in db.list_projects(active_only=True)}
 
         # 按项目逐一生成状态汇报 + 洗盘，并保存
         status_by_project: dict[str, str | None] = {}   # AI 状态汇报文本
@@ -491,52 +496,28 @@ async def _morning_review_and_report():
             status_by_project[name] = status_text
 
         today = datetime.now().strftime("%m月%d日")
-        project_cards: dict[str | None, dict] = {}
-        project_cards[None] = feishu.build_morning_report_card("", None, None, today)
-        for _proj in db.list_projects(active_only=True):
-            _pname = _proj["name"]
-            project_cards[_pname] = feishu.build_morning_report_card(
-                _pname, status_by_project.get(_pname), review_by_project.get(_pname), today,
-                extra=onboarding.report_section(_pname)
-            )
-        base_recipients = ADMIN_OPEN_IDS | NOTIFY_OPEN_IDS
-        if not base_recipients:
-            log.warning("no recipients configured (ADMIN_OPEN_IDS and NOTIFY_OPEN_IDS both empty)")
-
-        # 每个项目发一张卡：base_recipients + 该项目 PM
-        pm_open_ids: set[str] = set()
-        project_count = 0
-        for proj_name, card in project_cards.items():
-            if proj_name is None:
-                continue  # 跳过兜底全量卡
-            recipients = base_recipients | pm_by_project.get(proj_name, set())
+        for name in status_by_project:
+            recipients = NOTIFY_OPEN_IDS | leads.get(name, set())
+            if not recipients:
+                log.warning("morning report for project %s has no recipients", name)
+                continue
+            card = feishu.build_morning_report_card(
+                name, status_by_project[name], review_by_project[name], today, extra=onboarding.report_section(name))
             for uid in recipients:
                 await feishu.send_reply_to_user(uid, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-                if uid not in base_recipients:
-                    pm_open_ids.add(uid)
-            project_count += 1
-
-        # 兜底：无活跃项目时发全量卡给 base_recipients
-        if project_count == 0:
-            for uid in base_recipients:
-                await feishu.send_reply_to_user(uid, project_cards[None], FEISHU_APP_ID, FEISHU_APP_SECRET)
-
-        log.info("morning report sent: %d projects, base=%d, pm_extra=%d",
-                 project_count, len(base_recipients), len(pm_open_ids))
+        # 兜底：没有在用项目时，给 NOTIFY 发一张空卡
+        if not status_by_project:
+            for uid in NOTIFY_OPEN_IDS:
+                await feishu.send_reply_to_user(uid, feishu.build_morning_report_card("", None, None, today),
+                                                FEISHU_APP_ID, FEISHU_APP_SECRET)
+        log.info("morning report sent: %d projects", len(status_by_project))
 
         if effective_mode != _REVIEW_MODE_DIRECT:
-            # PM 各收自己项目的建议卡片（负责多个项目的 PM 合并成一张）
+            # 各收自己项目的建议卡片（负责多个项目的人合并成一张）
             await _send_review_items_to_pms({
                 proj_name: _collect_review_suggestion_items(full_report, proj_name)
                 for proj_name, full_report in full_reports.items() if full_report
-            }, pm_by_project)
-            # 管理员收所有项目建议合并为一张卡片
-            all_items: list[dict] = []
-            for proj_name, full_report in full_reports.items():
-                if full_report:
-                    all_items.extend(_collect_review_suggestion_items(full_report, proj_name))
-            if all_items:
-                await _broadcast_suggestion_items(ADMIN_OPEN_IDS, all_items)
+            }, leads)
     except Exception:
         log.exception("morning review and report error")
 
