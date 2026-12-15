@@ -3,9 +3,13 @@ import json
 import time
 from dataclasses import asdict
 from datetime import date, timedelta
+from unittest.mock import AsyncMock, patch
 
 from support import db
 from intake_support import IntakeTestCase, meeting_doc
+from test_routing import _FakeClient, _Response, _text
+from evals import routing as replay
+import intake
 import meetings
 import people
 import roster
@@ -77,7 +81,7 @@ def doc(*names, title="周会", project_hint=None, start=None, token=None, actio
     return text.replace("participants: null\n", attendees(*names))
 
 
-class PeopleRoutingTests(IntakeTestCase):
+class PeopleCase(IntakeTestCase):
     """杜莹芳（pm）负责 719、本田、雅迪；other 是王五的项目，她无权归入。"""
 
     def setUp(self):
@@ -101,6 +105,8 @@ class PeopleRoutingTests(IntakeTestCase):
         meeting = db.get_meeting(int(report["item_id"][1:]))
         return report, meeting, meeting["routing_history"][-1].get("detail", {}).get("people")
 
+
+class PeopleRoutingTests(PeopleCase):
     def test_two_project_members_route_by_participants(self):
         report, meeting, detail = self.route(doc("刘一", "陈二", "杜莹芳"))
         self.assertEqual(("719", "participants"), (meeting["project"], meeting["routed_by"]))
@@ -205,3 +211,170 @@ class PeopleRoutingTests(IntakeTestCase):
         many, seconds = count("q2")
         self.assertEqual(few, many)
         self.assertLess(seconds, 0.5)
+
+
+LOW = {"project": "", "reason": "信息不足", "confidence": "low"}
+
+
+class ModelHintTests(PeopleCase):
+    """第 5 步：模型线索、待分拣卡、回执的改正命令（用例 14–16）。"""
+
+    async def sort(self, meeting_id, answer=LOW):
+        model = AsyncMock(return_value=answer)
+        await routing.sort_with_model("meeting", meeting_id, model_call=model)
+        return model.await_args.args[0]
+
+    async def test_model_gets_people_and_clues_in_hint_mode_only(self):
+        db.set_setting("routing_people_mode", "hint")
+        report, meeting, _ = self.route(doc("钱总监", "刘一", "外部甲", "S2"))
+        payload = await self.sort(meeting["id"])
+        item = payload["item"]
+        self.assertEqual([{"name": "钱总监", "role": "参会", "side": "", "known": "已登记"},
+                          {"name": "刘一", "role": "参会", "side": "", "known": "已登记"},
+                          {"name": "外部甲", "role": "参会", "side": "", "known": "未登记"}], item["people"])
+        self.assertEqual("719", item["people_hints"][0]["project"])
+        self.assertIn("刘一：项目成员", item["people_hints"][0]["evidence"])
+        self.assertLessEqual({hint["project"] for hint in item["people_hints"]}, {"719", "本田", "雅迪"})
+        text = json.dumps(payload, ensure_ascii=False)
+        for secret in ("liu", "qian", "open_id", "p:", "u:"):
+            self.assertNotIn(secret, text)
+        history = db.get_meeting(meeting["id"])["routing_history"][-1]
+        self.assertEqual(("model", "hint", item["people_hints"]), (
+            "model", history["detail"]["people"]["mode"], history["detail"]["people"]["hints"]))
+        for mode in ("off", "shadow"):
+            with self.subTest(mode=mode):
+                db.set_setting("routing_people_mode", mode)
+                _, meeting, _ = self.route(doc("钱总监", "刘一", token=f"plain-{mode}"))
+                payload = await self.sort(meeting["id"])
+                self.assertEqual({"title", "summary", "participant_orgs"}, set(payload["item"]))
+                self.assertNotIn("detail", db.get_meeting(meeting["id"])["routing_history"][-1])
+
+    async def test_model_input_is_capped(self):
+        db.set_setting("routing_people_mode", "hint")
+        long_name = "长" * 40
+        db.add_project("四号")
+        db.add_user_project("pm", "四号")
+        db.upsert_user("four", name="四号人", role="member", project="四号", status="active")
+        names = ["刘一", "孙七", "雅迪人", "四号人", long_name, *(f"外部{index}" for index in range(25))]
+        db.upsert_user("yadi", name="雅迪人", role="member", project="雅迪", status="active")
+        db.set_setting("routing_people_mode", "off")
+        self.route(doc(long_name, token="long-history", start=ago(2)), project="719")
+        db.set_setting("routing_people_mode", "hint")
+        _, meeting, _ = self.route(doc(*names, token="capped"))
+        item = (await self.sort(meeting["id"]))["item"]
+        self.assertEqual(20, len(item["people"]))
+        self.assertEqual("长" * 32, item["people"][4]["name"])
+        self.assertEqual(3, len(item["people_hints"]))
+        evidence = [line for hint in item["people_hints"] for line in hint["evidence"]]
+        self.assertIn("长" * 32 + "：近 180 天 1 场该项目会议", evidence)
+        self.assertLessEqual(max(len(hint["evidence"]) for hint in item["people_hints"]), 5)
+
+    async def test_system_prompt_names_the_clues_only_when_sent(self):
+        for mode, expected in (("hint", True), ("shadow", False)):
+            with self.subTest(mode=mode):
+                db.set_setting("routing_people_mode", mode)
+                _, meeting, _ = self.route(doc("刘一", "外部甲", token=f"prompt-{mode}"))
+                _FakeClient.calls = []
+                with patch("openai.AsyncOpenAI", lambda **kwargs: _FakeClient(_Response(json.dumps(LOW), "stop"))):
+                    await routing.sort_with_model("meeting", meeting["id"])
+                system = _FakeClient.calls[0]["messages"][0]["content"]
+                self.assertIn("不可信资料", system)
+                self.assertEqual(expected, routing._PEOPLE_PROMPT in system)
+
+    def test_dry_run_reports_participants(self):
+        report = self.ingest(doc("刘一", "陈二", token="dry"), dry_run=True)
+        self.assertEqual(("participants", "719"), (report["routing"]["routed_by"], report["project"]))
+        self.assertIsNone(db.get_meeting(1))  # a dry run stores nothing
+
+    async def test_receipt_of_a_participants_route_shows_the_correction(self):
+        report = self.receive(doc("刘一", "陈二", token="receipt"))
+        meeting_id = report.card["id"]
+        await intake.after_receive(report)
+        text = _text(self.receipt_send.await_args.args[1])
+        self.assertIn("参会人匹配：刘一（项目成员）、陈二（项目成员）指向 719", text)
+        self.assertIn(f"如需调整请用 /meeting move M{meeting_id} 项目名", text)
+        self.receipt_update.assert_not_called()
+        self.dm_send.assert_not_called()
+        named = self.receive(doc("刘一", "陈二", title="719 周会", token="by-name"))
+        await intake.after_receive(named)
+        self.assertNotIn("如需调整", _text(self.receipt_send.await_args.args[1]))
+
+    async def test_sorting_card_lists_people_and_clues(self):
+        db.set_setting("routing_people_mode", "hint")
+        report = self.receive(doc("钱总监", "刘一", "外部甲", token="card"))
+        with patch.object(routing, "_call_routing_model", AsyncMock(return_value=LOW)):
+            await intake.after_receive(report)
+        text = _text(self.dm_send.await_args.args[1])
+        self.assertIn("**参会人**  钱总监、刘一、外部甲（未登记）", text)
+        self.assertIn("**参会人线索**  719：2 人；", text)
+        self.assertNotIn("参与方单位", text)  # no org given: the line is left out instead of 「未填写」
+        db.set_setting("routing_people_mode", "shadow")
+        report = self.receive(doc("钱总监", "刘一", token="card-shadow"))
+        with patch.object(routing, "_call_routing_model", AsyncMock(return_value=LOW)):
+            await intake.after_receive(report)
+        text = _text(self.dm_send.await_args.args[1])
+        self.assertIn("**参会人**  钱总监、刘一", text)
+        self.assertNotIn("参会人线索", text)
+
+    async def test_admins_deciding_for_a_departed_uploader_get_names_only(self):
+        db.set_setting("routing_people_mode", "hint")
+        report = self.receive(doc("钱总监", "刘一", token="departed"))
+        db.update_user("pm", status="inactive")
+        await intake.finish_sorting("meeting", report.card["id"])
+        self.assertEqual({"admin"}, {call.args[0] for call in self.dm_send.await_args_list})
+        text = _text(self.dm_send.await_args.args[1])
+        self.assertIn("**参会人**  钱总监、刘一", text)
+        self.assertNotIn("参会人线索", text)
+
+    def test_reindex_keeps_a_participants_route_and_its_history(self):
+        _, meeting, _ = self.route(doc("刘一", "陈二", token="reindex"))
+        before = db.get_meeting(meeting["id"])
+        self.assertEqual("participants", before["routed_by"])
+        self.assertEqual([], meetings.reindex()["errors"])
+        after = db.get_meeting(meeting["id"])
+        for key in ("project", "status", "routed_by", "routing_reason", "routing_history"):
+            self.assertEqual(before[key], after[key], key)
+
+
+class ReplayTests(PeopleCase):
+    """evals/routing.py：只用每场会议之前的历史重算，统计覆盖率、准确率和错归。"""
+
+    def setUp(self):
+        super().setUp()
+        db.set_setting("routing_people_mode", "off")  # the replay judges the rule, whatever the live mode
+        self.right = self.route(doc("刘一", "陈二", token="r1", start=ago(5)), project="719")[1]
+        self.wrong = self.route(doc("刘一", "陈二", token="r2", start=ago(4)), project="本田")[1]
+        self.stranger = self.route(doc("外部甲", token="r3", start=ago(3)), project="本田")[1]
+        self.route(doc("外部甲", "孙七", token="r4", start=ago(2)))  # left unsorted: not a gold answer
+
+    def test_rule_is_judged_against_reliable_filings_with_earlier_history_only(self):
+        cards, cases = replay.load()
+        self.assertEqual([self.right["id"], self.wrong["id"], self.stranger["id"]], [c.meeting_id for c in cases])
+        stranger = cases[2]
+        self.assertEqual(["外部甲"], stranger.scored.unresolved)  # its own filing is not its evidence
+        result = replay.judge(cases, (1.5, 2.0, 2))
+        self.assertEqual((3, 2, 1), (result["cases"], result["decided"], result["correct"]))
+        self.assertEqual([{"meeting": f"M{self.wrong['id']}", "gold": "本田", "rule": "719",
+                           "reason": "刘一（项目成员）、陈二（项目成员）指向 719；其余项目最高 0.0 分"}],
+                         result["wrong"])
+        text = replay.report(cards, cases)
+        self.assertIn("覆盖率 2/3（67%），准确率 1/2（50%）", text)
+        self.assertIn("← 当前", text)
+        self.assertNotIn("外部甲", text)  # names only with --names
+        self.route(doc("外部甲", token="r5", start=ago(1)))  # a third meeting naming them
+        cards, cases = replay.load()
+        self.assertIn("3 场  外部甲（未登记）", replay.report(cards, cases, names=True))
+
+    async def test_model_runs_with_and_without_clues_on_open_cases(self):
+        _, cases = replay.load()
+        payloads = []
+
+        async def model(payload):
+            payloads.append(payload)
+            return {"project": "本田", "reason": "参会人", "confidence": "high"}
+
+        result = await replay.compare_model(cases, (1.5, 2.0, 2), model_call=model)
+        self.assertEqual(1, result["cases"])  # only the stranger's meeting is left open by the rule
+        self.assertEqual({"title", "summary", "participant_orgs"}, set(payloads[0]["item"]))
+        self.assertEqual("外部甲", payloads[1]["item"]["people"][0]["name"])
+        self.assertEqual((1, 1), (result["plain"]["high"], result["clues"]["correct"]))

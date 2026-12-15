@@ -23,7 +23,7 @@
 - 镜像：`pm-assist:<版本>-<提交>`，每版 `FROM` 上一版镜像，只复制变化的文件；离线构建（`--network=none`），新增 Python 依赖用固定哈希的 wheel 放进发布目录
 - 公网：`https://pm.tmhcorps.cn` → Cloudflare → NAS 反向代理 → `127.0.0.1:18080` gateway
 - 飞书 Webhook：`https://pm.tmhcorps.cn/webhook/feishu`；统一收件：`https://pm.tmhcorps.cn/api/ingest`
-- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），更早的模板仍断言单独的 719 挂载，不要再用。`releases/admin-scope-93ed8ce/ship.py` 起切换后等网关就绪最长 240 秒（原 55 秒，NAS 磁盘慢时冷启动要 1–2 分钟，见「已知坑」），以它为模板
+- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），更早的模板仍断言单独的 719 挂载，不要再用。`releases/admin-scope-93ed8ce/ship.py` 起切换后等网关就绪最长 240 秒（原 55 秒，NAS 磁盘慢时冷启动要 1–2 分钟，见「已知坑」），`releases/schema-check-65ec44c/ship.py` 起迁移演练另比对表结构（`db.check_schema`，见「已知坑」），`releases/people-routing-9a1c009/ship.py` 两者都有，以它为模板
 
 ## AI 调用规范
 **必须用 OpenRouter 兼容接口，不得使用 anthropic 包。**
@@ -57,7 +57,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。
 - 系统提示注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）。PM 和管理员私聊还会注入本人可见的近期会议概况（`meetings.overview`）。人员详情由 `query_people` 按需查。`agent_context=full` 可恢复整份台账注入。
 - 历史：`conversations` 的 `project`、`uses_files`、`trace` 列；`agent.history_messages` 按当前权限过滤并附工具轨迹；`conversation_summaries` 保存窗口外对话的摘要。回放时用户消息带北京时间的发送时间。
-- 审计：`agent_traces`（不含正文），`/admin trace [轮数]` 查看；回放：`python -m evals.run`。
+- 审计：`agent_traces`（不含正文），`/admin trace [轮数]` 查看；回放：`python -m evals.run`；分拣回放：`python -m evals.routing <备份库>`。
 - 前台预算默认 30 轮、540 秒、450,000 工具结果字符，单轮 8 次调用。思考卡在工具轮更新进度，等待模型期间定期显示已用时间。轮数、时长或结果字符用尽时先交付部分答案，经提问人同意才带原消息及来源继续；上下文接近窗口时提示缩小范围。
 - 详细说明、权限矩阵和可调参数见 `docs/项目自动化/Agent开发原则与简化指导.md`「v1.8.0 实现说明」。
 
@@ -88,7 +88,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.9.8`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.10.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -111,9 +111,10 @@ pm-assist/
 ├── access.py         # 启用用户与项目权限、资料可见范围
 ├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
-├── routing.py        # 规则与模型分拣、卡片归属动作
+├── routing.py        # 规则与模型分拣（名称、参会人、模型）、卡片归属动作、给模型和待分拣卡的参会人线索
+├── roster.py         # 项目人员画像：成员、台账负责人、历史资料里的人，按资料提到的人给项目打分（不认资料类型）
 ├── meetings.py       # pm-meeting/1 解析、索引重建、会议卡片和读取、行动项关联
-├── people.py         # 人员与组织查询、别名解析，组织结构改动（/admin org 命令和后台「组织」页共用）
+├── people.py         # 人员与组织查询、姓名规范化与索引（normalize_name、NameIndex），组织结构改动（/admin org 命令和后台「组织」页共用）
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
@@ -129,7 +130,7 @@ pm-assist/
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
 ├── skills/          # 按需加载的工作方法（Markdown）
-├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）
+├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）
 ├── feishu.py        # 飞书 API：send_reply/send_reply_to_user（统一出口）、所有卡片 builder、卡片响应格式
 ├── db.py            # SQLite CRUD：四层数据（assumptions/org_units/facts/todos）+ 用户/项目 + 历史/审计/定时任务
 ├── web_admin.py     # Web 管理后台 REST API（FastAPI Router，挂载于 /admin）
@@ -258,7 +259,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 ### 其他表
 
-**meetings**：一场合并后的会议卡片。`id / project / title / start / end / day / category / visibility / uploader / participants(JSON) / summary / transcript_source_id / status(active|unassigned|archived) / missing / inferred / warnings / routed_by / routing_reason / routing_history / created_at / updated_at`。`M{id}` 是对外编号；`transcript_source_id` 指向卡片优先使用的逐字稿，其他来源行仍保留；`routing_history` 保留模型、人工卡片和 `/meeting move` 的历次分拣。
+**meetings**：一场合并后的会议卡片。`id / project / title / start / end / day / category / visibility / uploader / participants(JSON) / summary / transcript_source_id / status(active|unassigned|archived) / missing / inferred / warnings / routed_by / routing_reason / routing_history / created_at / updated_at`。`M{id}` 是对外编号；`transcript_source_id` 指向卡片优先使用的逐字稿，其他来源行仍保留；`routing_history` 保留模型、人工卡片和 `/meeting move` 的历次分拣；条目可带 `detail`（v1.10.0：参会人打分的各项目得分、专属人员、线索，`shadow` 模式标 `shadow: true`；模型那次记下所给线索），不另加列。
 
 **meeting_sources**：一份来源原件。`id / meeting_id / channel / producer / artifact / minute_url / minute_token / audio_sha256 / content_sha256 / location / path / uploader / version / superseded_by / received_at / report(JSON)`。同渠道同 token 新版用 `superseded_by` 替代旧版派生索引，旧行和旧原件不删除。
 
@@ -286,7 +287,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
-**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。v1.9.4 起每个键都由读它的模块用 `settings.define` 声明（1.9.5 加「资料吸收」组 9 项后共 34 项，1.9.7 加提取范围 3 项后共 37 项，以注册表为准，见「运行参数注册表」），后台「配置」页全部可改。
+**system_settings**：`key / value / updated_at`，当前使用项：`nightly_review_mode`（`report_only` 默认 | `direct_cleanup`）；`ai_model`、`chat_max_tokens`、`chat_timeout`、`max_history`；v1.8.0 新增 `agent_max_rounds`、`agent_calls_per_round`、`agent_seconds`、`model_context_tokens`、`agent_result_chars`、`agent_context`（overview | full）、`workspace_model_read_default`、`agent_trace_days`；v1.8.1 新增 `intake_receipt`（默认 `1`，设 `0` 关闭登记回执）。v1.9.4 起每个键都由读它的模块用 `settings.define` 声明（1.9.5 加「资料吸收」组 9 项后共 34 项，1.9.7 加提取范围 3 项后共 37 项，1.10.0 加称谓 1 项和按参会人分拣 5 项后共 43 项，以注册表为准，见「运行参数注册表」），后台「配置」页全部可改。
 
 **setting_changes**（v1.9.4）：`id / key / old_value / new_value / actor(open_id，飞书命令或系统写入为空) / created_at(UTC)`，运行参数的修改记录；`old_value` / `new_value` 为 NULL 表示当时库里没有这一行，即默认值。由 `db.set_setting` / `db.delete_setting` 在同一事务里写，只追加。
 
@@ -321,7 +322,9 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **统一收件与会议接入**：
 - `meetings.parse(text)` → 解析校验不读取台账和飞书配置；空值如实进 `missing`，正文坏行保守登记并给章节/行号告警。
 - `intake.receive(...)` → 读取 YAML 的 `schema`，交给注册的处理器。会议处理器调用规则分拣，托管原件后登记来源、去重合并并重算索引。`project` 按上传人权限校验，已完成分拣的关联会议保留原归属，私人会议按上传人隔离。并入时若已有有效原件无法读取或校验失败，本次入库回滚并清理新原件。
-- `routing.classify_with_model(input, projects)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。提示要求资料不属于给出的项目、或与工作无关时返回空项目转人工，不要硬选。处理器写回时校验资料仍待分拣。
+- `routing.route(input, uploader)` → 规则分拣：已关联沿用 → 私人 → 调用方指定 → 名称/别名唯一命中 → 参会人匹配 → 交给模型。参会人匹配（v1.10.0，`_people_route`）用 `RoutingInput.people`（`people.PersonMention`；会议取参会人、具名说话人、行动项负责人，`meetings.person_mentions`），由 `roster.build(上传人可归入的项目).score()` 打分：项目成员 1.0、台账负责人 0.6、近 `routing_people_lookback_days` 天该项目资料里出现过（0.4 起每多一份加 0.2，最多 1.0；模型或参会人规则归入的按一半计），再除以此人有关的项目数；上传人本人不计，同名和「吕总」这类称谓只在唯一候选有关联时计入。`routing_people_mode`：`off` 不看人；`shadow`（默认）只把打分写进分拣历史的 `detail.people`；`hint` 另把参会人和线索交给模型；`on` 在第一名不低于 `routing_people_min_score`、是第二名的 `routing_people_margin` 倍、专属人员不少于 `routing_people_min_people` 时直接归入（`participants`）。名称唯一命中仍按名称归，参会人更像别的项目时只告警；名称命中多个项目时只在命中的项目里比。权重是 `roster.py` 顶部的具名常量；历史资料由各资料类型 `roster.register_source` 登记。
+- `routing.people_view(input, scope, uploader)` → 模型输入和待分拣卡共用：资料里的人（姓名、角色、所属方、已登记/未登记，最多 20 人、姓名截到 32 字），以及 `hint` / `on` 模式下前 3 个项目的线索；不含 open_id、职务、人员树，不含其他资料的标题或正文。
+- `routing.classify_with_model(input, projects, view=)` → 用 OpenRouter 兼容的 `openai.AsyncOpenAI`，限时 60 秒。高把握且命中启用项目时写 `model`，其余情况写 `manual` 并由 `intake` 发待分拣卡。提示要求资料不属于给出的项目、或与工作无关时返回空项目转人工，不要硬选。`hint` / `on` 模式下 `item` 另带 `people`、`people_hints` 并追加一句提示（线索可能不完整、姓名同样不可信），模型那次的分拣历史记下所给线索；`off` / `shadow` 下输入和提示与 1.9.8 相同。处理器写回时校验资料仍待分拣。`routing.CORRECTABLE`（`model`、`participants`）决定回执是否附 `/meeting move` 改正命令。
 - `meetings.reindex()` → 依据原件重建卡片、条目和逐字稿行，保留分拣历史和匹配条目的 `todo_id`。有效原件无法读取或校验失败时，保留该会议的现有索引并报告会议编号、来源编号和原因。
 - `meetings.card(id)` → 会议详情、回执和待分拣卡共用的序列化数据。`find` 用精简卡片，`read` 按章节读取并支持分页。通用报告返回 `item_id`，会议同时返回相同的 `meeting_id`。
 - `access.check_project / access.visible_items_sql` → 统一显式项目权限和资料查询范围。
@@ -347,7 +350,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **assumptions CRUD**：`add_assumption / update_assumption / list_assumptions`
 
-**org_units CRUD** 使用 `add_org_unit / get_org_unit / update_org_unit / deactivate_org_unit / list_org_units / upsert_person(open_id, name) / set_person_aliases`。树的规则（所属不能是人员、不能挂到自己下级、上级不成环、同处不重名、同名要求编号）只在 `people.py` 判断：改动统一走 `people.add_node / change_node / remove_node`（`/admin org` 命令和后台 `/admin/api/org` 共用，`change_node` 先对同一份快照检查全部改动再一次写入），后台的树由 `people.tree()` 给出；关联飞书账号的人员不能改名（会被飞书名覆盖），用别名；`people.Org` 一次读出启用节点，给出所属路径、单位和部门、上级、直接下属和多层渲染，`/admin org` 和 `query_people` 共用。`people.lookup` 合并组织结构、注册用户和人员相关台账，人员带 `unit`、`depts`、`manager`、`reports`，`team` 参数按单位、部门、团队名匹配其下所有人；`people.names_for` 统一解析系统姓名和别名。
+**org_units CRUD** 使用 `add_org_unit / get_org_unit / update_org_unit / deactivate_org_unit / list_org_units / upsert_person(open_id, name) / set_person_aliases`。树的规则（所属不能是人员、不能挂到自己下级、上级不成环、同处不重名、同名要求编号）只在 `people.py` 判断：改动统一走 `people.add_node / change_node / remove_node`（`/admin org` 命令和后台 `/admin/api/org` 共用，`change_node` 先对同一份快照检查全部改动再一次写入），后台的树由 `people.tree()` 给出；关联飞书账号的人员不能改名（会被飞书名覆盖），用别名；`people.Org` 一次读出启用节点，给出所属路径、单位和部门、上级、直接下属和多层渲染，`/admin org` 和 `query_people` 共用。`people.lookup` 合并组织结构、注册用户和人员相关台账，人员带 `unit`、`depts`、`manager`、`reports`，`team` 参数按单位、部门、团队名匹配其下所有人；姓名统一用 `people.normalize_name` 规范化（全角半角、空格和 `·`、结尾括号里的限定语、英文大小写和词序），`people.NameIndex` 一次读入人员和账号做解析（exact / ambiguous / title / unknown），`people.names_for`、负责人别名和参会人分拣共用；称谓清单是设置 `people_honorifics`。
 
 **用户会话统计**：
 - `get_user_conv_stats()` → `{open_id: {chat_count, msg_count}}`，Web 管理后台 `/api/users` 用此为每个用户附加会话统计
@@ -667,8 +670,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 14 | AI 澄清问题 | `build_clarify_card(question, opts, chat_id, sender_open_id)` | 解析到 `===CLARIFY===` 块 |
 | 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today)` | 定时09:00 / `/review run` / `/status run` |
 | 16 | 人员信息 | `build_user_info_card(user, members=None, all_users=None)` | `admin_users` 快捷菜单；按角色分级：管理员总览（all_users）/ PM视图（members）/ 成员视图（仅自己） |
-| 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型分好附 `move_hint` 改正命令，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
-| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目和忽略（模型判断不属于该项目或与工作无关的资料也转到这里）；上传人不可用时发全部管理员 |
+| 17 | 资料登记回执（当前为会议） | `build_intake_receipt_card(item, kind, evidence, next_step)` | 正式登记且非重复时发上传人（`send_card_return_id` 记下消息编号）；待分拣时注明模型分拣中，`intake.finish_sorting` 结束后原地更新为最终项目和下一步（模型或参会人分好，即 `routing.CORRECTABLE`，附 `move_hint` 改正命令；按参会人直接归入的首张回执就带，转人工提示看待分拣卡），更新失败则补发新回执；`system_settings.intake_receipt=0` 可关闭 |
+| 18 | 资料待分拣（当前为会议） | `build_intake_sorting_card(item, kind, projects, reason, people=, total=, clues=)` | 规则和模型都不能高把握归属时只发上传人，按钮为上传人本人项目和忽略（模型判断不属于该项目或与工作无关的资料也转到这里）；上传人不可用时发全部管理员。列出参会人（未登记的注明，`routing.people_view`），`hint` / `on` 模式下另列「参会人线索」（如「719：2 人；本田：1 人」，管理员代为分拣时不给）；参与方单位有值才显示 |
 | 20 | 待审建议（温故知新统一审核卡） | `build_candidates_card(items, remaining)` | 对话建议（答复后立即发到原会话）、会议行动项（按节奏私聊推送给项目 PM 和绑定该项目的管理员）、`/inbox`；按钮 `candidate_approve` / `candidate_ignore` / `candidate_approve_all` / `candidate_ignore_all` / `candidate_more`，只带候选编号，状态从 `candidates` 表读，点击时按当前权限校验 |
 | 19 | 查询续跑 | `build_continuation_card(id, calls, rounds, seconds, uncovered)` | 发出预算用尽时的阶段答复后发送，由提问人选择「继续查」或「到此为止」 |
 | 21 | 资料吸收确认（温故知新 2b） | `build_absorb_card(project, status, body, run_id=, actionable=)`，内容由 `absorb.card(run)` 生成 | 每天扫描后发项目 PM 和管理员（`absorb_mode=confirm`），或 `/absorb run`；列改动的资料、待读字数、预计调用次数、今日余量和台账缺口；按钮 `absorb_start` / `absorb_decline` 只带 `run` 编号；完成后原地更新为结果 |
@@ -750,10 +753,12 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **NAS 磁盘慢时容器冷启动慢**：2026-12-10 实测 `import main` 约 33 秒，business 从启动到就绪约 1 分 50 秒（同日另一次 32 秒）。`ship.py switch` 的就绪等待原为 55 秒，曾因此误判失败并回退（回退的容器同样慢，服务中断约 5 分钟）；`releases/admin-scope-93ed8ce/ship.py` 起放宽到 240 秒。切换前可先用 `docker run --rm … python -X importtime -c "import main"` 估一下冷启动时间。
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 - **线上表结构可能与 `init_db` 的建表语句不同**：`CREATE TABLE IF NOT EXISTS` 不改旧表，测试用的新库与线上库的列默认值会不一致。时间列尤其注意：`conversations`、`processed_events`、`agent_continuations` 默认 `CURRENT_TIMESTAMP`（UTC），facts、todos、meetings、agent_traces 等默认 `datetime('now','localtime')`，随容器 `TZ`。business 自 2026-12-02 起设 `TZ: Asia/Shanghai`；2026-11-28 迁入 NAS 至 12-02 09:34 之间，按本地时间写的列实为 UTC。读写时间前用 `sqlite_master` 查线上实际定义。
+  - 发布检查自 `releases/schema-check-65ec44c/ship.py` 起在线上库副本上跑 `db.check_schema`：迁移后与内存里新建的表结构逐列、逐索引比较，缺表、缺列、缺索引或列定义不同就停止发布。线上已知的 3 处差异（`conversations.created_at`、`processed_events.created_at` 允许为空，后者按 UTC；`projects.updated_at` 默认值为 `''`）登记在 `db.KNOWN_SCHEMA_DRIFT`，都不影响读写；线上还留着 `knowledge_blocks`、`risks` 两张旧表，只在台账为空时迁移一次。新增列的迁移要在 `tests/test_schema.py` 的 `MIGRATED_COLUMNS` 里登记，测试会删掉这些列再跑 `init_db`，确认能补回来且定义与新建库一致。
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.9.8，镜像 `pm-assist:1.9.8-93ed8ce`（2026-12-10 12:05 切换，发布目录 `releases/admin-scope-93ed8ce`，上一版 `1.9.7-2509383`）**；以飞书 `/version` 为准。本版后台按项目收权限（见「Web 后台权限（v1.9.8）」）：PM 只看、只改自己负责的项目，共用预设只读，日志、组织、配置、改用户只给管理员，角色每次按库里的账号判断。发布检查 286 项测试在 Linux 通过，在线上库副本上以管理员和每个 PM 调后台接口核对范围；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/facts`、`/admin/api/me`（401）均通过，切换前备份 `backups/20261210T040528Z-pre-admin-scope-e1xgvtk2`。第一次切换（09:52）因新容器 55 秒内没就绪自动回退，服务中断约 5 分钟；就绪等待放宽到 240 秒后第二次切换成功。
+- **线上版本：v1.10.0，镜像 `pm-assist:1.10.0-9a1c009`（2026-12-15 12:32 切换，发布目录 `releases/people-routing-9a1c009`，上一版 `1.9.8-93ed8ce`）**；以飞书 `/version` 为准。本版新增按参会人分拣（`roster.py`、`people.NameIndex`，见 `routing.route`），默认只记录（`routing_people_mode=shadow`），归属不变，待分拣卡多一行「参会人」；一并带上表结构比对补丁（`909e691`）。发布检查 317 项测试在 Linux 通过，线上库副本上表结构无缺失、21 场会议重新分拣没有一场按参会人归入；上线后 `live.py`、公网 `/api/ingest` 和未登录的后台接口（401）均通过，切换前备份 `backups/20261215T043051Z-pre-people-routing-zuemwyje`。只记录约一周（到 2026-12-22 左右）后，看分拣历史的 `detail.people` 和 `python -m evals.routing` 再定阈值和是否改为「只给模型线索」。飞书现场效果待验证。
+- 上一版 `1.9.8-93ed8ce`（2026-12-10 12:05 切换，发布目录 `releases/admin-scope-93ed8ce`，上一版 `1.9.7-2509383`）：本版后台按项目收权限（见「Web 后台权限（v1.9.8）」）：PM 只看、只改自己负责的项目，共用预设只读，日志、组织、配置、改用户只给管理员，角色每次按库里的账号判断。发布检查 286 项测试在 Linux 通过，在线上库副本上以管理员和每个 PM 调后台接口核对范围；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/facts`、`/admin/api/me`（401）均通过，切换前备份 `backups/20261210T040528Z-pre-admin-scope-e1xgvtk2`。第一次切换（09:52）因新容器 55 秒内没就绪自动回退，服务中断约 5 分钟；就绪等待放宽到 240 秒后第二次切换成功。
 - 上一版 `1.9.7-2509383`（2026-12-10 09:43 切换，发布目录 `releases/extract-scope-2509383`，上一版 `1.9.6-2534009`）：本版收紧资料吸收的提取范围并做成后台设置（「资料吸收」组新增「提取范围：该提的」「提取范围：不该提的」「每次最多提几条」，注册表新增 `lines` 多行类型，共 37 项），输出被截断时取已完整的变更不再拆批；待审建议卡批量按钮写明处理了几项、之前已处理几项，收件箱式卡片点完后保留「下一批」。起因是首日用户看过的 20 条建议全部忽略，且约 6 次调用因思考加输出超过 8000 token 被截断。发布检查 279 项测试在 Linux 通过，线上库副本上演练了改提取范围和批量忽略；上线后 `live.py`、公网 `/api/ingest` 和 `/admin/api/settings`（401）均通过，切换前备份 `backups/20261210T014315Z-pre-extract-scope-tkc6r2uq`。下次发版以 `releases/extract-scope-2509383/ship.py` 为模板。
 - 上一补丁 `1.9.6-2534009`（2026-12-10 09:19 切换，发布目录 `releases/absorb-fix-2534009`，上一版 `1.9.6-192139e`）：本补丁只换 `absorb.py`：解绑或关掉模型读取的项目不再出吸收计划，发确认卡、点「开始吸收」和 `/absorb run` 也先确认项目可读（`absorb.unreadable`）。发布检查 271 项测试在 Linux 通过；上线后 `live.py` 和公网 `/api/ingest` 均通过，切换前备份 `backups/20261210T011937Z-pre-absorb-fix-tfa7u0bj`。本版 `ship.py` 起切换前先检查没有排队或进行中的资料吸收（重启会把进行中的标为失败），迁移演练的沙箱也带 work 根目录的只读挂载；下次发版以它为模板。
 - 上一版 `1.9.6-192139e`（2026-12-09 22:55 切换，发布目录 `releases/org-admin-192139e`，上一版 `1.9.5-ab77da8`）：本版新增后台「组织」页（仅管理员）：多层树、拖动改挂、编辑名称/所属/职务/上级/别名、加下级、停用；`people.py` 的 `add_node` / `change_node` / `remove_node` / `tree` 由 `/admin org` 命令和 `/admin/api/org` 接口共用同一套规则。发布检查 270 项测试在 Linux 通过，并在线上库副本上做了一次组织改动往返；上线后 `live.py`、公网 `/api/ingest` 和未登录的 `/admin/api/org`（401）均通过，切换前备份 `backups/20261209T145455Z-pre-org-admin-1relz2z5`。线上 12 名人员仍未归属、未设上级，可在后台「组织」页拖进树里。

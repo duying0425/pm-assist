@@ -6,8 +6,8 @@ id_alias for an existing JSON ID field. parse(document) returns a dataclass
 with to_report(); receive(parsed, *, channel, uploader, project, dry_run,
 origin) returns an IntakeReport. card(id) returns the display and routing data
 (id, item_id, label, title, start, summary, participant_orgs, people, uploader, visibility,
-status, project, routing; optionally move_hint, the command that corrects a model
-routing, shown on the updated receipt). `people` lists the people named in the item as
+status, project, routing; optionally move_hint, the command that corrects a routing a person
+should double-check (routing.CORRECTABLE), shown on the receipt). `people` lists the people named in the item as
 people.PersonMention fields (name, role, side, org); routing matches them against the people
 around each project. routing_input(card) produces a RoutingInput (with people), and
 apply_route(id, *, decision, actor, only_unassigned) returns the updated card
@@ -301,6 +301,14 @@ async def _send_receipt(receipt: Receipt, card: dict) -> str:
         return ""
 
 
+def _correction_hint(item: dict) -> str:
+    import routing
+
+    if (item.get("routing") or {}).get("routed_by") in routing.CORRECTABLE and item.get("move_hint"):
+        return f"如需调整请用 {item['move_hint']}"
+    return ""
+
+
 def _sorted_next_step(item: dict, *, pending: bool, recipients: set[str], delivered: int) -> str:
     if pending:
         if not delivered:
@@ -308,9 +316,7 @@ def _sorted_next_step(item: dict, *, pending: bool, recipients: set[str], delive
         if item.get("uploader") not in recipients:
             return "上传人已无法分拣，已发待分拣卡给管理员"
         return f"请在「{item.get('label') or ''}待分拣」卡片上选择项目"
-    if item["routing"].get("routed_by") == "model" and item.get("move_hint"):
-        return f"如需调整请用 {item['move_hint']}"
-    return ""
+    return _correction_hint(item)
 
 
 async def finish_sorting(kind: str, item_id: int, *, receipt: Receipt | None = None) -> dict:
@@ -318,12 +324,18 @@ async def finish_sorting(kind: str, item_id: int, *, receipt: Receipt | None = N
     import feishu
     import routing
 
+    handler = handler_for(kind)
     result = await routing.sort_with_model(kind, item_id)
-    item = handler_for(kind).card(item_id)
+    item = handler.card(item_id)
     pending, recipients, delivered = routing.is_pending(item), set(), 0
     if pending:
         projects, recipients = routing.sorting_scope(item)
-        card = feishu.build_intake_sorting_card(item, kind, projects, item["routing"].get("reason", ""))
+        # Clues only among the uploader's own projects; admins deciding for a departed uploader get names only.
+        scope = [p["name"] for p in projects] if item.get("uploader") in recipients else []
+        view = await asyncio.to_thread(routing.people_view, handler.routing_input(item), scope, item.get("uploader", ""))
+        card = feishu.build_intake_sorting_card(item, kind, projects, item["routing"].get("reason", ""),
+                                                people=view.people, total=view.total,
+                                                clues=view.clues())
         for open_id in filter(None, recipients):
             try:
                 await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
@@ -360,7 +372,8 @@ async def after_receive(report: IntakeReport, *, chat_id: str | None = None) -> 
         receipt = (Receipt(chat_id, "chat_id") if chat_id is not None
                    else Receipt(report.uploader, "open_id"))
         card = feishu.build_intake_receipt_card(
-            report.card, report.kind, report.routing, SORTING_IN_PROGRESS if sorting else "",
+            report.card, report.kind, report.routing,
+            SORTING_IN_PROGRESS if sorting else _correction_hint(report.card),
         )
         receipt.message_id = await _send_receipt(receipt, card)
     if sorting:
