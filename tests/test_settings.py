@@ -35,6 +35,9 @@ EXPECTED = {
     "absorb_memory_chars", "absorb_max_tokens", "absorb_timeout", "absorb_recent_days",
     "absorb_extract_include", "absorb_extract_exclude", "absorb_max_changes",
     "profile_prompt_chars", "profile_inject", "project_person_roles",
+    "onboarding_mode", "onboarding_ready_percent", "onboarding_card_questions", "onboarding_questions_per_day",
+    "onboarding_stall_days", "question_expire_days", "profile_review_days", "onboarding_core_roles",
+    "onboarding_summary_weeks",
 }
 
 

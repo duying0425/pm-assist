@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 import access
 import db
+import onboarding
 import people
 import project_profile
 import projects
@@ -732,6 +733,63 @@ def api_update_project_setting(name: str, key: str, data: SettingValue, user: di
 def api_reset_project_setting(name: str, key: str, user: dict = Depends(staff_user)):
     name = _managed_project(user, name)
     return _project_setting_call(settings.reset, key, actor=user["open_id"], project=name)
+
+
+# ── 项目页：启动清单（冷启动 P5b）──────────────────────────────
+# 规则（就绪度、停滞、阶段、标记、挂起）都在 onboarding.py，这里只管权限和转发。
+
+def _onboarding_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except (ValueError, workspace.WorkspaceError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _onboarding_project(user: dict, name: str, *, need_enrolled: bool = False) -> str:
+    name = _managed_project(user, name)
+    if need_enrolled and not onboarding.enrolled(name):
+        raise HTTPException(status_code=400, detail="本项目没有走启动流程，可在「本项目设置」里打开。")
+    return name
+
+
+@router.get("/api/projects/{name}/onboarding")
+def api_project_onboarding(name: str, user: dict = Depends(staff_user)):
+    name = _onboarding_project(user, name)
+    return onboarding.admin_view(name)
+
+
+@router.post("/api/projects/{name}/onboarding/marks")
+def api_mark_onboarding(name: str, data: dict, user: dict = Depends(staff_user)):
+    name = _onboarding_project(user, name, need_enrolled=True)
+    step_ref, state = data.get("step"), data.get("state")
+    if not isinstance(step_ref, str) or not step_ref.strip() or not isinstance(state, str) or not state.strip():
+        raise HTTPException(status_code=400, detail="请提供清单项 step 和标记 state（skipped / later / na / clear）。")
+    days = data.get("days")
+    if days is None:
+        days = onboarding.REST_DAYS
+    elif not isinstance(days, int) or isinstance(days, bool):
+        raise HTTPException(status_code=400, detail="days 应为整数天数。")
+    text = _onboarding_call(onboarding.mark, name, step_ref, state, user["open_id"], days=days)
+    return {"text": text, **onboarding.admin_view(name)}
+
+
+@router.post("/api/projects/{name}/onboarding/suspend")
+def api_suspend_onboarding(name: str, data: dict, user: dict = Depends(staff_user)):
+    name = _onboarding_project(user, name, need_enrolled=True)
+    until = data.get("until")
+    if until is None:
+        text = onboarding.resume(name)
+    else:
+        day = _onboarding_call(workspace.parse_day, until, "挂起日期")
+        if day is None:
+            raise HTTPException(status_code=400, detail="挂起日期应为 YYYY-MM-DD 格式；要恢复请传 null。")
+        text = _onboarding_call(onboarding.suspend, name, day, user["open_id"])
+    return {"text": text, **onboarding.admin_view(name)}
+
+
+@router.get("/api/onboarding/projects")
+def api_onboarding_projects(user: dict = Depends(active_admin)):
+    return {"projects": onboarding.started_projects()}
 
 
 # ── Logs ──────────────────────────────────────────────────────

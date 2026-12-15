@@ -25,6 +25,7 @@ import db
 import feishu
 import intake
 import ledger
+import onboarding
 import people
 import project_profile
 import projects
@@ -495,7 +496,8 @@ async def _morning_review_and_report():
         for _proj in db.list_projects(active_only=True):
             _pname = _proj["name"]
             project_cards[_pname] = feishu.build_morning_report_card(
-                _pname, status_by_project.get(_pname), review_by_project.get(_pname), today
+                _pname, status_by_project.get(_pname), review_by_project.get(_pname), today,
+                extra=onboarding.report_section(_pname)
             )
         base_recipients = ADMIN_OPEN_IDS | NOTIFY_OPEN_IDS
         if not base_recipients:
@@ -679,6 +681,10 @@ async def lifespan(app: FastAPI):
     absorb.NOTIFY, absorb.UPDATE = _send_card_to_user, _update_card
     _scheduler.add_job(absorb.run_next, "interval", seconds=20, id="absorb_runs", max_instances=1, coalesce=True)
     _scheduler.add_job(absorb.push_requests, "interval", minutes=10, id="absorb_requests",
+                       max_instances=1, coalesce=True)
+    # 冷启动 P5b：启动卡、每日问题、停滞提醒、新用户欢迎卡和周小结
+    onboarding.NOTIFY = _send_card_to_user
+    _scheduler.add_job(onboarding.push, "interval", minutes=2, id="onboarding_push",
                        max_instances=1, coalesce=True)
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
@@ -925,6 +931,9 @@ async def _handle_card_callback(body: dict) -> dict:
     if str(action).startswith("absorb_"):
         message_id = body.get("open_message_id", "")
         return await _answer_in_time(lambda: absorb.handle_card(value, actor, message_id), message_id)
+    if str(action).startswith("onboarding_"):
+        message_id = body.get("open_message_id", "")
+        return await _answer_in_time(lambda: onboarding.handle_card(value, actor, message_id), message_id)
     refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
@@ -1519,6 +1528,8 @@ async def _handle_card_trigger(event: dict) -> dict:
             return await _answer_in_time(lambda: candidates.handle_card(value, actor), message_id)
         if str(action).startswith("absorb_"):
             return await _answer_in_time(lambda: absorb.handle_card(value, actor, message_id), message_id)
+        if str(action).startswith("onboarding_"):
+            return await _answer_in_time(lambda: onboarding.handle_card(value, actor, message_id), message_id)
         refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal
@@ -1554,6 +1565,7 @@ async def _handle_card_trigger(event: dict) -> dict:
                     }},
                 }
             db.update_user(open_id, role=role, project=project, status="active")
+            onboarding.on_user_activated(open_id)
             role_zh = _ROLE_ZH.get(role, role)
             await feishu.send_reply_to_user(
                 open_id,
@@ -1624,6 +1636,7 @@ async def _handle_card_trigger(event: dict) -> dict:
                 joined = f"已加入该项目，当前项目仍是「{requester['project']}」，发 /project {proj_name} 切换。"
             else:
                 db.upsert_user(open_id, name=name, role="pm", project=proj_name, status="active")
+                onboarding.on_user_activated(open_id)
                 joined = "你已绑定到该项目，发 /help 查看可用命令。"
             await feishu.send_reply_to_user(
                 open_id,
@@ -1850,7 +1863,8 @@ async def _handle_bot_menu(event: dict):
             status_text = db.get_latest_morning_status(query_project)
             review = db.get_latest_nightly_review(query_project)
             review_text = _strip_merge_candidates_json(review) if review else None
-            card = feishu.build_morning_report_card(query_project or "", status_text, review_text, today)
+            card = feishu.build_morning_report_card(query_project or "", status_text, review_text, today,
+                                                    extra=onboarding.report_section(query_project))
             await send(card)
             return
 
@@ -2507,6 +2521,12 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
             await feishu.send_reply(chat_id, clarify_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
             log.info("clarify card sent chat_id=%s question=%r", chat_id, question[:60])
 
+    # 本轮用 answer_question 记下的启动问题：答复后发带「撤销」的卡片
+    if result and result.answered:
+        answered_card = await asyncio.to_thread(onboarding.answered_card, result.answered)
+        await feishu.send_reply(chat_id, answered_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        log.info("onboarding answered card sent chat_id=%s questions=%d", chat_id, len(result.answered))
+
     if result:
         asyncio.create_task(ai_client.compact_history(chat_id, _history_limit()))
 
@@ -3137,6 +3157,7 @@ async def _handle_admin_user_approve_reject(text: str) -> str:
         role = user.get("role", "member")
         project = user.get("project", "")
         db.update_user(open_id, status="active")
+        onboarding.on_user_activated(open_id)
         role_zh = _ROLE_ZH.get(role, role)
         try:
             await feishu.send_reply_to_user(
@@ -4120,6 +4141,12 @@ async def _cmd_absorb(inv: commands.Invocation):
                   subcommands=("set", "clear"), free_text=True)
 async def _cmd_profile(inv: commands.Invocation):
     return await asyncio.to_thread(project_profile.command, inv.user, inv.text, inv.chat_type)
+
+
+@commands.command("onboarding", level=commands.ACTIVE, summary="项目启动清单和上手清单（私聊）", help=onboarding.HELP,
+                  subcommands=onboarding.SUBCOMMANDS, p2p_only=True)
+async def _cmd_onboarding(inv: commands.Invocation):
+    return await asyncio.to_thread(onboarding.command, inv.user, inv.text)
 
 
 @commands.command("workspace", level=commands.STAFF, summary="查看和检索项目工作区（私聊）",

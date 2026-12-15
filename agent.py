@@ -30,6 +30,7 @@ from openai import OpenAIError
 
 import access
 import db
+import onboarding
 import project_profile
 import settings
 import workspace
@@ -136,6 +137,7 @@ class Ctx:
     llm: tuple | None = None                 # (create, model, max_tokens, timeout) for subagents
     cache: dict = field(default_factory=dict)
     scope_project: str | None = None        # in: task project a command started the job for; after init: identity project
+    answered: list = field(default_factory=list)   # 本轮用 answer_question 记下的启动问题 [{"q": 编号}]
 
     def __post_init__(self):
         # The one place a model loop takes its identity: admin rights stay with commands, cards and the
@@ -672,7 +674,7 @@ LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 
 
 def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dict, overview: str,
-                 projects: list[str], meeting_overview: str = "", profile: str = "") -> str:
+                 projects: list[str], meeting_overview: str = "", profile: str = "", checklist: str = "") -> str:
     sections = [role_text]
     if ctx.role == "pm":
         sections.append(AGENT_RULES)
@@ -708,6 +710,8 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
         sections.append("## 当前项目背景\n" + assumptions["project_assumptions"])
     if profile:
         sections.append(f"## 项目档案（{ctx.project}，PM 填写或确认过；引用时说明来自项目档案）\n" + profile)
+    if checklist:
+        sections.append(checklist)
     if overview:
         sections.append("## 台账概况（细节用 query_todos / query_facts 查询）\n" + overview)
     if meeting_overview:
@@ -824,6 +828,7 @@ class Reply:
     clarify: dict | None
     turn_id: str
     continuation: dict | None = None
+    answered: list = field(default_factory=list)
 
 
 _MEETING_REF = r"(?<![A-Za-z0-9_])M\d+(?![A-Za-z0-9_])"
@@ -980,7 +985,8 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
             project, "agent", access.profile_viewer(user, project, chat_type))
         system = build_system(ctx, role_text=role_text, sender_info=sender_info, assumptions=assumptions,
                               overview=overview, projects=agent_tools.visible_projects(ctx),
-                              meeting_overview=meeting_overview, profile=profile)
+                              meeting_overview=meeting_overview, profile=profile,
+                              checklist=onboarding.prompt_section(user, project, chat_type))
         if summary:
             system += "\n\n---\n## 较早对话摘要（服务端整理）\n" + summary
         messages = [{"role": "system", "content": system}, *history]
@@ -1020,7 +1026,8 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
                                       question_id=question_id, ai_text=ai_text)
         except Exception:
             log.exception("agent continuation save failed turn=%s", ctx.turn_id)
-    return Reply(text, used_files, tag, trace_text(ctx), ctx.proposals, ctx.proposal_project, ctx.clarify, ctx.turn_id, card)
+    return Reply(text, used_files, tag, trace_text(ctx), ctx.proposals, ctx.proposal_project, ctx.clarify,
+                 ctx.turn_id, card, ctx.answered)
 
 
 async def run_task(*, user: dict, project: str, task: str, create, model: str, max_tokens: int,

@@ -475,6 +475,7 @@ def init_db():
         if "transcript_source_id" not in meeting_columns:
             conn.execute("ALTER TABLE meetings ADD COLUMN transcript_source_id INTEGER DEFAULT NULL")
         _init_coldstart(conn)
+        _init_onboarding(conn)
         _migrate_legacy(conn)
         _migrate_dimension(conn)
         _seed_initial_project(conn)
@@ -3148,3 +3149,204 @@ def delete_project_setting(project: str, key: str, *, actor: str = "") -> bool:
         conn.execute("INSERT INTO setting_changes(key, old_value, new_value, actor, project) VALUES (?,?,NULL,?,?)",
                      (key, row["value"], actor, project))
     return True
+
+
+# ── 冷启动（P5b）：启动清单与问答建档。业务规则在 onboarding.py，这里只放 SQL。─────────
+# 两张表的时间列都是 UTC。facts / meetings / meeting_sources / agent_traces 按 datetime('now','localtime')
+# 写本地时间，和 UTC 比较时用 SQLite 的 'utc' / 'localtime' 换算，时区和写入时一致。
+
+def _init_onboarding(conn):
+    conn.executescript("""
+        -- 启动清单的人工标记和系统记号。清单项完成与否每次查数据算，不存；这里只存人对某项的处理
+        -- （skipped 跳过 / later 稍后再说 / na 不适用）和系统记号（step 以 ~ 开头，见 onboarding.py）。
+        CREATE TABLE IF NOT EXISTS onboarding_marks (
+            subject_kind TEXT NOT NULL,              -- project | user
+            subject      TEXT NOT NULL,              -- 项目名或 open_id
+            step         TEXT NOT NULL,
+            state        TEXT NOT NULL,
+            until        TEXT NOT NULL DEFAULT '',   -- later / ~suspend 的截止（UTC）
+            note         TEXT NOT NULL DEFAULT '',
+            count        INTEGER NOT NULL DEFAULT 0,
+            actor        TEXT NOT NULL DEFAULT '',   -- 人操作时为 open_id，系统写入为空
+            created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (subject_kind, subject, step)
+        );
+        -- 助手向人提的问题（问答建档、每日问题、复核题）。同一对象同一 key 同时只有一个未答问题。
+        CREATE TABLE IF NOT EXISTS assistant_questions (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            subject_kind TEXT NOT NULL,
+            subject      TEXT NOT NULL,
+            step         TEXT NOT NULL,              -- 提出它的清单项，回答交给这一项处理
+            key          TEXT NOT NULL,              -- 例：profile:phase、people:客户接口人、milestones、user:aliases
+            text         TEXT NOT NULL,
+            kind         TEXT NOT NULL DEFAULT 'short',   -- choice 只能选 | short | open（选项表示「不适用」）
+            options      TEXT NOT NULL DEFAULT '[]',      -- JSON
+            reason       TEXT NOT NULL DEFAULT '',        -- 为什么问（卡片上小字显示）
+            status       TEXT NOT NULL DEFAULT 'pending', -- pending 待问 | asked 已问 | answered | skipped | expired
+            asked_at     TEXT,
+            answered_at  TEXT,                            -- 回答或跳过的时间
+            answer       TEXT,                            -- JSON：{"value", "text", "undo", "pending"}
+            answered_by  TEXT NOT NULL DEFAULT '',
+            created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_questions_open ON assistant_questions(subject_kind, subject, key)
+            WHERE status IN ('pending', 'asked');
+        CREATE INDEX IF NOT EXISTS idx_questions_subject ON assistant_questions(subject_kind, subject, status);
+    """)
+
+
+def list_onboarding_marks(subject_kind: str, subject: str | None = None, *, step: str | None = None) -> list[dict]:
+    sql, params = "SELECT * FROM onboarding_marks WHERE subject_kind=?", [subject_kind]
+    for column, value in (("subject", subject), ("step", step)):
+        if value is not None:
+            sql += f" AND {column}=?"
+            params.append(value)
+    with closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(sql + " ORDER BY subject, step", params)]
+
+
+def get_onboarding_mark(subject_kind: str, subject: str, step: str) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM onboarding_marks WHERE subject_kind=? AND subject=? AND step=?",
+                           (subject_kind, subject, step)).fetchone()
+    return dict(row) if row else None
+
+
+def set_onboarding_mark(subject_kind: str, subject: str, step: str, state: str = "on", *, until: str = "",
+                        note: str = "", count: int = 0, actor: str = "", at: str | None = None) -> None:
+    """写一条标记，已有则整条覆盖（保留 created_at）。at 为写入时间（UTC 文本），默认当前时间。"""
+    with _write_connection() as conn:
+        conn.execute(
+            "INSERT INTO onboarding_marks(subject_kind, subject, step, state, until, note, count, actor, created_at,"
+            " updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8, COALESCE(?9, CURRENT_TIMESTAMP),"
+            " COALESCE(?9, CURRENT_TIMESTAMP)) ON CONFLICT(subject_kind, subject, step) DO UPDATE SET"
+            " state=excluded.state, until=excluded.until, note=excluded.note, count=excluded.count,"
+            " actor=excluded.actor, updated_at=excluded.updated_at",
+            (subject_kind, subject, step, state, until, note, count, actor, at))
+
+
+def delete_onboarding_mark(subject_kind: str, subject: str, step: str) -> bool:
+    with _write_connection() as conn:
+        return conn.execute("DELETE FROM onboarding_marks WHERE subject_kind=? AND subject=? AND step=?",
+                            (subject_kind, subject, step)).rowcount > 0
+
+
+def _question_row(row) -> dict | None:
+    if not row:
+        return None
+    item = dict(row)
+    item["options"] = _json.loads(item["options"] or "[]")
+    item["answer"] = _json.loads(item["answer"]) if item["answer"] else None
+    return item
+
+
+def add_question(subject_kind: str, subject: str, step: str, key: str, text: str, *, kind: str = "short",
+                 options=(), reason: str = "") -> dict:
+    """建一道待问的问题并返回它；同一 (kind, subject, key) 已有未答问题时返回已有的那道。"""
+    with transaction(write=True) as conn:
+        conn.execute(
+            "INSERT INTO assistant_questions(subject_kind, subject, step, key, text, kind, options, reason)"
+            " VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            (subject_kind, subject, step, key, text, kind, _json.dumps(list(options), ensure_ascii=False), reason))
+        return _question_row(conn.execute(
+            "SELECT * FROM assistant_questions WHERE subject_kind=? AND subject=? AND key=?"
+            " AND status IN ('pending','asked')", (subject_kind, subject, key)).fetchone())
+
+
+def get_question(question_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        return _question_row(conn.execute("SELECT * FROM assistant_questions WHERE id=?", (question_id,)).fetchone())
+
+
+def list_questions(subject_kind: str, subject: str, *, statuses: tuple[str, ...], since: str | None = None,
+                   limit: int = 200) -> list[dict]:
+    """某对象的问题，新的在前；since（UTC 文本）只列之后回答或跳过的。"""
+    sql = ("SELECT * FROM assistant_questions WHERE subject_kind=? AND subject=?"
+           f" AND status IN ({','.join('?' * len(statuses))})")
+    params = [subject_kind, subject, *statuses]
+    if since:
+        sql += " AND answered_at>=?"
+        params.append(since)
+    with closing(get_conn()) as conn:
+        return [_question_row(row) for row in conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, limit))]
+
+
+_QUESTION_FIELDS = ("status", "asked_at", "answered_at", "answered_by", "answer")
+
+
+def update_question(question_id: int, *, only_if: tuple[str, ...], **fields) -> bool:
+    """改一道题；只在当前状态属于 only_if 时生效，返回是否改到（重复点击只生效一次）。"""
+    if not fields or set(fields) - set(_QUESTION_FIELDS):
+        raise ValueError(f"assistant_questions 只能改 {'、'.join(_QUESTION_FIELDS)}")
+    if fields.get("answer") is not None:
+        fields["answer"] = _json.dumps(fields["answer"], ensure_ascii=False)
+    with _write_connection() as conn:
+        return conn.execute(
+            f"UPDATE assistant_questions SET {', '.join(f'{key}=?' for key in fields)}"
+            f" WHERE id=? AND status IN ({','.join('?' * len(only_if))})",
+            (*fields.values(), question_id, *only_if)).rowcount > 0
+
+
+def expire_questions(subject_kind: str, subject: str, before: str) -> int:
+    """某对象问出去（还没问的按生成时间）早于 before（UTC）仍没答的问题置为过期。"""
+    with _write_connection() as conn:
+        return conn.execute("UPDATE assistant_questions SET status='expired' WHERE subject_kind=? AND subject=?"
+                            " AND status IN ('pending','asked') AND COALESCE(asked_at, created_at)<?",
+                            (subject_kind, subject, before)).rowcount
+
+
+def count_questions_asked(subject_kind: str, subject: str, since: str) -> int:
+    with closing(get_conn()) as conn:
+        return conn.execute("SELECT COUNT(*) FROM assistant_questions WHERE subject_kind=? AND subject=?"
+                            " AND asked_at>=?", (subject_kind, subject, since)).fetchone()[0]
+
+
+def last_onboarding_progress(project: str) -> str | None:
+    """本项目最近一次「推进」的时间（UTC 文本）：回答启动问题、审建议、改档案、登记干系人、人工标记清单项、
+    新里程碑、新会议。"""
+    with closing(get_conn()) as conn:
+        return conn.execute(
+            "SELECT MAX(at) FROM ("
+            " SELECT MAX(answered_at) AS at FROM assistant_questions"
+            "  WHERE subject_kind='project' AND subject=?1 AND status='answered'"
+            " UNION ALL SELECT MAX(reviewed_at) FROM candidates WHERE project=?1 AND status IN ('approved','ignored')"
+            " UNION ALL SELECT MAX(created_at) FROM project_profile_changes WHERE project=?1"
+            " UNION ALL SELECT MAX(updated_at) FROM project_people WHERE project=?1"
+            " UNION ALL SELECT MAX(updated_at) FROM onboarding_marks"
+            "  WHERE subject_kind='project' AND subject=?1 AND actor!='' AND substr(step,1,1)!='~'"
+            " UNION ALL SELECT datetime(MAX(created_at),'utc') FROM facts WHERE project=?1 AND type='milestone'"
+            " UNION ALL SELECT datetime(MAX(created_at),'utc') FROM meetings WHERE project=?1)",
+            (project,)).fetchone()[0]
+
+
+def count_dated_milestones(project: str) -> int:
+    with closing(get_conn()) as conn:
+        return conn.execute("SELECT COUNT(*) FROM facts WHERE project=? AND status='active' AND type='milestone'"
+                            " AND COALESCE(due_date,'')!=''", (project,)).fetchone()[0]
+
+
+def count_project_meetings(project: str) -> int:
+    with closing(get_conn()) as conn:
+        return conn.execute("SELECT COUNT(*) FROM meetings WHERE project=? AND status='active'",
+                            (project,)).fetchone()[0]
+
+
+def user_activity(open_id: str, since: str = "1970-01-01 00:00:00") -> dict[str, int]:
+    """某人 since（UTC 文本）之后的活动量：对话轮数 turns、上传纪要份数 uploads、审过的建议条数 reviews。"""
+    with closing(get_conn()) as conn:
+        row = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM agent_traces WHERE tool='__turn__' AND open_id=?1"
+            "  AND created_at>=datetime(?2,'localtime')) AS turns,"
+            " (SELECT COUNT(*) FROM meeting_sources WHERE uploader=?1"
+            "  AND received_at>=datetime(?2,'localtime')) AS uploads,"
+            " (SELECT COUNT(*) FROM candidates WHERE reviewer=?1 AND reviewed_at>=?2) AS reviews",
+            (open_id, since)).fetchone()
+    return dict(row)
+
+
+def touch_profile_value(project: str, key: str) -> bool:
+    """复核题答「还对」时刷新一栏的 updated_at，重新计复核周期；值没变，不写修改记录。"""
+    with _write_connection() as conn:
+        return conn.execute("UPDATE project_profiles SET updated_at=CURRENT_TIMESTAMP WHERE project=? AND key=?",
+                            (project, key)).rowcount > 0

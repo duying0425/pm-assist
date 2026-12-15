@@ -7,6 +7,7 @@ paths, dates, sizes, IDs, totals and hints for narrowing the query.
 """
 from __future__ import annotations
 
+import re
 import time
 
 import access
@@ -15,6 +16,7 @@ from agent import Ctx, ToolError, tool
 import db
 import ledger
 import meetings
+import onboarding
 import people
 import workspace
 
@@ -85,6 +87,13 @@ def _current_user(ctx: Ctx) -> dict:
 
 def _meeting_offer(ctx: Ctx) -> bool:
     return access.offers_meeting_tools(ctx.user, ctx.chat_type)
+
+
+def _has_open_questions(ctx: Ctx) -> bool:
+    """本轮开始时本人有没有待答的启动问题（offer 每次请求模型前都会查，结果留在 ctx.cache）。"""
+    if "open_questions" not in ctx.cache:
+        ctx.cache["open_questions"] = bool(onboarding.open_questions(ctx.user))
+    return ctx.cache["open_questions"]
 
 
 def _bound_people_project(ctx: Ctx) -> str | None:
@@ -569,6 +578,30 @@ def schedule_task(args, ctx):
     _trace(ctx, f"schedule_task({item['when_text']}) → 待确认")
     return {"when": item["when_text"], "first_run": item["first_run"],
             "note": "确认卡片会在你的答复之后发送，用户确认后定时任务才生效。"}
+
+
+@tool("answer_question",
+      "用户的话回答了系统提示「待答问题」里的某一题时，用它交回答案。答案会直接记下（档案、干系人、本人别名，用户可撤销）"
+      "或进入待审建议（关键日期、不认识的人、单位和部门），返回里会说明是哪一种。用户没有明确回答时不要调用；"
+      "其他要记进台账的内容仍用 propose_ledger_changes。",
+      {"question_id": {"type": "string", "description": "待答问题的编号，如 Q12"},
+       "answer": {"type": "string", "description": "整理后的答案。选择题照抄选项；多条用换行分开；"
+                                                  "关键日期每行写「YYYY-MM-DD 事件」"}},
+      required=("question_id", "answer"), mode="ask", parallel=False,
+      offer=lambda ctx: ctx.depth == 0 and ctx.chat_type == "p2p" and _has_open_questions(ctx))
+def answer_question(args, ctx):
+    number = str(args["question_id"]).strip().upper().removeprefix("Q")
+    waiting = {row["id"] for row in onboarding.open_questions(_current_user(ctx))}   # 管理员在对话里也只答本人项目的
+    if not number.isdecimal() or int(number) not in waiting:
+        raise ToolError("invalid_argument", f"待答问题里没有 {args['question_id']}，可能已经答过。",
+                        "编号以系统提示「待答问题」为准：" + "、".join(f"Q{i}" for i in sorted(waiting)))
+    result = onboarding.answer(int(number), args["answer"], ctx.user["open_id"])
+    if not result["ok"]:
+        raise ToolError("invalid_argument", result["text"], "改好后再交；用户没说清楚的，直接问用户。")
+    ctx.answered.append({"q": int(number)})
+    _trace(ctx, f"answer_question(Q{number})")
+    return {"recorded": result["text"], "waiting_review": result["pending"],
+            "note": "在答复里用一句话说明记下了什么；服务端会另发带撤销按钮的卡片。"}
 
 
 @tool("ask_user",

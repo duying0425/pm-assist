@@ -185,6 +185,11 @@ def _resolve(raw: dict) -> dict:
     return {"unknown": text}
 
 
+def resolve_person(ref: str) -> dict:
+    """按姓名、别名或 P 编号找人，返回值同 _resolve；同名多人时抛 StakeholderError 要求写 P 编号。"""
+    return _resolve({"person": ref})
+
+
 def validate_change(op: str, raw: dict, project: str) -> dict:
     """{"person": 姓名或 P 编号, "role", "side", "duty", "influence", 可带 "new_person"} → payload。
 

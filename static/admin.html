@@ -95,6 +95,10 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
 .org-drop.dragging{border-color:#93c5fd;color:#1e40af;background:#eff6ff}
 .org-drop.drop-ok{background:#dbeafe}
 .org-meta{font-size:12px;color:var(--muted)}
+
+/* Onboarding 启动清单 */
+.ob-bar{flex:1;height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden;min-width:120px;max-width:220px}
+.ob-bar>i{display:block;height:100%;background:var(--primary,#2563eb);border-radius:4px}
 </style>
 </head>
 <body>
@@ -217,8 +221,19 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
       <button class="btn" onclick="loadProjectPage()">刷新</button>
     </div>
     <p class="org-meta" style="margin:-4px 0 10px">项目档案只放框架信息（定位、客户、阶段、目标、范围、关注点等），助手对话时会参考；里程碑、风险、待办仍记在台账里。干系人是人员树里的人在本项目的角色，影响力只有本项目 PM 和管理员看得到。</p>
+    <div id="ob-started" class="table-wrap" style="margin:0 0 14px" hidden><table>
+      <thead><tr><th>启动中的项目</th><th>阶段</th><th style="width:240px">就绪度</th><th style="width:110px">最近推进</th></tr></thead>
+      <tbody id="ob-started-rows"></tbody></table></div>
     <div id="proj-empty" class="org-meta" hidden>你还没有可管理的项目。</div>
     <div id="proj-body">
+      <div id="ob-block">
+        <div class="toolbar" style="margin-top:0">
+          <span class="toolbar-label">启动清单</span>
+          <span id="ob-meta" style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap"></span>
+          <span id="ob-actions" style="margin-left:auto"></span>
+        </div>
+        <div id="ob-content"></div>
+      </div>
       <div class="toolbar" style="margin-top:8px">
         <span class="toolbar-label">项目档案</span>
         <span id="profile-gaps" style="font-size:12px;color:var(--muted)"></span>
@@ -833,8 +848,8 @@ async function showSettingHistory(){
 
 // ── Projects：档案、干系人、本项目设置 ──────────────────────────
 // 栏目（project_profile.define）、项目角色（stakeholders.ROLES）、可按项目设置的参数（settings per_project）
-// 都来自后端声明：新增栏目或参数不用改这里。
-let projProfile=null, projPeople=null, projSettings=null;
+// 都来自后端声明：新增栏目或参数不用改这里。启动清单（onboarding）同样只做展示和转发，就绪度、停滞、阶段都在后端算。
+let projProfile=null, projPeople=null, projSettings=null, projOnboarding=null;
 const curProj=()=>document.getElementById('proj-pick').value;
 const projBase=()=>'/projects/'+encodeURIComponent(curProj());
 async function loadProjects(){
@@ -851,8 +866,111 @@ async function loadProjects(){
 async function loadProjectPage(push=false){
   if(!curProj())return;
   if(push) history.pushState({tab:'projects'}, '', '?tab=projects&project='+encodeURIComponent(curProj()));
-  [projProfile,projPeople,projSettings]=await Promise.all([api('GET',projBase()+'/profile'),api('GET',projBase()+'/people'),api('GET',projBase()+'/settings')]);
-  renderProfile(); renderPeople(); renderProjectSettings();
+  [projProfile,projPeople,projSettings,projOnboarding]=await Promise.all([api('GET',projBase()+'/profile'),api('GET',projBase()+'/people'),
+    api('GET',projBase()+'/settings'),api('GET',projBase()+'/onboarding'),loadStartedProjects()]);
+  renderProfile(); renderPeople(); renderProjectSettings(); renderOnboarding();
+}
+// 管理员看的全部启动中项目，停滞的在前（顺序由后端给）。
+async function loadStartedProjects(){
+  const rows=isAdmin()?(await api('GET','/onboarding/projects')).projects:[];
+  document.getElementById('ob-started').hidden=!rows.length;
+  document.getElementById('ob-started-rows').innerHTML=rows.map(r=>`<tr>
+    <td><button class="btn btn-sm" data-name="${escA(r.project)}" onclick="pickProject(this.dataset.name)">${esc(r.project)}</button></td>
+    <td style="font-size:12px">${esc(r.stage)} ${r.stalled?bdg(`已 ${r.idle_workdays} 个工作日没有推进`,'#fee2e2','#991b1b'):''}</td>
+    <td><div style="display:flex;align-items:center;gap:8px">${obBar(r.readiness)}<span class="date">${r.readiness}%</span></div></td>
+    <td class="date">${esc(r.last_progress||'—')}</td></tr>`).join('');
+}
+function pickProject(name){
+  document.getElementById('proj-pick').value=name;
+  loadProjectPage(true);
+}
+function obBar(pct){
+  return`<span class="ob-bar" role="progressbar" aria-label="就绪度" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct}%"></i></span>`;
+}
+const OB_STATE={done:['已完成','#dcfce7','#166534'],na:['不适用','#f1f5f9','#64748b'],skipped:['已跳过','#fef9c3','#854d0e'],later:['稍后再说','#fef9c3','#854d0e'],open:['未完成','#fee2e2','#991b1b']};
+const OB_QSTATE={pending:['待问','#f1f5f9','#64748b'],asked:['已问','#dbeafe','#1e40af'],answered:['已答','#dcfce7','#166534'],skipped:['已跳过','#fef9c3','#854d0e'],expired:['已作废','#f1f5f9','#64748b']};
+function obStateBadge(s,until){
+  const[txt,bg,fg]=OB_STATE[s]||OB_STATE.open;
+  return bdg(s==='later'&&until?`稍后（到 ${until}）`:txt,bg,fg);
+}
+function renderOnboarding(){
+  const v=projOnboarding, body=document.getElementById('ob-content');
+  if(!v.enrolled){
+    body.innerHTML='<p style="color:var(--muted);font-size:13px;margin:4px 0 8px">本项目没有走启动流程。要打开，把下面「本项目设置」里的「启动流程」改为「走启动流程」。</p>';
+    document.getElementById('ob-meta').innerHTML='';
+    document.getElementById('ob-actions').innerHTML='';
+    return;
+  }
+  const meta=[bdg(v.stage,'#e0e7ff','#3730a3'), obBar(v.readiness), `<span>${v.readiness}%（达到 ${v.ready_percent}% 算就绪）</span>`];
+  if(v.last_progress) meta.push(`<span>最近推进 ${esc(v.last_progress)}</span>`);
+  if(v.stalled) meta.push(bdg(`已 ${v.idle_workdays} 个工作日没有推进`,'#fee2e2','#991b1b'));
+  if(v.suspended_until) meta.push(bdg(`挂起到 ${v.suspended_until}`,'#fef3c7','#92400e'));
+  document.getElementById('ob-meta').innerHTML=meta.join('');
+  document.getElementById('ob-actions').innerHTML=v.suspended_until
+    ?`<button class="btn btn-sm" onclick="resumeOnboarding()">恢复</button>`
+    :`<button class="btn btn-sm" onclick="suspendOnboarding()">挂起…</button>`;
+  const rows=(v.steps||[]).filter(s=>s.weight>0);
+  body.innerHTML=`
+    <div class="table-wrap"><table>
+      <thead><tr><th style="width:170px">清单项</th><th style="width:110px">状态</th><th>说明</th><th style="width:220px;text-align:right">操作</th></tr></thead>
+      <tbody>${rows.map(s=>`<tr>
+        <td style="font-size:13px;font-weight:600">${esc(s.label)}</td>
+        <td>${obStateBadge(s.state,s.until)}</td>
+        <td style="font-size:12px;white-space:pre-line">${esc(s.detail||'—')}${s.state==='open'&&s.hint?`<div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(s.hint.replaceAll('`',''))}</div>`:''}</td>
+        <td style="text-align:right"><div class="actions" style="justify-content:flex-end">
+          ${s.state==='open'?`<button class="btn btn-sm" onclick="markOnboarding('${escA(s.key)}','skipped')">跳过</button>
+          <button class="btn btn-sm" onclick="laterOnboarding('${escA(s.key)}')">稍后</button>
+          <button class="btn btn-sm" onclick="markOnboarding('${escA(s.key)}','na')">不适用</button>`:''}
+          ${s.marked?`<button class="btn btn-sm" onclick="markOnboarding('${escA(s.key)}','clear')">撤销标记</button>`:''}
+        </div></td>
+      </tr>`).join('')}</tbody></table></div>
+    <div class="toolbar" style="margin-top:14px">
+      <span class="toolbar-label">待答问题</span>
+      <span id="ob-qcount" style="font-size:12px;color:var(--muted)"></span>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th style="width:64px">编号</th><th>问题</th><th style="width:90px">状态</th><th style="width:34%">记下的内容</th></tr></thead>
+      <tbody id="ob-questions"></tbody></table></div>`;
+  renderOnboardingQuestions(v.questions||[]);
+}
+function renderOnboardingQuestions(qs){
+  const open=['pending','asked'], ordered=[...qs.filter(q=>open.includes(q.status)),...qs.filter(q=>!open.includes(q.status))];
+  document.getElementById('ob-qcount').textContent=ordered.length?`${ordered.filter(q=>open.includes(q.status)).length} 题未答`:'';
+  document.getElementById('ob-questions').innerHTML=ordered.length?ordered.map(q=>{
+    const[txt,bg,fg]=OB_QSTATE[q.status]||OB_QSTATE.pending;
+    return`<tr>
+      <td style="font-size:12px;font-weight:600">Q${q.id}</td>
+      <td style="font-size:12px">${esc(q.text)}</td>
+      <td>${bdg(txt,bg,fg)}</td>
+      <td style="font-size:12px;color:var(--muted);white-space:pre-line;overflow-wrap:anywhere">${esc(q.answer||'')}</td>
+    </tr>`;
+  }).join(''):'<tr><td colspan="4" style="color:var(--muted)">还没有问过问题。</td></tr>';
+}
+async function postOnboarding(path,data){
+  projOnboarding=await api('POST',projBase()+'/onboarding/'+path,data);
+  renderOnboarding();
+  await loadStartedProjects();
+}
+async function markOnboarding(stepKey,state){
+  await postOnboarding('marks',{step:stepKey,state});
+}
+function laterOnboarding(stepKey){
+  openModal(`${curProj()} · 稍后再说`, `<div class="fg"><label>几天内不再问</label><input id="ob-days" type="number" min="1" max="365" value="7"></div>
+    <p style="font-size:12px;color:var(--muted)">到期的清单项会自动回到未完成。</p>`, async()=>{
+    await postOnboarding('marks',{step:stepKey,state:'later',days:parseInt(document.getElementById('ob-days').value,10)});
+  });
+}
+function suspendOnboarding(){
+  const iso=new Date(Date.now()+(14*24+8)*36e5).toISOString().slice(0,10);   // 北京时间两周后
+  openModal(`${curProj()} · 挂起启动清单`, `<div class="fg"><label>挂起到</label><input id="ob-until" type="date" value="${iso}"></div>
+    <p style="font-size:12px;color:var(--muted)">挂起期间不发问题和提醒；有推进或到期时自动恢复。</p>`, async()=>{
+    const v=document.getElementById('ob-until').value;
+    if(!v){alert('请选择日期');throw new Error('no date');}
+    await postOnboarding('suspend',{until:v});
+  });
+}
+async function resumeOnboarding(){
+  await postOnboarding('suspend',{until:null});
 }
 function renderProfile(){
   const gaps=projProfile.fields.filter(f=>f.required&&!f.filled).map(f=>f.label);
@@ -1178,7 +1296,7 @@ async function init(){
   if(tab!=='stats'){projects=await api('GET','/projects');updateProjSelects();}
   _noPush=true;
   await showTab(tab, false);
-  history.replaceState({tab, edit:editId||undefined}, '', editId?`?tab=${tab}&edit=${editId}`:`?tab=${tab}`);
+  history.replaceState({tab, edit:editId||undefined}, '', p.get('tab')?location.search:`?tab=${tab}`);
   if(editId){
     if(tab==='facts') editFact(editId);
     else if(tab==='todos') editTodo(editId);

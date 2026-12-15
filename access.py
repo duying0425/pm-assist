@@ -197,12 +197,17 @@ def needs_admin(target_type: str, payload: dict | None = None) -> bool:
     return target_type in ADMIN_TARGETS or bool((payload or {}).get("new_person"))
 
 
-def reviewers(project: str, target_type: str = "", payload: dict | None = None) -> list[dict]:
-    """Who should see a queued change of this target type from this project."""
+def admins() -> list[dict]:
+    """在用的系统管理员。"""
     import db
 
+    return [user for user in db.list_users(status="active") if is_active_admin(user)]
+
+
+def reviewers(project: str, target_type: str = "", payload: dict | None = None) -> list[dict]:
+    """Who should see a queued change of this target type from this project."""
     if needs_admin(target_type, payload):
-        return [user for user in db.list_users(status="active") if is_active_admin(user)]
+        return admins()
     return project_reviewers(project)
 
 

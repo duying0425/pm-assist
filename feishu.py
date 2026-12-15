@@ -1675,8 +1675,8 @@ def continuation_response(status: str) -> dict:
 # ── 早报卡片 ──────────────────────────────────────────────────
 
 def build_morning_report_card(project_name: str, status_text: str | None,
-                               review_text: str | None, today: str) -> dict:
-    """每日早报卡片：AI 项目状态汇报 + 可选 AI 洗盘摘要。"""
+                               review_text: str | None, today: str, extra: str = "") -> dict:
+    """每日早报卡片：AI 项目状态汇报 + 可选 AI 洗盘摘要 + 可选附加段（如启动清单进度）。"""
     elements: list = []
 
     if status_text:
@@ -1688,8 +1688,53 @@ def build_morning_report_card(project_name: str, status_text: str | None,
         elements.append({"tag": "hr"})
         elements.append(_md(f"**🤖 AI洗盘报告**\n{review_text}"))
 
+    if extra:
+        elements.append({"tag": "hr"})
+        elements.append(_md(extra))
+
     header_title = f"📋 {today} {project_name}早报" if project_name else f"📋 {today} 综合早报"
     return _card(elements, header=_header(header_title, "blue"), forward=False)
+
+
+# ── 启动清单、建档问答卡片（冷启动 P5b） ──────────────────────────
+
+def build_onboarding_card(title: str, body: str = "", *, questions=(), buttons=(), color: str = "blue") -> dict:
+    """启动清单相关的卡片都用它：Markdown 正文 + 逐题问答 + 底部按钮。文字由 onboarding.py 生成。
+
+    questions 是问题行（db.get_question）。选项渲染成按钮（选择题的选项，或 short / open 题的「不适用」），
+    另有「跳过」；已答的显示记下的内容和「撤销」。按钮带本题 q 和全卡 qs，点击后按当前状态重画整张卡。"""
+    elements = [_md(body)] if body else []
+    qids = [row["id"] for row in questions]
+
+    def button(text: str, action: str, question_id: int, **value) -> dict:
+        return {"tag": "button", "type": "default", "text": {"tag": "plain_text", "content": text},
+                "value": {"action": f"onboarding_{action}", "q": question_id, "qs": qids, **value}}
+
+    def rows_of(items: list[dict]) -> list[dict]:
+        return [_button_row(items[i:i + 4]) for i in range(0, len(items), 4)]
+
+    for row in questions:
+        if elements:
+            elements.append({"tag": "hr"})
+        status, answered = row["status"], row["answer"] or {}
+        lines, actions = [f"**Q{row['id']}** {row['text']}"], []
+        if status == "answered":
+            lines.append(f"✅ {answered.get('text', '已记下')}")
+            if answered.get("undo"):
+                actions.append(button("撤销", "undo", row["id"]))
+        elif status in ("skipped", "expired"):
+            lines.append("⏭ 已跳过" if status == "skipped" else "已经不用答了")
+        else:
+            if row["reason"]:
+                lines.append(f"<font color='grey'>{row['reason']}</font>")
+            if row["kind"] != "choice":
+                lines.append(f"私聊直接回复，如「Q{row['id']}：……」")
+            actions = [button(option, "answer", row["id"], answer=option) for option in row["options"]]
+            actions.append(button("跳过", "skip", row["id"]))
+        elements += [_md("\n".join(lines)), *rows_of(actions)]
+    if buttons:
+        elements += [{"tag": "hr"}, *rows_of(list(buttons))]
+    return _card(elements, header=_header(title, color), forward=False)
 
 
 # ── 人员信息卡片 ──────────────────────────────────────────────
