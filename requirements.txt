@@ -5,3 +5,4 @@ openai>=1.30.0
 python-dotenv>=1.0.0
 apscheduler>=3.10.0
 PyYAML>=6.0.2
+PyJWT[crypto]>=2.8

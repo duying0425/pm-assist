@@ -61,3 +61,11 @@ HUB_ADMIN_API_KEY = os.getenv("HUB_ADMIN_API_KEY", "")
 HUB_TOKEN_DB_PATH = os.getenv(
     "HUB_TOKEN_DB_PATH", os.path.join(os.path.dirname(__file__), "data", "hub_tokens.sqlite3")
 )
+# OAuth 2.1 授权服务器（hub_oauth_store.py / hub_oauth_keys.py 使用）
+HUB_OAUTH_DB_PATH = os.getenv(
+    "HUB_OAUTH_DB_PATH", os.path.join(os.path.dirname(__file__), "data", "hub_oauth.sqlite3")
+)
+# ES256 签名钥匙目录，每把钥匙一个 PEM 文件
+HUB_OAUTH_KEY_DIR = os.getenv(
+    "HUB_OAUTH_KEY_DIR", os.path.join(os.path.dirname(__file__), "data", "oauth_keys")
+)
