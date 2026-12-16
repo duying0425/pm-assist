@@ -20,6 +20,7 @@ from datetime import date, timedelta
 from statistics import median
 
 import absorb
+import coverage
 import db
 import gates
 import meetings
@@ -27,6 +28,7 @@ import people
 import project_profile
 import reconcile
 import similarity
+import sources
 import stakeholders
 import templates
 
@@ -91,6 +93,7 @@ def listed(items: list[dict], limit: int = LISTED) -> list[dict]:
 
 def pick_messages(project: str, items: list[dict], limit: int, today: date, hint: str = "") -> list[dict]:
     rows = "\n".join(f"{number} | {item['ref']} | {item['source_date'] or '日期不明'} | {chars_of(item)} 字"
+                     + (" | 读过" if item["absorbed_at"] and not sources.pending_chars(item) else "")
                      for number, item in enumerate(items, 1))
     known = project_profile.for_consumer(project, "absorb", "pm")
     user = "\n\n".join(filter(None, [
@@ -480,8 +483,25 @@ _BASELINE = """你是项目经理的台账助手。这个项目刚开始用台�
 5. title 不超过 30 字，body 一两句话说清来龙去脉（不超过 120 字）。"""
 
 
-def baseline_system(floor: int, limit: int) -> str:
-    return _BASELINE.format(importance=absorb.IMPORTANCE_RULE.format(floor=floor), limit=limit)
+_FRESH, _FILLING = ("这个项目刚开始用台账，现在要根据一份资料建立最初的基线",
+                    "这个项目的台账已经用了一段时间，但不一定记全了，现在要根据一份资料查漏补缺")
+
+
+def baseline_system(floor: int, limit: int, *, filling: bool = False) -> str:
+    """基线建档的系统提示；filling：台账已经用起来了，这次只找漏记的。"""
+    text = _BASELINE.format(importance=absorb.IMPORTANCE_RULE.format(floor=floor), limit=limit)
+    if not filling:
+        return text
+    return text.replace(_FRESH, _FILLING) + (
+        "\n6. 「记忆」里已经有的（说法不同也算同一件事）不要再提成新的，用 confirm；只提台账里没有的。")
+
+
+def fill_hint(project: str, today: date) -> str:
+    """查漏时附给挑资料那一步的要求：偏向没读过的、最可能写着漏记事项的，并说明现在看着缺什么。"""
+    return "\n".join([
+        "这个项目的台账已经用起来了，这次是查漏：挑最可能写着台账没记的事的资料，优先当前在用的计划、最近的周报和会议纪要。"
+        "标了「读过」的内容已经进过台账，除非要靠它补档案，不要再挑；归档的、旧版本的、单项技术资料不挑。",
+        *(f"- {line}" for line in coverage.gaps(project, today))])
 
 
 def current_only(proposals: list[dict], doc: dict, today: date, recent_days: int) -> list[dict]:

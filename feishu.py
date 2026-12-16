@@ -1726,13 +1726,15 @@ def build_morning_report_card(project_name: str, status_text: str | None,
 
 # ── 启动清单、建档问答卡片（冷启动 P5b） ──────────────────────────
 
-def build_onboarding_card(title: str, body: str = "", *, questions=(), buttons=(), color: str = "blue") -> dict:
-    """启动清单相关的卡片都用它：Markdown 正文 + 逐题问答 + 底部按钮。文字由 onboarding.py 生成。
+def build_onboarding_card(title: str, body: str = "", *, questions=(), qids=None, form=None, buttons=(),
+                          color: str = "blue") -> dict:
+    """启动清单相关的卡片都用它：Markdown 正文 + 逐题问答 + 表单 + 底部按钮。文字由 onboarding.py 生成。
 
-    questions 是问题行（db.get_question）。选项渲染成按钮（选择题的选项，或 short / open 题的「不适用」），
-    另有「跳过」；已答的显示记下的内容和「撤销」。按钮带本题 q 和全卡 qs，点击后按当前状态重画整张卡。"""
+    questions 是问题行（db.get_question）。没答的把选项渲染成按钮，另有「跳过」；已答的显示记下的内容和「撤销」。
+    按钮带本题 q 和全卡 qs（qids，不写时就是 questions 的题号），点击后按当前状态重画整张卡。
+    form = (rows, submit)：要打字的题放在一张表单里一次提交，写法同 build_form_card。"""
     elements = [_md(body)] if body else []
-    qids = [row["id"] for row in questions]
+    qids = [row["id"] for row in questions] if qids is None else list(qids)
 
     def button(text: str, action: str, question_id: int, **value) -> dict:
         return {"tag": "button", "type": "default", "text": {"tag": "plain_text", "content": text},
@@ -1755,17 +1757,27 @@ def build_onboarding_card(title: str, body: str = "", *, questions=(), buttons=(
         else:
             if row["reason"]:
                 lines.append(f"<font color='grey'>{row['reason']}</font>")
-            if row["kind"] != "choice":
-                lines.append(f"私聊直接回复，如「Q{row['id']}：……」")
             actions = [button(option, "answer", row["id"], answer=option) for option in row["options"]]
             actions.append(button("跳过", "skip", row["id"]))
         elements += [_md("\n".join(lines)), *rows_of(actions)]
+    if form:
+        elements += [*([{"tag": "hr"}] if elements else []), _form(*form)]
     if buttons:
         elements += [{"tag": "hr"}, *rows_of(list(buttons))]
     return _card(elements, header=_header(title, color), forward=False)
 
 
 FORM_OPTION_CHARS = 60
+FORM_INPUT_CHARS = 1000    # 飞书输入框的上限
+FORM_NONE = "none"         # 下拉框里「不填」「先不答」的值
+
+
+def safe_text(text, limit: int = 0) -> str:
+    """资料里来的、人填的文字放进卡片：压成一行，尖括号转义（避免被当成 @ 或标签）。"""
+    line = " ".join(str(text or "").split())
+    if limit and len(line) > limit:
+        line = line[:limit - 1] + "…"
+    return line.replace("<", "&#60;").replace(">", "&#62;")
 
 
 def build_form_card(title: str, rows, *, submit: tuple[str, dict], buttons=(), color: str = "blue") -> dict:
@@ -1777,6 +1789,13 @@ def build_form_card(title: str, rows, *, submit: tuple[str, dict], buttons=(), c
     - "multi": {"name", "options", "placeholder"}：多选，默认都不选
     提交后飞书把各控件的值放在回调的 action.form_value（{name: 文本、选中的值或值的列表}）。
     submit = (按钮文字, 回调 value)；buttons 是表单外的普通按钮，样式同 build_onboarding_card。"""
+    elements = [_form(rows, submit)]
+    if buttons:
+        elements.append(_button_row(list(buttons)))
+    return _card(elements, header=_header(title, color), forward=False)
+
+
+def _form(rows, submit: tuple[str, dict]) -> dict:
     def plain(text: str) -> dict:
         return {"tag": "plain_text", "content": text}
 
@@ -1803,10 +1822,7 @@ def build_form_card(title: str, rows, *, submit: tuple[str, dict], buttons=(), c
     text, value = submit
     inside.append({"tag": "button", "name": "submit", "type": "primary", "text": plain(text),
                    "form_action_type": "submit", "behaviors": [{"type": "callback", "value": value}]})
-    elements = [{"tag": "form", "name": "form", "elements": inside}]
-    if buttons:
-        elements.append(_button_row(list(buttons)))
-    return _card(elements, header=_header(title, color), forward=False)
+    return {"tag": "form", "name": "form", "elements": inside}
 
 
 def card_bytes(card: dict) -> int:

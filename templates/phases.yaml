@@ -1,0 +1,31 @@
+# 项目处在哪个阶段，问什么、先看哪些资料。改这里不用改代码；启动时会校验，写错会报错。
+# 阶段名和档案「当前阶段」的选项一一对应。每个阶段可以写：
+#   clues  挑资料时先看什么（附给模型参考）
+#   skip   这个阶段不问的题（问题键：profile:栏目、milestones:start）
+#   asks   换个问法（问题键: 问法）
+#   closed 不再推进：不提问、不提醒、不自动读资料、早报不显示启动进度；阶段改掉后自动恢复
+立项:
+  clues: [立项申请和批复, 合同、技术协议或意向书, 项目启动会材料]
+需求:
+  clues: [需求清单和客户输入, SOW、技术协议, 项目计划]
+设计:
+  clues: [总体方案和设计说明, 项目计划和里程碑表, 方案评审纪要]
+  skip: [milestones:start]
+开发:
+  clues: [版本计划和开发周报, 样件和供应商交付计划, 近期会议纪要和问题清单]
+  skip: [milestones:start]
+联调测试:
+  clues: [测试计划和测试报告, 问题清单, 近期会议纪要和周报]
+  skip: [milestones:start]
+验收:
+  clues: [验收标准和验收报告, 遗留问题清单, 交付清单]
+  skip: [milestones:start]
+  asks:
+    milestones: 验收和交付还剩哪些关键日期？每行一个：日期 事件
+量产维护:
+  clues: [版本发布记录, 现场问题和客户反馈清单, 维护或服务约定]
+  skip: [milestones:start, profile:deliverables, profile:scope_out]
+  asks:
+    milestones: 接下来 3 个月有哪些版本发布、交付或客户节点？每行一个：日期 事件
+收尾:
+  closed: true

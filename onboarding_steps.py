@@ -19,6 +19,7 @@ import db
 import onboarding
 import people
 import project_profile
+import sources
 import stakeholders
 import templates
 import workspace
@@ -38,21 +39,39 @@ def _queue(project: str, proposals: list[dict], source: str) -> tuple[int, int, 
     return len(ids), len(proposals) - len(ids) - len(dropped), dropped
 
 
+# ── 这道题现在问不问 ───────────────────────────────────────────
+
+@onboarding.register_rule
+def _by_phase(project: str, now):
+    """这个阶段用不着的不问（templates/phases.yaml）；收尾的项目什么都不问。"""
+    phase = templates.phase_of(project)
+    return lambda item, ask: "never" if phase.closed or ask.key in phase.skip else ""
+
+
+@onboarding.register_rule
+def _after_reading(project: str, now):
+    """草稿卡上等着确认的不另外问；马上要从资料里读的先不问，读完了资料里没有的再问。"""
+    drafted, coming = bootstrap.drafted(project), bootstrap.awaited(project, now)
+
+    def judge(item: onboarding.Step, ask: Ask) -> str:
+        if ask.key in drafted:
+            return "never"
+        if "profile" in coming and ask.key not in bootstrap.FIRST_QUESTIONS:
+            return "later"
+        return "later" if "ledger" in coming and item.key == "milestones" else ""
+    return judge
+
+
 # ── 项目档案 ────────────────────────────────────────────────
 
 def _field_ask(project: str, item: project_profile.Field, na_option: str = "") -> Ask:
-    """一个档案栏目的问题；项目选了模板时用模板的问法、说明和选项。"""
-    custom, reason = templates.override(project, item.key), item.placeholder or item.description
+    """一个档案栏目的问题；项目选了模板时用模板的问法、说明和选项，阶段另有问法的用阶段的。"""
+    key, custom = f"profile:{item.key}", templates.override(project, item.key)
+    reason = item.placeholder or item.description
     if item.key == "regular_meetings" and (template := templates.of(project)) and template.meetings:
         reason = "这类项目常见：" + item.inline(template.meetings)
-    return Ask(f"profile:{item.key}", custom.ask or item.ask, _KIND[item.kind],
+    return Ask(key, templates.phase_of(project).wording(key, custom.ask or item.ask), _KIND[item.kind],
                options=custom.options or item.options(), na_option=na_option, reason=custom.reason or reason)
-
-
-def _undrafted(project: str, asks: list[Ask]) -> list[Ask]:
-    """草稿卡上正等着确认的内容不再另外问一遍。"""
-    drafted = bootstrap.drafted(project)
-    return [ask for ask in asks if ask.key not in drafted]
 
 
 def _save_field(project: str, key: str, value: str, actor: str, source: str) -> Answer:
@@ -81,7 +100,7 @@ def _field_step(key: str, *, na_option: str, after=(), questions=None, answer=No
          check=lambda project: Status(key in project_profile.get(project), "已填"
                                       if key in project_profile.get(project) else "还没填"),
          hint=lambda project: f"回答「{item.ask}」，没有就点「{na_option}」",
-         questions=questions or (lambda project: _undrafted(project, [_field_ask(project, item, na_option)])),
+         questions=questions or (lambda project: [_field_ask(project, item, na_option)]),
          answer=answer or _save_field)
 
 
@@ -115,7 +134,7 @@ def _pick_template(project: str, key: str, value: str, actor: str, source: str) 
     return Answer(f"已把「{like[1]}」的客户、类型和例会整理成 {sent} 条待审建议，点「入库」才写进档案", pending=True)
 
 
-step(templates.FIELD, subject="project", label="项目类型", weight=0, ask_weight=4,
+step(templates.FIELD, subject="project", label="项目类型", weight=0, ask_weight=4, essential=True,
      check=lambda project: Status(templates.of(project) is not None),
      hint=lambda project: "选一个最接近的项目类型", questions=_template_asks, answer=_pick_template)
 
@@ -129,9 +148,9 @@ def _check_core(project: str) -> Status:
     return Status(not missing, "还缺" + "、".join(item.label for item in missing) if missing else "已填")
 
 
-step("profile_core", subject="project", label="项目档案", weight=3, check=_check_core,
+step("profile_core", subject="project", label="项目档案", weight=3, essential=True, check=_check_core,
      hint=lambda project: "回答建档问题，或在后台「项目」页填写",
-     questions=lambda project: _undrafted(project, [_field_ask(project, item) for item in _missing_core(project)]),
+     questions=lambda project: [_field_ask(project, item) for item in _missing_core(project)],
      answer=_save_field)
 onboarding.stage_def("建档", lambda project, rows: rows["profile_core"]["settled"])
 
@@ -199,11 +218,11 @@ def _undo_people(project: str, info: dict, actor: str) -> None:
         stakeholders.change(link["id"], {"active": False})
 
 
-step("people_core", subject="project", label="关键干系人", weight=3, check=_check_people,
+step("people_core", subject="project", label="关键干系人", weight=3, essential=True, check=_check_people,
      hint=lambda project: f"告诉我{'、'.join(_core_people(project)[0])}是谁，或在后台「项目」页登记",
-     questions=lambda project: _undrafted(project, [
+     questions=lambda project: [
          Ask(f"people:{role}", f"{role}是谁？可以写几个人，用顿号分开。", "short",
-             reason="登记后，会议和资料里提到的人才能对上号") for role in _core_people(project)[0]]),
+             reason="登记后，会议和资料里提到的人才能对上号") for role in _core_people(project)[0]],
      answer=_link_people)
 
 
@@ -214,21 +233,29 @@ def _binding(project: str) -> dict:
     return workspace.bindings().get(record["id"], {}) if record else {}
 
 
-def _workspace_gap(project: str) -> tuple[str, str]:
-    """(缺什么, 怎么做)；都齐了返回空串。"""
-    binding = _binding(project)
+def _workspace_gap(project: str) -> tuple[str, list[str]]:
+    """(缺什么, 管理员还要依次发的命令)；都齐了是空的。只有一位负责人时，资料作者就算他，不用另设。"""
+    binding, missing, todo = _binding(project), [], []
     if not binding.get("path"):
-        return "还没绑定", f"请管理员私聊发 `/workspace bind {project} NAS路径`"
-    if not binding["model_read"]:
-        return "已绑定，还没允许助手读取", f"请管理员私聊发 `/workspace model {project} on`"
-    if not binding["owner"]:
-        return "已绑定，还没设资料作者", f"请管理员私聊发 `/absorb owner {project} 姓名`"
-    return "", ""
+        missing.append("还没绑定")
+        todo.append(f"`/workspace bind {project} NAS路径`")
+    if not binding.get("model_read", workspace.MODEL_READ_DEFAULT.get()):
+        missing.append("还没允许助手读取")
+        todo.append(f"`/workspace model {project} on`")
+    if not sources.project_owner(project):
+        missing.append("还没设资料作者（资料里的「我」是谁）")
+        todo.append(f"`/absorb owner {project} 姓名`")
+    return "，".join(missing), todo
+
+
+def _workspace_hint(project: str) -> str:
+    todo = _workspace_gap(project)[1]
+    return "请管理员私聊发 " + "，再发 ".join(todo) if todo else ""
 
 
 step("workspace", subject="project", label="工作区", weight=2,
-     check=lambda project: Status(not _workspace_gap(project)[0], _workspace_gap(project)[0] or "已绑定，助手可读"),
-     hint=lambda project: _workspace_gap(project)[1])
+     check=lambda project: Status(not _workspace_gap(project)[1], _workspace_gap(project)[0] or "已绑定，助手可读"),
+     hint=_workspace_hint, admin=lambda project: _workspace_gap(project)[1])
 
 
 # ── 起草档案与基线建档（流程在 bootstrap.py） ───────────────────────────
@@ -272,8 +299,8 @@ def _milestone_asks(project: str) -> list[Ask]:
         asks.append(Ask("milestones:start", "项目哪天开工？写成 2027-01-04 这样。", "short",
                         reason=f"我按「{template.name}」推算{template.milestones[0][0]}、{template.milestones[-1][0]}等 "
                                f"{len(template.milestones)} 个常见里程碑，进待审建议，日期由你核对"))
-    return [*asks, Ask("milestones", "接下来 3 个月有哪些关键日期？每行一个：日期 事件", "open",
-                       reason="例：2027-03-15 样件交付。会先进待审建议")]
+    text = templates.phase_of(project).wording("milestones", "接下来 3 个月有哪些关键日期？每行一个：日期 事件")
+    return [*asks, Ask("milestones", text, "open", reason="例：2027-03-15 样件交付。会先进待审建议")]
 
 
 def _skeleton(project: str, key: str, value: str, actor: str, source: str) -> Answer:
@@ -349,15 +376,16 @@ _field_step("authoritative_docs", na_option="暂时没有", after=("workspace",)
 
 
 def _optional(project: str) -> list[project_profile.Field]:
-    """没有单独列成清单项的选填栏目。"""
+    """没有单独列成清单项的选填栏目；这个阶段用不着的不算缺。"""
     own = {item.key for item in onboarding.steps("project", project)}
+    own |= {key.removeprefix("profile:") for key in templates.phase_of(project).skip}
     return [item for item in project_profile.missing(project, required_only=False)
             if item.ask and not item.required and item.key not in own]
 
 
 step("profile_more", subject="project", label="档案选填栏目", weight=0, ask_weight=1,
      check=lambda project: Status(not _optional(project)), hint=lambda project: "回答建档问题",
-     questions=lambda project: _undrafted(project, [_field_ask(project, item) for item in _optional(project)]),
+     questions=lambda project: [_field_ask(project, item) for item in _optional(project)],
      answer=_save_field)
 
 

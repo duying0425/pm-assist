@@ -8,8 +8,12 @@
 - 清单项完成与否每次由 ``check`` 查数据算，不存库。``onboarding_marks`` 只存人对某项的处理
   （skipped / later / na）和系统记号。项目的：``~enrolled`` 进入启动流程（updated_at 是停滞计时的起点，恢复挂起时
   重记）、``~start:<open_id>`` 已发启动卡、``~daily`` 最近一次发问题的日期、``~stall`` 已发停滞卡张数、``~suspend``
-  挂起、``~recheck`` 停过之后待复核。用户的：``~enrolled``、``~welcome``、``~work_root``、``~nudge``、``~weekly``。
+  挂起、``~recheck`` 停过之后待复核、``~help`` 请过管理员处理（asked 待转告 | sent 已转告）。用户的：``~enrolled``、``~welcome``、``~work_root``、``~nudge``、``~weekly``。
 - 问题（``assistant_questions``）是缺口的快照：缺口没了，问题随之失效；同一对象同一 key 同时只有一个未答问题。
+- 先问什么：必填的（``Step.essential``）没答完之前不问选填的；资料里可能有答案的先不问，这个阶段用不着的不问
+  （``register_rule``，规则在 ``onboarding_steps.py``）。
+- 什么时候发：项目建好后的第一组卡马上发；之后的每日问题、停滞提醒和周小结只在工作日 ``onboarding_ask_hour`` 点以后
+  发。停滞提醒发两次还没推进就自动挂起一段时间，不一直催。阶段是「收尾」的项目不提问、不提醒。
 - 走启动流程的项目：项目级设置 ``onboarding_mode`` 为 on 的。新建项目由 ``projects.on_created`` 钩子自动打开，
   已有项目全局默认 off，行为不变。走启动流程的用户：本版之后激活的（``on_user_activated``）。
 - 写入边界：模型输出不直接写表。例外只有人对助手所提问题的回答（档案栏目、已有人员的干系人登记、本人别名），
@@ -31,6 +35,7 @@ import candidates
 import db
 import projects
 import settings
+import templates
 import workspace
 
 log = logging.getLogger(__name__)
@@ -54,13 +59,21 @@ CARD_QUESTIONS = settings.define(
 QUESTIONS_PER_DAY = settings.define(
     "onboarding_questions_per_day", group=GROUP, label="每天最多问几题", kind="int", default=3, minimum=0,
     maximum=10, unit="题", per_project=True,
-    description="首张问答卡之后，每个项目每天最多再主动问几题；问过还没答的不重复问。0 表示不再主动问，"
-                "只保留停滞提醒。")
+    description="首张问答卡之后，每个项目每个工作日最多再主动问几题；问过还没答的不重复问，积着一张卡那么多没答时不再加，"
+                "必填的没答完不问选填的。0 表示不再主动问，只保留停滞提醒。")
+ASK_HOUR = settings.define(
+    "onboarding_ask_hour", group=GROUP, label="每天几点起提问", kind="int", default=9, minimum=0, maximum=20, unit="点",
+    description="每日问题、停滞提醒和新用户周小结只在工作日（周一至周五）的这个时间以后发，和早报凑在一起。"
+                "新项目的第一张卡、资料起草的卡不受限制；免打扰时段照旧不发。")
 STALL_DAYS = settings.define(
     "onboarding_stall_days", group=GROUP, label="几个工作日没推进算停滞", kind="int", default=5, minimum=1,
     maximum=30, unit="工作日", per_project=True,
     description="推进指回答启动问题、审建议、改档案、登记干系人、新里程碑或新会议。停滞后发提醒卡，"
-                "仍没推进时隔同样天数再发一张，之后改为每周一张。")
+                "仍没推进时隔同样天数再发一张，之后自动挂起，不再催。")
+AUTO_SUSPEND_DAYS = settings.define(
+    "onboarding_auto_suspend_days", group=GROUP, label="没人理时自动挂起几天", kind="int", default=30, minimum=0,
+    maximum=180, unit="天", per_project=True,
+    description="两张停滞提醒之后仍没有推进，启动清单自动挂起这么多天；有推进就提前恢复。0 表示不自动挂起，也不再提醒。")
 EXPIRE_DAYS = settings.define(
     "question_expire_days", group=GROUP, label="问题过期天数", kind="int", default=14, minimum=1, maximum=90,
     unit="天", per_project=True, description="问出去多久没答就作废。缺口还在时会重新生成一道，不补问积压的旧题。")
@@ -78,6 +91,8 @@ SUMMARY_WEEKS = settings.define(
 
 OPEN = ("pending", "asked")
 REST_DAYS = 7        # 跳过的题、答案还在等确认的题，几天内不再问；/onboarding later 的默认天数
+STALL_CARDS = 2      # 停滞提醒最多发几张
+HELP_DAYS = 3        # 请管理员处理后，几天内不重复转告
 NUDGE_WORKDAYS = 2   # 激活几个工作日还没用过时提示一次
 QUIET_REPORT_DAYS = 30   # 启动满这么多天后，早报里只在周一显示
 EASE = {"choice": 1.0, "short": 0.7, "open": 0.4}   # 好答的先问
@@ -109,6 +124,12 @@ def _day(moment: datetime) -> date:
 def workdays_between(start: date, end: date) -> int:
     """start（不含）到 end（含）之间的周一至周五天数；不排除节假日。"""
     return sum((start + timedelta(days=n)).weekday() < 5 for n in range(1, (end - start).days + 1))
+
+
+def _working(now: datetime) -> bool:
+    """现在能不能主动打扰：工作日（不认节假日）、过了提问时间。"""
+    local = now.astimezone(db.SHANGHAI)
+    return local.weekday() < 5 and local.hour >= ASK_HOUR.get()
 
 
 # ── 时段：挂起、降级启动这类「从什么时候到什么时候」存在一条标记的 note 里，「开始/结束」（UTC）用分号隔开，
@@ -203,6 +224,8 @@ class Step:
     roles: tuple[str, ...] = ()                    # 用户清单项只对这些角色生效；空 = 全部
     ask_weight: float = 0                          # 问题排序用的权重，默认同 weight
     review: bool = False                           # 复核已有内容的项：项目已就绪后只主动问这一类
+    essential: bool = False                        # 必填：没答完之前不问别的，起草完和建档结果卡上会列出来
+    admin: Callable[[str], list[str]] | None = None    # 只有管理员能做的项：还要发哪些命令（给管理员看）
     when: Callable[[str], bool] | None = None      # 只在此条件成立时才列这一项（如「接手过已有项目」）；None = 总是
 
 
@@ -212,14 +235,15 @@ _STAGES: list[tuple[str, Callable[[str, dict], bool], Callable[[str, datetime], 
 
 
 def step(key: str, *, subject: str, label: str, weight: int, check, hint, questions=None, answer=None,
-         after=(), templates=(), roles=(), ask_weight: float = 0, review: bool = False, when=None) -> Step:
+         after=(), templates=(), roles=(), ask_weight: float = 0, review: bool = False, when=None,
+         essential: bool = False, admin=None) -> Step:
     """登记一个清单项；声明有误或同键不同义在导入时报错。"""
     if subject not in ("project", "user") or weight < 0:
         raise ValueError(f"onboarding step {key}: bad subject or weight")
     if bool(questions) != bool(answer):
         raise ValueError(f"onboarding step {key}: questions and answer go together")
     item = Step(key, subject, label, weight, check, hint, questions, answer, tuple(after), tuple(templates),
-                tuple(roles), ask_weight or weight, review, when)
+                tuple(roles), ask_weight or weight, review=review, essential=essential, admin=admin, when=when)
     existing = _STEPS.get(key)
     if existing and (existing.subject, existing.label) != (subject, label):
         raise ValueError(f"onboarding step {key} is already declared differently")
@@ -242,9 +266,15 @@ def stage_def(name: str, done: Callable[[str, dict], bool],
     _STAGES.append((name, done, detail))
 
 
-def _template(project: str) -> str:
-    row = db.get_profile(project).get("template")   # 档案栏目 template 在 P5c 声明，之前恒为空
-    return str(row["value"]) if row else ""
+Rule = Callable[[str, datetime], Callable[[Step, Ask], str]]
+_RULES: list[Rule] = []
+
+
+def register_rule(rule: Rule) -> Rule:
+    """登记一条「这道题现在问不问」的规则：rule(项目名, 现在) 返回判断 (清单项, 问题) → 空串 照常问；"later" 先不问，
+    但题还有效、答了照收（如资料里可能有答案）；"never" 现在用不着问，旧题作废。可当装饰器用。"""
+    _RULES.append(rule)
+    return rule
 
 
 def steps(kind: str, subject: str) -> list[Step]:
@@ -254,7 +284,7 @@ def steps(kind: str, subject: str) -> list[Step]:
         return [item for item in _STEPS.values()
                 if item.subject == "user" and (not item.roles or role in item.roles)
                 and (not item.when or item.when(subject))]
-    template = _template(subject)
+    template = getattr(templates.of(subject), "name", "")
     return [item for item in _STEPS.values()
             if item.subject == "project" and (not item.templates or template in item.templates)
             and (not item.when or item.when(subject))]
@@ -340,11 +370,14 @@ def overview(project: str, *, now: datetime | None = None) -> dict:
     by_key = {row["key"]: row for row in rows}
     unfinished, detail = next(((name, detail) for name, done, detail in _STAGES if not done(project, by_key)),
                               (None, None))
+    phase = templates.phase_of(project)
     idle = workdays_between(_day(last), _day(now)) if last else 0
-    stalled = enrolled(project) and not until and not ready and idle >= STALL_DAYS.get(project=project)
+    stalled = (enrolled(project) and not until and not ready and not phase.closed
+               and idle >= STALL_DAYS.get(project=project))
+    paused = "挂起" if until else phase.name if phase.closed else ""
     return {"project": project, "enrolled": enrolled(project), "steps": rows, "readiness": percent, "ready": ready,
-            "stage": "挂起" if until else unfinished or ("已转正" if ready else "补全中"),
-            "stage_detail": detail(project, now) if detail and not until else "", "suspended_until": until,
+            "stage": paused or unfinished or ("已转正" if ready else "补全中"), "closed": phase.closed,
+            "stage_detail": detail(project, now) if detail and not paused else "", "suspended_until": until,
             "last_progress": _day(last).isoformat() if last else "", "idle_workdays": idle, "stalled": stalled}
 
 
@@ -410,18 +443,41 @@ def mark(project: str, ref: str, state: str, actor: str, *, days: int = REST_DAY
 
 # ── 问题 ──────────────────────────────────────────────────
 
-def _asks(kind: str, subject: str, now: datetime) -> list[tuple[Step, Ask]]:
-    """现在该问的，好答、重要的在前。不含已处理的清单项、依赖没完成的、最近跳过或答案还在等确认的。"""
+def _asks(kind: str, subject: str, now: datetime) -> list[tuple[Step, Ask, bool]]:
+    """还有效的题，好答、重要的在前；第三项是现在问不问，规则说「先不问」的为 False（已经问出去的答了照收）。
+
+    不含已处理的清单项、依赖没完成的、最近跳过或答案还在等确认的。"""
     rows = {row["key"]: row for row in status(kind, subject, now=now)}
     resting = {row["key"] for row in db.list_questions(kind, subject, statuses=("skipped", "answered"),
                                                        since=_stamp(now - timedelta(days=REST_DAYS)))
                if row["status"] == "skipped" or (row["answer"] or {}).get("pending")}
-    pool = [(item, ask) for item in steps(kind, subject)
-            if item.questions and rows[item.key]["state"] == "open"
-            and all(rows[dep]["settled"] for dep in item.after if dep in rows)
-            for ask in item.questions(subject) if ask.key not in resting]
-    return sorted(pool, key=lambda pair: -pair[0].ask_weight * EASE[pair[1].kind]
-                  * (DRAFT_BONUS if pair[1].draft else 1))
+    rules = [rule(subject, now) for rule in _RULES] if kind == "project" else []
+    found = []
+    for item in steps(kind, subject):
+        if not item.questions or rows[item.key]["state"] != "open" or not all(
+                rows[dep]["settled"] for dep in item.after if dep in rows):
+            continue
+        for ask in item.questions(subject):
+            verdicts = {judge(item, ask) for judge in rules}
+            if ask.key not in resting and "never" not in verdicts:
+                found.append((item, ask, "later" not in verdicts))
+    return sorted(found, key=lambda row: -row[0].ask_weight * EASE[row[1].kind] * (DRAFT_BONUS if row[1].draft else 1))
+
+
+def _live(kind: str, subject: str, now: datetime) -> set[str]:
+    """还有效的题的键。"""
+    return {ask.key for _, ask, _ in _asks(kind, subject, now)}
+
+
+def essential_open(project: str, now: datetime | None = None) -> list[str]:
+    """必填的题还有哪些没答（问题键），问没问过都算；先不问的、跳过的不算。"""
+    return [ask.key for item, ask, due in _asks("project", project, _now(now)) if due and item.essential]
+
+
+def essential_gaps(project: str) -> list[str]:
+    """必填的还缺哪些（给人看）；标了跳过、不适用、稍后的不算。"""
+    return [row["detail"].removeprefix("还缺") or row["label"] for row in status("project", project)
+            if row["state"] == "open" and _STEPS[row["key"]].essential]
 
 
 def _expire(kind: str, subject: str, now: datetime) -> None:
@@ -430,30 +486,33 @@ def _expire(kind: str, subject: str, now: datetime) -> None:
 
 
 def questions_for(kind: str, subject: str, limit: int, *, now: datetime | None = None, unasked: bool = False,
-                  reviews_only: bool = False) -> list[dict]:
-    """取最该问的 limit 道题（没有未答问题的缺口就建一道），选择题排前。unasked 只取还没问过的，
-    reviews_only 只取复核题。
+                  only: Sequence[str] = (), ahead: bool = False) -> list[dict]:
+    """取最该问的 limit 道题（没有未答问题的缺口就建一道），选择题排前。unasked 只取还没问过的；
+    only 只取这几类清单项的题：essential 必填的，review 复核已有内容的；ahead 连「先不问」的也取（资料读完了，
+    把里面没有的列给人填）。
 
     顺带清理：问了太久没答的过期；缺口已经补上或标记掉的，未答的旧题作废。"""
     now = _now(now)
     _expire(kind, subject, now)
-    asks = _asks(kind, subject, now)
-    live = {ask.key for _, ask in asks}
-    waiting = {}
+    asks, waiting = _asks(kind, subject, now), {}
+    live = {ask.key for _, ask, _ in asks}
     for row in db.list_questions(kind, subject, statuses=OPEN):
         if row["key"] in live:
             waiting[row["key"]] = row
         else:
             db.update_question(row["id"], only_if=OPEN, status="expired")
     chosen = []
-    for item, ask in asks:
+    for item, ask, due in asks:
         if len(chosen) >= limit:
             break
         row = waiting.get(ask.key)
-        if (reviews_only and not item.review) or (row and unasked and row["status"] == "asked"):
+        if not (due or ahead) or (only and not any(getattr(item, flag) for flag in only)) or (row and unasked and row["status"] == "asked"):
             continue
-        chosen.append(row or db.add_question(kind, subject, item.key, ask.key, ask.text, kind=ask.kind,
-                                             options=[*ask.options, *filter(None, (ask.na_option,))],
+        options = [*ask.options, *filter(None, (ask.na_option,))]
+        if row and row["status"] == "pending" and (row["text"], row["options"]) != (ask.text, options):
+            db.update_question(row["id"], only_if=OPEN, status="expired")     # 还没问出去，问法变了就换新的
+            row = None
+        chosen.append(row or db.add_question(kind, subject, item.key, ask.key, ask.text, kind=ask.kind, options=options,
                                              reason=ask.reason))
     return sorted(chosen, key=lambda row: row["kind"] != "choice")
 
@@ -468,7 +527,7 @@ def open_questions(user: dict) -> list[dict]:
     found = []
     for kind, subject in subjects:
         if rows := db.list_questions(kind, subject, statuses=OPEN):
-            live = {ask.key for _, ask in _asks(kind, subject, _now())}
+            live = _live(kind, subject, _now())
             found += [row for row in reversed(rows) if row["key"] in live]
     return found
 
@@ -523,6 +582,56 @@ def answer(question_id, value: str, actor: str) -> dict:
     except (_Refused, ValueError) as exc:
         return {"ok": False, "text": str(exc), "undo": False, "pending": False}
     return {"ok": True, "text": result.text, "undo": bool(result.undo), "pending": result.pending}
+
+
+def form_row(row: dict, *, detail: bool = True, typed: str = "", problem: str = "") -> dict:
+    """表单里的一道题（问答卡、档案草稿卡、接入卡共用），提交后用 submit 读回。
+
+    选择题是下拉框 q<题号>；要打字的是输入框 q<题号>，有现成答案的另加下拉框 o<题号>。typed / problem：
+    上次填了但用不了的内容和原因，放回去让人接着改。"""
+    import feishu
+
+    name, safe, grey = f"q{row['id']}", feishu.safe_text, "\n<font color='grey'>{}</font>"
+    text = f"**Q{row['id']}** {safe(row['text'])}" + (grey.format(safe(row["reason"], 150))
+                                                     if row["reason"] and detail else "")
+    if problem:
+        text += f"\n<font color='red'>{safe(problem, 200)}</font>"
+    if row["kind"] == "choice":
+        return {"text": text, "select": {"name": name, "value": typed if typed in row["options"] else feishu.FORM_NONE,
+                                         "options": [(feishu.FORM_NONE, "先不答"), *((o, o) for o in row["options"])]}}
+    ready = {"select": {"name": f"o{row['id']}", "value": feishu.FORM_NONE, "options": [
+        (feishu.FORM_NONE, "在下面写，或先不答"), *((o, o) for o in row["options"])]}} if row["options"] else {}
+    return {"text": text, **ready, "input": {"name": name, "value": typed, "lines": 1 if row["kind"] == "short" else 3,
+                                             "max": feishu.FORM_INPUT_CHARS, "placeholder": "可以留空"}}
+
+
+def filled(row: dict, form: dict) -> str:
+    """表单里这道题填了什么；没填返回空串。打了字的以打的字为准。"""
+    import feishu
+
+    values = (str(form.get(f"{prefix}{row['id']}") or "").strip() for prefix in ("q", "o"))
+    return next((value for value in values if value and value != feishu.FORM_NONE), "")
+
+
+def submit(rows: Sequence[dict], form: dict, actor: str, *, together: bool = False) -> tuple[list[dict], dict[int, str]]:
+    """把填了的题逐题交给各自的清单项写入，没填的不动。返回 (记下的结果, {题号: 没记下的原因})。
+
+    together：要么都写要么都不写。有一题用不了就把前面写的撤回并抛 ValueError，整张卡改好再交。"""
+    done, problems = [], {}
+    for row in rows:
+        if not (value := filled(row, form)):
+            continue
+        result = answer(row["id"], value, actor)
+        if result["ok"]:
+            done.append({**result, "q": row["id"]})
+            continue
+        if together:
+            for item in reversed(done):
+                if item["undo"]:
+                    undo(item["q"], actor)
+            raise ValueError(f"「{row['text'][:20]}」{result['text']}")
+        problems[row["id"]] = result["text"]
+    return done, problems
 
 
 def skip(question_id, actor: str) -> dict:
@@ -675,7 +784,7 @@ def _plan_project(project: str, now: datetime) -> list[Delivery]:
     _expire("project", project, now)
     view = overview(project, now=now)
     recipients = leads(project)
-    if view["suspended_until"] or not recipients:
+    if view["suspended_until"] or view["closed"] or not recipients:
         return []
 
     def note(step_key: str, **values) -> None:
@@ -688,36 +797,69 @@ def _plan_project(project: str, now: datetime) -> list[Delivery]:
     plan = []
     started = "~daily" in marks                     # 首张问答卡发过了
     asked_today = started and marks["~daily"]["note"] == _day(now).isoformat()
+    only = ("review",) if view["ready"] else ("review", "essential") if essential_open(project, now) else ()
     newcomers = [open_id for open_id in recipients if f"~start:{open_id}" not in marks]
     if newcomers and view["stage"] == _STAGES[0][0]:   # 后加入的 PM 只在还处于第一阶段时补发
         plan.append(Delivery("start", newcomers, start_card(view),
                              lambda: [note(f"~start:{open_id}") for open_id in newcomers]))
-        if started and (rows := questions_for("project", project, CARD_QUESTIONS.get(), now=now)):
+        if started and (rows := questions_for("project", project, CARD_QUESTIONS.get(), now=now, only=only)):
             plan.append(ask(rows, newcomers))
             asked_today = True
     if view["stalled"]:
-        sent = marks["~stall"]["count"] if "~stall" in marks else 0
-        if not sent or _stall_again(project, marks["~stall"], now):
-            plan.append(Delivery("stall", recipients, stall_card(view), lambda: note("~stall", count=sent + 1)))
+        sent, waited = 0, STALL_DAYS.get(project=project)
+        if last := marks.get("~stall"):
+            sent, waited = last["count"], workdays_between(_day(_parse(last["updated_at"])), _day(now))
+        if waited >= STALL_DAYS.get(project=project):      # 上一张之后又等了这么多个工作日
+            if sent < STALL_CARDS and _working(now):
+                plan.append(Delivery("stall", recipients, stall_card(view, last=sent + 1 == STALL_CARDS),
+                                     lambda: note("~stall", count=sent + 1)))
+            elif sent >= STALL_CARDS and (days := AUTO_SUSPEND_DAYS.get(project=project)):
+                suspend(project, _day(now) + timedelta(days=days), "", now=now)
+                log.info("onboarding suspended, nobody answered project=%s days=%s", project, days)
     elif not started:
-        if rows := questions_for("project", project, CARD_QUESTIONS.get(), now=now, reviews_only=view["ready"]):
+        if rows := questions_for("project", project, CARD_QUESTIONS.get(), now=now, only=only):
             plan.append(ask(rows, recipients))
-    elif not asked_today:
-        midnight = datetime.combine(_day(now), time.min, tzinfo=db.SHANGHAI)
-        left = QUESTIONS_PER_DAY.get(project=project) - db.count_questions_asked("project", project,
-                                                                                _stamp(midnight))
-        if left > 0 and (rows := questions_for("project", project, left, now=now, unasked=True,
-                                               reviews_only=view["ready"])):
+    elif not asked_today and _working(now):
+        midnight, live = datetime.combine(_day(now), time.min, tzinfo=db.SHANGHAI), _live("project", project, now)
+        unanswered = sum(row["key"] in live for row in db.list_questions("project", project, statuses=("asked",)))
+        left = min(QUESTIONS_PER_DAY.get(project=project) - db.count_questions_asked("project", project, _stamp(midnight)),
+                   CARD_QUESTIONS.get() - unanswered)      # 积着一张卡那么多没答的，先不加新的
+        if left > 0 and (rows := questions_for("project", project, left, now=now, unasked=True, only=only)):
             plan.append(ask(rows, recipients))
     return plan
 
 
-def _stall_again(project: str, row: dict, now: datetime) -> bool:
-    """上一张停滞卡之后一直没推进，现在该不该再发：第二张隔「停滞天数」个工作日，之后每周一张。"""
-    last = _parse(row["updated_at"])
-    if row["count"] >= 2:
-        return now - last >= timedelta(days=7)
-    return workdays_between(_day(last), _day(now)) >= STALL_DAYS.get(project=project)
+# ── 请管理员处理：PM 自己做不了的清单项（如绑定工作区） ─────────────────────
+
+def admin_gaps(project: str) -> list[dict]:
+    """卡在管理员那里的清单项。"""
+    return [row for row in gaps(status("project", project)) if row["state"] == "open" and _STEPS[row["key"]].admin]
+
+
+def ask_admin(project: str, actor: str, *, now: datetime | None = None) -> str:
+    """记下要转告管理员，下一次 push 发出去；返回给点按钮的人看的一句。"""
+    now, stuck = _now(now), admin_gaps(project)
+    if not stuck:
+        return "现在没有要管理员处理的了。"
+    if access.is_active_admin(db.get_user(actor)):
+        return "你就是管理员，" + "；".join(row["hint"].removeprefix("请管理员") for row in stuck)
+    asked = db.get_onboarding_mark("project", project, "~help")
+    if asked and now - _parse(asked["updated_at"]) < timedelta(days=HELP_DAYS):
+        return f"{_day(_parse(asked['updated_at'])).isoformat()} 已经转告过管理员，还在等处理。"
+    db.set_onboarding_mark("project", project, "~help", "asked", actor=actor, at=_stamp(now))
+    return "好，我去告诉管理员。接好以后我会接着往下做，有要你确认的再发卡给你。"
+
+
+def _help_wanted() -> list[str]:
+    return [row["subject"] for row in db.list_onboarding_marks("project", step="~help") if row["state"] == "asked"]
+
+
+def _plan_help(project: str, now: datetime) -> list[Delivery]:
+    asked, stuck = db.get_onboarding_mark("project", project, "~help"), admin_gaps(project)
+    return [Delivery("help", [user["open_id"] for user in access.admins()] if stuck else [],
+                     help_card(project, asked["actor"], stuck),
+                     lambda: db.set_onboarding_mark("project", project, "~help", "sent", actor=asked["actor"],
+                                                    at=asked["updated_at"]))]
 
 
 def _plan_user(open_id: str, now: datetime) -> list[Delivery]:
@@ -744,11 +886,11 @@ def _plan_user(open_id: str, now: datetime) -> list[Delivery]:
     if "~work_root" not in marks and is_open("work_root"):
         plan.append(Delivery("work_root", [admin["open_id"] for admin in access.admins()], work_root_card(user),
                              lambda: note("~work_root")))
-    if "~nudge" not in marks and is_open("first_value") \
+    if "~nudge" not in marks and is_open("first_value") and _working(now) \
             and workdays_between(_day(activated), _day(now)) >= NUDGE_WORKDAYS:
         plan.append(Delivery("nudge", [open_id], nudge_card(user, rows["first_value"]), lambda: note("~nudge")))
     week, last = (now - activated).days // 7, marks.get("~weekly") or {"count": 0, "note": ""}
-    if last["count"] < week <= SUMMARY_WEEKS.get():
+    if last["count"] < week <= SUMMARY_WEEKS.get() and _working(now):
         digest, activity = _digest(user), db.user_activity(open_id, _stamp(now - timedelta(days=7)))
         worth = any(activity.values()) or digest != last["note"]
         plan.append(Delivery("weekly", [open_id] if worth else [], weekly_card(user, activity),
@@ -758,6 +900,7 @@ def _plan_user(open_id: str, now: datetime) -> list[Delivery]:
 
 register_planner(_newcomers, _plan_user)     # 新 PM 先看到欢迎卡，再看到项目的启动卡
 register_planner(started, _plan_project)
+register_planner(_help_wanted, _plan_help)
 
 
 def _own_started(user: dict) -> list[str]:
@@ -801,17 +944,71 @@ def _stage(view: dict) -> str:
     return view["stage"] + (f"：{view['stage_detail']}" if view["stage_detail"] else "")
 
 
+def help_button(project: str) -> list[dict]:
+    """「请管理员处理」：有卡在管理员那里的清单项时才有。"""
+    return [_button("请管理员处理", {"action": "onboarding_help", "project": project})] if admin_gaps(project) else []
+
+
 def start_card(view: dict) -> dict:
-    return _build(f"🚀 项目启动 · {view['project']}", [
-        f"**就绪度 {view['readiness']}% · {_stage(view)}**", *_checklist(view["steps"]), "",
-        "**三件下一步**", *_next_steps(view["steps"]), "",
-        "下面是建档问题，每题都可以跳过，也可以在私聊里直接回答。"])
+    import bootstrap
+
+    project = view["project"]
+    if "profile" in bootstrap.awaited(project):
+        after = ["**下一步**：工作区里已经有资料，先只问项目类型和当前阶段。选好以后我挑几份资料给你确认，从里面起草档案；"
+                 "资料里没有的再问你。"]
+    else:
+        after = ["**三件下一步**", *_next_steps(view["steps"]), "", "下面是建档问题，填几题算几题，也可以在私聊里直接回答。"]
+    return _build(f"🚀 项目启动 · {project}", [
+        f"**就绪度 {view['readiness']}% · {_stage(view)}**", *_checklist(view["steps"]), "", *after],
+        buttons=help_button(project))
 
 
-def question_card(rows: Sequence[dict]) -> dict:
-    """一组问题；也用来在回答、跳过、撤销后按当前状态重画。"""
+def help_card(project: str, asker: str, stuck: list[dict]) -> dict:
+    name = (db.get_user(asker) or {}).get("name") or "项目经理"
+    todo = [line for row in stuck for line in _STEPS[row["key"]].admin(project)]
+    return _build(f"🙋 {project} 在等你处理", [
+        f"{name}在做「{project}」的启动清单，有一步只有管理员能做：", "",
+        *(f"- **{row['label']}**：{row['detail']}" for row in stuck), "",
+        "**私聊依次发给我**", *(f"{number}. {line}" for number, line in enumerate(todo, 1)), "",
+        "做完不用回复，我会接着往下走。"], color="orange")
+
+
+def question_card(rows: Sequence[dict], retry: dict[int, tuple[str, str]] | None = None) -> dict:
+    """一组问题；也用来在回答、跳过、撤销后按当前状态重画。
+
+    没答的全是选择题时点按钮就算答；有要打字的就都放进一张表单，一次提交。retry：{题号: (上次填的, 用不了的原因)}。"""
     about = dict.fromkeys(row["subject"] if row["subject_kind"] == "project" else "你" for row in rows)
-    return _build("📝 建档问题 · " + "、".join(about), questions=rows)
+    title, qids = "📝 建档问题 · " + "、".join(about), [row["id"] for row in rows]
+    waiting = [row for row in rows if row["status"] in OPEN]
+    if not waiting:
+        projects_named = dict.fromkeys(row["subject"] for row in rows if row["subject_kind"] == "project")
+        return _build(title, [line for name in projects_named if (line := _afterwards(name))], questions=rows)
+    if all(row["kind"] == "choice" for row in waiting):
+        return _build(title, questions=rows)
+    retry = retry or {}
+    form = [form_row(row, typed=retry.get(row["id"], ("", ""))[0], problem=retry.get(row["id"], ("", ""))[1])
+            for row in waiting]
+    return _build(title, ["填几题算几题，填完点一次「提交」。也可以在私聊里直接告诉我。"],
+                  questions=[row for row in rows if row not in waiting], qids=qids,
+                  form=(form, ("提交", {"action": "onboarding_submit", "qs": qids})),
+                  buttons=[_button("剩下的先跳过", {"action": "onboarding_pass", "qs": qids})])
+
+
+def _afterwards(project: str) -> str:
+    """一张问答卡答完以后会发生什么。"""
+    import bootstrap
+
+    view = overview(project)
+    if not view["enrolled"] or view["suspended_until"]:
+        return ""
+    if view["closed"]:
+        return f"「{project}」在{view['stage']}阶段，不再提问和提醒。阶段变了在私聊里告诉我，清单会接着走。"
+    if "profile" in bootstrap.awaited(project):
+        return "这张卡答完了。我去挑几份资料，几分钟后发卡给你确认，确认后才读正文。"
+    if view["ready"]:
+        return f"这张卡答完了。就绪度 {view['readiness']}%，启动清单基本齐了。"
+    return (f"这张卡答完了。就绪度 {view['readiness']}%，其余的每个工作日问几题；"
+            f"想一次答完发 `/onboarding ask {project}`。")
 
 
 def answered_card(items: Sequence[dict]) -> dict:
@@ -819,21 +1016,28 @@ def answered_card(items: Sequence[dict]) -> dict:
     return _build("✅ 已记下", questions=[db.get_question(item["q"]) for item in items])
 
 
-def stall_card(view: dict) -> dict:
-    """停滞提醒。资料吸收正被没做完的档案或基线挡着时，多一个「先开始吸收」。"""
+def stall_card(view: dict, *, last: bool = False) -> dict:
+    """停滞提醒。有卡等着确认时可以直接调出来；资料吸收正被没做完的档案或基线挡着时，多一个「先开始吸收」。
+    last：这是最后一张，之后再没推进就自动挂起。"""
     import bootstrap
 
-    project = view["project"]
+    project, rest = view["project"], AUTO_SUSPEND_DAYS.get(project=view["project"])
     start_anyway = [_button("先开始吸收资料", {"action": "bootstrap_degrade", "project": project})
                     ] if bootstrap.can_degrade(project) else []
+    reopen = [_button("调出等我确认的卡", {"action": "bootstrap_open", "project": project})
+              ] if bootstrap.waiting(project) else []
     missing = [f"- {row['label']}：{row['detail'] or row['hint']}"
                for row in sorted(gaps(view["steps"]), key=lambda row: -row["weight"])[:2]]
     return _build(f"⏸ {project} 的启动停住了", [
         f"已有 **{view['idle_workdays']} 个工作日**没有推进（上次 {view['last_progress']}），"
         f"就绪度 {view['readiness']}%。", "", "**还缺最关键的两项**", *missing,
-        *(["", "档案没齐也可以先开始吸收资料：只提重要的，读之前照常先问你。"] if start_anyway else [])],
+        *(["", "档案没齐也可以先开始吸收资料：只提重要的，读之前照常先问你。"] if start_anyway else []),
+        *(["", f"这是最后一次提醒。再过 {STALL_DAYS.get(project=project)} 个工作日没有推进，"
+               + (f"我就把启动清单挂起 {rest} 天，期间不打扰；有推进就自动恢复。" if rest else "我就不再提醒了。")]
+          if last else [])],
         color="orange", buttons=[
-            _button("现在答两题", {"action": "onboarding_now", "project": project}, "primary"), *start_anyway,
+            *reopen, _button("现在答几题", {"action": "onboarding_now", "project": project}, "primary"),
+            *help_button(project), *start_anyway,
             _button("挂起 2 周", {"action": "onboarding_suspend", "project": project, "days": 14}),
             _button("挂起 1 个月", {"action": "onboarding_suspend", "project": project, "days": 30})])
 
@@ -889,28 +1093,65 @@ def weekly_card(user: dict, activity: dict) -> dict:
                                            f"审了 {activity['reviews']} 条建议。"])
 
 
-def handle_card(value: dict, actor: str, message_id: str = "") -> dict:
+def _rows(numbers) -> list[dict]:
+    """这张卡上的题，按现在的状态。缺口已经在别处补上的，顺手作废。"""
+    rows = [row for row in (db.get_question(_number(number)) for number in numbers) if row]
+    for kind, subject in {(row["subject_kind"], row["subject"]) for row in rows if row["status"] in OPEN}:
+        live = _live(kind, subject, _now())
+        for row in rows:
+            if (row["subject_kind"], row["subject"]) == (kind, subject) and row["status"] in OPEN \
+                    and row["key"] not in live:
+                db.update_question(row["id"], only_if=OPEN, status="expired")
+                row["status"] = "expired"
+    return rows
+
+
+def handle_card(value: dict, form: dict | None, actor: str) -> dict:
     """onboarding_* 按钮（main 经 _answer_in_time 在线程里调）。处理后按当前状态重画原卡。"""
     action = str(value.get("action") or "").removeprefix("onboarding_")
     if action in ("answer", "skip", "undo"):
         question_id = _number(value.get("q"))
+        numbers = value.get("qs") or [question_id]
+        _rows(numbers)
         result = {"answer": lambda: answer(question_id, value.get("answer"), actor),
                   "skip": lambda: skip(question_id, actor), "undo": lambda: undo(question_id, actor)}[action]()
-        rows = [row for row in (db.get_question(_number(q)) for q in value.get("qs") or [question_id]) if row]
+        rows = _rows(numbers)
         return _toast(result["text"], result["ok"], question_card(rows) if rows else None)
+    if action in ("submit", "pass"):
+        numbers = value.get("qs") or []
+        waiting = [row for row in _rows(numbers) if row["status"] in OPEN]
+        if action == "pass":
+            results = [skip(row["id"], actor) for row in waiting]
+            done, problems = [item for item in results if item["ok"]], [item["text"] for item in results if not item["ok"]]
+            text, retry = f"跳过了 {len(done)} 题，{REST_DAYS} 天内不再问。", {}
+        else:
+            if waiting and not any(filled(row, form or {}) for row in waiting):
+                return _toast("还没有填。现在不想答就点「剩下的先跳过」。", False)
+            done, failed = submit(waiting, form or {}, actor)
+            problems = list(failed.values())
+            retry = {row["id"]: (filled(row, form or {}), failed[row["id"]]) for row in waiting if row["id"] in failed}
+            text = f"记下了 {len(done)} 题" + (f"，{len(failed)} 题要改一下" if failed else "")
+        if not done:
+            return _toast(problems[0] if problems else "这张卡上的题都处理过了。", not problems,
+                          question_card(_rows(numbers), retry) if retry or not problems else None)
+        return _toast(text, True, question_card(_rows(numbers), retry))
     project = str(value.get("project") or "")
     if not access.can_manage_project(db.get_user(actor) if actor else None, project):
         return _toast(f"只有「{project}」的 PM 和管理员可以操作。", False)
+    if action == "help":
+        return _toast(ask_admin(project, actor), True)
     if action == "suspend":
         text = suspend(project, _day(_now()) + timedelta(days=_number(value.get("days")) or 14), actor)
         return _toast("已挂起", True, _build(f"⏸ {project} 的启动已挂起", [text, f"提前恢复：`/onboarding resume {project}`"]))
-    if action == "now":
-        rows = questions_for("project", project, 2)
+    if action == "now":       # 必填的没答完时先把它们列全，否则挑几题
+        only = ("essential",) if essential_open(project) else ()
+        rows = questions_for("project", project, CARD_QUESTIONS.get() if only else 2, only=only)
         if not rows:
             return _toast("现在没有要问的题。", True, _build(f"📝 建档问题 · {project}", [
-                "现在没有要问的题。剩下的清单项：", *_checklist(gaps(status("project", project)))]))
+                "现在没有要问的题。剩下的清单项：", *_checklist(gaps(status("project", project)))],
+                buttons=help_button(project)))
         _mark_asked(rows)
-        return _toast("答完这两题就有进展了。", True, question_card(rows))
+        return _toast("填几题算几题。", True, question_card(rows))
     return _toast("未知操作。", False)
 
 
@@ -926,7 +1167,9 @@ def _toast(text: str, ok: bool, card: dict | None = None) -> dict:
 # ── 早报、对话提示 ─────────────────────────────────────────────
 
 def report_section(project: str | None, today: date | None = None) -> str:
-    """早报里的一行启动进度；已就绪、挂起、没走启动流程的不显示，启动满 30 天后只在周一显示。"""
+    """早报里的一行启动进度；已就绪、挂起、收尾、没走启动流程的不显示，启动满 30 天后只在周一显示。"""
+    import bootstrap
+
     if not enrolled(project):
         return ""
     today = today or _day(_now())
@@ -934,10 +1177,12 @@ def report_section(project: str | None, today: date | None = None) -> str:
     if begun and (today - _day(_parse(begun["created_at"]))).days >= QUIET_REPORT_DAYS and today.weekday() != 0:
         return ""
     view = overview(project)
-    if view["ready"] or view["suspended_until"]:
+    if view["ready"] or view["suspended_until"] or view["closed"]:
         return ""
     missing = "、".join(row["label"] for row in gaps(view["steps"])[:3])
-    return f"🚀 启动清单 {view['readiness']}%（{_stage(view)}）：还缺{missing} · 私聊发 /onboarding {project} 查看"
+    held_up = "；补齐后我才开始每天读新资料" if bootstrap.can_degrade(project) else ""
+    return (f"🚀 启动清单 {view['readiness']}%（{_stage(view)}）：还缺{missing}{held_up}"
+            f" · 私聊发 /onboarding {project} 查看")
 
 
 def prompt_section(user: dict, project: str | None, chat_type: str) -> str:
@@ -947,7 +1192,7 @@ def prompt_section(user: dict, project: str | None, chat_type: str) -> str:
     parts, rules = [], []
     if access.profile_viewer(user, project, chat_type) == "pm" and enrolled(project):
         view = overview(project)
-        if not view["ready"] and not view["suspended_until"]:
+        if not view["ready"] and not view["suspended_until"] and not view["closed"]:
             parts.append(f"「{project}」正在启动（就绪度 {view['readiness']}%），还缺：\n" + "\n".join(
                 f"- {row['label']}：{row['detail']}" for row in gaps(view["steps"])[:3]))
             rules.append("只在和本轮话题有关时，在答复末尾顺带问一个缺口；不要为了补清单打断用户的正事。")
@@ -1019,12 +1264,17 @@ def command(user: dict, text: str) -> dict | str:
 
 def _ask_now(user: dict, project: str) -> dict | str:
     """马上发一张问答卡：点名项目时问该项目；否则先关于本人的，再当前项目的。"""
+    import bootstrap
+
     limit, current = CARD_QUESTIONS.get(), project or next(iter(_own_started(user)), "")
     rows = [] if project else questions_for("user", user["open_id"], limit)
     if current and len(rows) < limit:
         rows += questions_for("project", current, limit - len(rows))
     _mark_asked(rows)
-    return question_card(rows) if rows else "现在没有要问的题。"
+    if rows:
+        return question_card(rows)
+    return "现在没有要问的题。" + (f"「{current}」的资料读完以后，里面没有的我再问你。"
+                          if current and bootstrap.awaited(current) else "")
 
 
 def _show(user: dict, project: str) -> str:

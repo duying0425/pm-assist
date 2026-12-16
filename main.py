@@ -879,7 +879,7 @@ _CARD_MODULES: dict[str, Callable[[dict, str, str, dict | None], dict]] = {
     "intake_assign": lambda value, actor, message_id, form: routing.handle_assign(value, actor),
     "candidate_": lambda value, actor, message_id, form: candidates.handle_card(value, actor),
     "absorb_": lambda value, actor, message_id, form: absorb.handle_card(value, actor, message_id),
-    "onboarding_": lambda value, actor, message_id, form: onboarding.handle_card(value, actor, message_id),
+    "onboarding_": lambda value, actor, message_id, form: onboarding.handle_card(value, form, actor),
     "bootstrap_": lambda value, actor, message_id, form: bootstrap.handle_card(value, form, actor),
     "adopt_": lambda value, actor, message_id, form: adoption.handle_card(value, form, actor),
     "handover_": lambda value, actor, message_id, form: handover.handle_card(value, actor),

@@ -54,7 +54,7 @@ class Model:
     """看提示属于哪一步、读的是哪份资料，给出写好的回答。"""
 
     def __init__(self, picks, drafts=DRAFTS, changes=CHANGES):
-        self.picks, self.drafts, self.changes, self.steps = picks, drafts, changes, []
+        self.picks, self.drafts, self.changes, self.steps, self.systems = picks, drafts, changes, [], {}
 
     async def __call__(self, messages, max_tokens):
         system, user = messages[0]["content"], messages[1]["content"]
@@ -66,14 +66,15 @@ class Model:
             ref = next((ref for ref in (*self.picks, LATE) if f"《{ref}》" in user or f"路径：{ref} " in user), "")
             step = "draft" if "起草项目档案" in system else "baseline"
             self.steps.append(step)
+            self.systems.setdefault(step, system)
             answer = self.drafts.get(ref, {}) if step == "draft" else {"changes": self.changes.get(ref, [])}
         return json.dumps(answer, ensure_ascii=False), {"prompt": 100, "completion": 10}
 
 
 class ColdstartEvalTests(unittest.TestCase):
-    def replay(self, *args, slow=False, **kwargs):
+    def replay(self, *args, slow=False, fill=False, **kwargs):
         self.model = Model(*args, **kwargs)
-        return asyncio.run(coldstart.replay(model_call=self.model, slow=slow))
+        return asyncio.run(coldstart.replay(model_call=self.model, slow=slow, fill=fill))
 
     def test_a_good_model_passes(self):
         report = self.replay([TASK, PLAN, WEEKLY, MEETING, SUPPLIER])
@@ -90,6 +91,18 @@ class ColdstartEvalTests(unittest.TestCase):
         self.assertIn(LATE, report.docs)
         self.assertFalse([row for row in report.missed if "验收" in row])
         self.assertFalse([row for row in report.extra if "设计评审" in row])      # 已经过去的节点不进基线
+
+    def test_filling_only_counts_what_the_ledger_lacks(self):
+        known = ("设计评审", "B 样交付", "域控芯片供货不足可能影响 A 样", "确认 1 月测试场地")
+        good = {ref: [row for row in rows if row["title"] not in known] for ref, rows in CHANGES.items()}
+        docs = [TASK, PLAN, WEEKLY, MEETING, SUPPLIER]
+        report = self.replay(docs, changes=good, fill=True)
+        self.assertEqual([], report.failures(), report)
+        self.assertEqual((1.0, 1.0), (report.metrics["milestone_recall"], report.metrics["milestone_precision"]))
+        self.assertIn("查漏补缺", self.model.systems["baseline"])
+        report = self.replay(docs, fill=True)                           # 已有的又提一遍：算没通过
+        self.assertIn("客户设计评审（提成「设计评审」）", report.repeated)
+        self.assertIn("台账里已有的又提了一遍", "".join(report.failures()))
 
     def test_pending_profile_suggestions_are_readable_for_the_model(self):
         seen = []

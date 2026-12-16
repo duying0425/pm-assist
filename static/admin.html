@@ -902,7 +902,7 @@ async function loadAdoption(){
     <td><select data-name="${escA(p.project)}" aria-label="${escA(p.project)} 接入" onchange="setAdoptionMode(this)">${options(v.modes.map(m=>[m.value,m.label]),p.mode)}</select></td>
     <td style="font-size:12px">${!p.kind?'—':p.adopted?esc(`${p.kind} ${p.kind_label}`):`<select data-name="${escA(p.project)}" aria-label="${escA(p.project)} 类型" onchange="setAdoptionKind(this)">${options([['',`自动：${p.automatic}`],...v.kinds.map(k=>[k.key,`${k.key} ${k.label}`])],p.kind!==p.automatic?p.kind:'')}</select>
       <div style="margin-top:4px">${esc(`${p.kind} ${p.kind_label}`)}</div>`}</td>
-    <td style="font-size:12px;overflow-wrap:anywhere">${!p.kind?'<span style="color:var(--muted)">没有评估</span>':`<div style="font-weight:600">${esc(p.reason)}</div>${p.lines.map(l=>`<div style="color:var(--muted)">${esc(l)}</div>`).join('')}${p.phase?`<div>现在可能在「${esc(p.phase)}」（${esc(p.phase_reason)}）</div>`:''}<div>做法：${esc(p.plan)}</div>`}</td>
+    <td style="font-size:12px;overflow-wrap:anywhere">${!p.kind?'<span style="color:var(--muted)">没有评估</span>':`<div style="font-weight:600">${esc(p.reason)}</div>${p.lines.map(l=>`<div style="color:var(--muted)">${esc(l)}</div>`).join('')}${p.gaps.length?`<div>可能缺的：${p.gaps.map(esc).join('；')}</div>`:''}${p.phase?`<div>现在可能在「${esc(p.phase)}」（${esc(p.phase_reason)}）</div>`:''}<div>做法：${esc(p.plan)}</div>`}</td>
     <td style="font-size:12px">${esc(p.state)}${p.readiness===undefined?'':`<div class="date">就绪度 ${p.readiness}%</div>`}</td></tr>`).join('');
 }
 async function setAdoptionMode(el){

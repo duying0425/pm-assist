@@ -20,6 +20,7 @@ import project_profile
 import projects
 import settings
 import stakeholders
+import templates
 
 REQUIRED = {"summary": "泊车域控，交付样件和软件", "client": "某车企", "phase": "开发", "goals": "按期量产"}
 
@@ -41,6 +42,7 @@ class OnboardingCase(unittest.TestCase):
             self.sent.append((open_id, card["header"]["title"]["content"], json.dumps(card, ensure_ascii=False)))
 
         self.enterContext(patch.object(onboarding, "NOTIFY", notify))
+        self.enterContext(patch.object(onboarding, "_working", lambda now: True))    # 规则本身见 WorkdayTests
 
     def create(self, name="甲"):
         projects.create(name, created_by="admin")
@@ -112,7 +114,11 @@ class StepTests(OnboardingCase):
         main.workspace.command("admin", "/workspace model 719 off")
         self.assertEqual("open", self.states("719")["workspace"])
         main.workspace.command("admin", "/workspace model 719 on")
-        self.assertIn("资料作者", next(row["detail"] for row in onboarding.status("project", "719") if row["key"] == "workspace"))
+        self.assertEqual("done", self.states("719")["workspace"])         # 只有一位负责人：资料作者就算他
+        db.upsert_user("pm2", name="钱七", role="pm", project="719", status="active")
+        row = next(row for row in onboarding.status("project", "719") if row["key"] == "workspace")
+        self.assertIn("资料作者", row["detail"])
+        self.assertIn("/absorb owner 719", row["hint"])
         main.sources.command(db.get_user("admin"), "/absorb owner 719 杜莹芳")
         self.assertEqual("done", self.states("719")["workspace"])
 
@@ -386,11 +392,26 @@ class PushTests(OnboardingCase):
         self.assertEqual([("newpm", "🚀 项目启动 · 甲"), *self.ASKED], self.push())
         self.assertEqual(6, len(db.list_questions("project", "甲", statuses=("asked",))))
         self.assertEqual([], self.push(noon(hour=13)))
+        self.assertEqual([], self.push(noon(1)))                         # 一题没答：不再往上加
+        project_profile.save("甲", "client", "某车企", actor="newpm")
         self.assertEqual(self.ASKED, self.push(noon(1)))
-        self.assertEqual(6 + onboarding.QUESTIONS_PER_DAY.get(),
-                         len(db.list_questions("project", "甲", statuses=("asked",))))
+        asked = {row["step"] for row in db.list_questions("project", "甲", statuses=("asked",))}
+        self.assertLessEqual(asked, {"template", "profile_core", "people_core"})   # 必填的没答完，不问选填的
         settings.update("onboarding_questions_per_day", "0", "admin", project="甲")
         self.assertEqual([], self.push(noon(2)))
+
+    def test_optional_questions_wait_for_the_required_ones(self):
+        self.create()
+        self.push()
+        self.fill_profile()
+        project_profile.save("甲", "template", "研发平台", actor="newpm")
+        self.push(noon(1))
+        for question in db.list_questions("project", "甲", statuses=onboarding.OPEN):
+            onboarding.skip(question["id"], "newpm")
+        self.assertEqual([], onboarding.essential_open("甲", noon(2)))
+        self.assertEqual(self.ASKED, self.push(noon(2)))
+        steps = {row["step"] for row in db.list_questions("project", "甲", statuses=("asked",))}
+        self.assertTrue(steps and not steps & {"template", "profile_core", "people_core"}, steps)
 
     def test_quiet_hours(self):
         self.create()
@@ -402,17 +423,22 @@ class PushTests(OnboardingCase):
         db.upsert_user("newpm", name="赵六", role="pm", project="甲", status="active")
         self.assertEqual([("newpm", "🚀 项目启动 · 甲"), *self.ASKED], self.push(noon(1)))
 
-    def test_stall_cards_slow_down_and_stop_on_progress(self):
+    def test_two_stall_cards_then_it_suspends_itself(self):
         self.create()
         self.push()
         self.assertNotIn(self.STALLED[0], self.push(noon(4)))
         self.assertEqual(self.STALLED, self.push(noon(7)))
+        self.assertNotIn("最后一次提醒", self.sent[0][2])
         self.assertEqual([], self.push(noon(11)))                        # 停住时不再塞问题
-        self.assertEqual(self.STALLED, self.push(noon(14)))              # 第二张隔 5 个工作日
+        self.assertEqual(self.STALLED, self.push(noon(14)))              # 第二张隔 5 个工作日，也是最后一张
+        self.assertIn("最后一次提醒", self.sent[0][2])
         self.assertEqual([], self.push(noon(20)))
-        self.assertEqual(self.STALLED, self.push(noon(21)))              # 之后每周一张
-        self.progress_at(noon(22))
-        self.assertEqual(self.ASKED, self.push(noon(22)))
+        self.assertIsNone(onboarding.suspended("甲", now=noon(20)))
+        self.assertEqual([], self.push(noon(21)))                        # 还是没人理：自动挂起，不再催
+        self.assertTrue(onboarding.suspended("甲", now=noon(21)))
+        self.assertEqual([], self.push(noon(40)))
+        self.progress_at(noon(41))                                       # 有推进就恢复
+        self.assertEqual(self.ASKED, self.push(noon(41)))
         self.assertIsNone(db.get_onboarding_mark("project", "甲", "~stall"))
         self.assertIn("停下来的这段时间", self.sent[0][2])                  # 动起来后先问有没有变化
 
@@ -453,6 +479,172 @@ class PushTests(OnboardingCase):
         self.assertEqual((2, 2), (calls.count("newpm"), calls.count("pm2")))
 
 
+class WorkdayTests(unittest.TestCase):
+    def test_only_workdays_after_the_hour(self):
+        monday = datetime(2026, 12, 14, tzinfo=db.SHANGHAI)
+        setup_world(self)
+        for days, hour, expected in ((0, 8, False), (0, 9, True), (4, 20, True), (5, 12, False), (6, 12, False)):
+            self.assertEqual(expected, onboarding._working(monday + timedelta(days=days, hours=hour)), (days, hour))
+        settings.update("onboarding_ask_hour", "14", "admin")
+        self.assertFalse(onboarding._working(monday + timedelta(hours=13)))
+
+    def test_new_project_is_greeted_at_once_but_not_chased_at_weekends(self):
+        """首张卡不挑日子；之后的每日问题和停滞提醒周末不发。"""
+        setup_world(self)
+        sent = []
+
+        async def notify(open_id, card):
+            sent.append(card["header"]["title"]["content"])
+        self.enterContext(patch.object(onboarding, "NOTIFY", notify))
+        self.enterContext(patch.object(onboarding, "_working", lambda now: False))
+        projects.create("甲", created_by="admin")
+        asyncio.run(onboarding.push(noon()))
+        self.assertEqual(["🚀 项目启动 · 甲", "📝 建档问题 · 甲"], sent)
+        for days in range(1, 30):
+            asyncio.run(onboarding.push(noon(days)))
+        self.assertEqual(2, len(sent), sent)
+
+
+class PhaseTests(OnboardingCase):
+    """阶段决定问什么（templates/phases.yaml）。"""
+
+    def at(self, phase):
+        project_profile.save("甲", "template", "客户量产交付", actor="newpm")
+        project_profile.save("甲", "phase", phase, actor="newpm")
+        return {key: row["text"] for key, row in self.questions().items()}
+
+    def test_questions_fit_the_phase(self):
+        self.create()
+        early = self.at("立项")
+        self.assertIn("milestones:start", early)
+        self.assertIn("profile:deliverables", early)
+        building = self.at("开发")
+        self.assertNotIn("milestones:start", building)                   # 已经开工的不问哪天开工
+        self.assertIn("profile:deliverables", building)
+        running = self.at("量产维护")
+        self.assertFalse({"milestones:start", "profile:deliverables", "profile:scope_out"} & set(running))
+        self.assertIn("版本发布", running["milestones"])
+        self.assertNotIn("关键交付物", [item.label for item in onboarding.onboarding_steps._optional("甲")])
+
+    def test_a_closed_project_is_left_alone_until_the_phase_changes(self):
+        self.create()
+        self.push()
+        self.assertEqual({}, self.at("收尾"))
+        view = onboarding.overview("甲", now=noon(20))
+        self.assertEqual(("收尾", False), (view["stage"], view["stalled"]))
+        for days in (1, 10, 20):
+            self.assertEqual([], self.push(noon(days)))
+        self.assertEqual("", onboarding.report_section("甲"))
+        project_profile.save("甲", "phase", "开发", actor="newpm")
+        self.assertIn("profile:client", self.questions())
+        self.assertEqual([("newpm", "📝 建档问题 · 甲")], self.push(noon(2)))
+
+    def test_mistakes_in_the_file_fail_at_import(self):
+        good = templates.PHASES_FILE.read_text(encoding="utf-8")
+        self.assertEqual(set(templates._PHASES), set(templates.parse_phases(good)))
+        for bad in (good.replace("收尾:", "结束:"), good.replace("profile:scope_out", "profile:nothing"),
+                    good.replace("closed: true", "closed: 是"), good.replace("closed: true", "close: true"), "- 1"):
+            with self.subTest(bad=bad[-40:]), self.assertRaises(templates.TemplateError):
+                templates.parse_phases(bad)
+
+    def test_the_phase_reaches_the_pick_prompt(self):
+        self.create()
+        self.assertEqual("", templates.prompt("甲"))
+        self.at("量产维护")
+        self.assertIn("当前阶段：量产维护。这个阶段先看：版本发布记录", templates.prompt("甲"))
+
+
+class HelpTests(OnboardingCase):
+    """卡在管理员那里的清单项：PM 点一下，管理员收到要发的命令。"""
+
+    def test_the_admin_gets_the_commands_once(self):
+        self.create()
+        self.push()
+        self.assertIn("onboarding_help", self.sent[0][2])
+        click = {"action": "onboarding_help", "project": "甲"}
+        self.assertEqual("error", onboarding.handle_card(click, None, "other-pm")["toast"]["type"])
+        self.assertIn("告诉管理员", onboarding.handle_card(click, None, "newpm")["toast"]["content"])
+        self.assertEqual([("admin", "🙋 甲 在等你处理")], self.push())
+        self.assertIn("/workspace bind 甲", self.sent[0][2])
+        self.assertIn("赵六", self.sent[0][2])
+        self.assertIn("已经转告过", onboarding.handle_card(click, None, "newpm")["toast"]["content"])
+        self.assertEqual([], self.push())
+        self.assertIn("/workspace bind 甲", onboarding.handle_card(click, None, "admin")["toast"]["content"])
+
+    def test_nothing_is_sent_once_it_is_done(self):
+        self.create()
+        self.push()
+        click = {"action": "onboarding_help", "project": "甲"}
+        onboarding.handle_card(click, None, "newpm")
+        onboarding.mark("甲", "workspace", "na", "newpm")
+        self.assertEqual([], self.push())
+        self.assertIn("没有要管理员处理", onboarding.handle_card(click, None, "newpm")["toast"]["content"])
+        self.assertNotIn("onboarding_help", json.dumps(onboarding.start_card(onboarding.overview("甲"))))
+
+
+class FormTests(OnboardingCase):
+    """有要打字的题时，问答卡是一张表单，一次提交。"""
+
+    def setUp(self):
+        super().setUp()
+        self.create()
+        self.push()
+        self.rows = {row["key"]: row for row in db.list_questions("project", "甲", statuses=("asked",))}
+        self.numbers = [row["id"] for row in self.rows.values()]
+
+    def send(self, answers, action="submit"):
+        form = {f"q{self.rows[key]['id']}": value for key, value in answers.items()}
+        return onboarding.handle_card({"action": f"onboarding_{action}", "qs": self.numbers}, form, "newpm")
+
+    def test_one_submit_saves_what_was_filled(self):
+        self.assertIn('"tag": "form"', self.sent[1][2])
+        out = self.send({"profile:phase": "开发", "profile:client": "某车企", "profile:template": "none"})
+        self.assertIn("记下了 2 题", out["toast"]["content"])
+        self.assertEqual({"phase": "开发", "client": "某车企"}, project_profile.get("甲"))
+        card = json.dumps(out["card"], ensure_ascii=False)
+        self.assertEqual(2, card.count('"onboarding_undo"'))             # 答过的能撤销，没答的还在表单里
+        self.assertIn(f'"q{self.rows["profile:summary"]["id"]}"', card)
+        self.assertNotIn(f'"q{self.rows["profile:client"]["id"]}"', card)
+
+    def test_a_bad_answer_stays_on_the_card_with_the_reason(self):
+        out = self.send({"profile:client": "长" * 200, "profile:phase": "开发"})
+        self.assertIn("1 题要改一下", out["toast"]["content"])
+        self.assertEqual({"phase": "开发"}, project_profile.get("甲"))
+        card = json.dumps(out["card"], ensure_ascii=False)
+        self.assertIn("长" * 200, card)
+        self.assertIn("color='red'", card)
+
+    def test_empty_submit_changes_nothing_and_skip_clears_the_rest(self):
+        out = self.send({})
+        self.assertEqual(("error", False), (out["toast"]["type"], "card" in out))
+        out = self.send({}, action="pass")
+        self.assertIn(f"跳过了 {len(self.numbers)} 题", out["toast"]["content"])
+        self.assertFalse(db.list_questions("project", "甲", statuses=onboarding.OPEN))
+        self.assertIn("这张卡答完了", json.dumps(out["card"], ensure_ascii=False))
+        self.assertEqual("success", self.send({}, action="pass")["toast"]["type"])   # 重复点只显示现状
+
+    def test_gaps_filled_elsewhere_leave_the_card(self):
+        project_profile.save("甲", "client", "后台填的", actor="newpm")
+        out = self.send({"profile:client": "卡上填的", "profile:phase": "开发"})
+        self.assertEqual("后台填的", project_profile.get("甲")["client"])
+        self.assertIn("记下了 1 题", out["toast"]["content"])
+        self.assertEqual("expired", db.get_question(self.rows["profile:client"]["id"])["status"])
+
+    def test_choice_only_cards_keep_one_tap_buttons(self):
+        rows = [self.rows["profile:phase"], self.rows["profile:template"]]
+        card = json.dumps(onboarding.question_card(rows), ensure_ascii=False)
+        self.assertNotIn('"tag": "form"', card)
+        self.assertIn('"onboarding_answer"', card)
+
+    def test_the_callback_passes_the_form(self):
+        out = asyncio.run(main._handle_card_trigger({
+            "operator": {"open_id": "newpm"}, "context": {"open_message_id": "m", "open_chat_id": "c"},
+            "action": {"value": {"action": "onboarding_submit", "qs": self.numbers},
+                       "form_value": {f"q{self.rows['profile:phase']['id']}": "开发"}}}))
+        self.assertEqual("success", out["toast"]["type"])
+        self.assertEqual("开发", project_profile.get("甲")["phase"])
+
+
 class ReviewTests(OnboardingCase):
     def test_changed_phase_asks_about_the_goals(self):
         self.create()
@@ -478,7 +670,7 @@ class ReviewTests(OnboardingCase):
             conn.execute("UPDATE project_profiles SET updated_at='2020-01-01 00:00:00' WHERE key='client'")
         self.assertEqual([("newpm", "📝 建档问题 · 甲")], self.push(noon(1)))
         self.assertIn("还对吗", self.sent[0][2])
-        reviews = self.questions(reviews_only=True)
+        reviews = self.questions(only=("review",))
         self.assertTrue(reviews and all(key.startswith("review:") for key in reviews))
 
 
@@ -611,7 +803,10 @@ class CardTests(OnboardingCase):
     def test_stall_card_buttons(self):
         self.create()
         out = self.click(action="onboarding_now", project="甲")
-        self.assertEqual(2, json.dumps(out["card"], ensure_ascii=False).count('"onboarding_skip"'))
+        asked = db.list_questions("project", "甲", statuses=("asked",))
+        self.assertEqual({"template", "profile_core", "people_core"}, {row["step"] for row in asked})   # 先把必填的列出来
+        self.assertEqual(6, len(asked))
+        self.assertIn('"onboarding_submit"', json.dumps(out["card"], ensure_ascii=False))
         self.assertEqual("success", self.click(action="onboarding_suspend", project="甲", days=14)["toast"]["type"])
         self.assertEqual((date.today() + timedelta(days=14)).isoformat(), onboarding.overview("甲")["suspended_until"])
 

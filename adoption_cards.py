@@ -18,10 +18,11 @@ import feishu
 import ledger
 import onboarding
 import onboarding_steps
-from bootstrap_cards import NONE, _safe
+from bootstrap_cards import _safe
 
 CHECKUP_ROWS = 15          # 体检卡一页几条
 PAUSE, CONTINUE = "pause", "continue"
+FILL, AS_IS = "fill", "as_is"
 
 
 def _action(run: dict, action: str, **extra) -> dict:
@@ -48,30 +49,38 @@ def _offer_card(run: dict, viewer: str) -> dict:
     project, kind = run["project"], adoption.kind_of(run)
     assessment = run["results"]["assessment"]
     mine, others = shared._mine(run, viewer)
-    gap, how = onboarding_steps._workspace_gap(project)
+    gap, gaps = onboarding_steps._workspace_gap(project)[0], assessment.get("gaps") or []
 
     def render(detail: int) -> dict:
-        intro = [f"「{project}」已经在用了，这次只补上项目档案和干系人。**现有台账不会被直接改动。**", "",
+        intro = [f"「{project}」已经在用了，这次补上项目档案和干系人，再看看台账漏了什么。**现有台账不会被直接改动。**", "",
                  f"**我看到的现状**：{kind.label}。{_safe(assessment['reason'], 120)}",
-                 *(f"- {_safe(line, 200)}" for line in assessment["lines"]), "",
-                 f"**接入以后**：{kind.plan}" + ("体检另发一张卡，什么时候看都行。" if kind.checkup else "")]
+                 *(f"- {_safe(line, 200)}" for line in assessment["lines"])]
+        if gaps:
+            intro += ["", "**可能缺的**（不一定真缺，你看一眼）", *(f"- {_safe(line, 200)}" for line in gaps)]
+        intro += ["", f"**接入以后**：{kind.plan}" + ("体检另发一张卡，什么时候看都行。" if kind.checkup else "")]
         if gap:
-            intro.append(f"**资料工作区**：{gap}。{how}。")
+            intro.append(f"**资料工作区**：{gap}，要管理员处理，点下面的「请管理员处理」我去说。接好之前资料读不了。")
         rows = [{"text": "\n".join(intro)}]
+        if not kind.reads:
+            rows.append({"text": f"**查漏**\n{_grey('先给你确认读哪几份，确认后才读正文；提出来的也要你点入库。')}",
+                         "select": {"name": "fill", "value": FILL, "options": [
+                             (FILL, ("资料接好后，" if gap else "") + "读几份当前在用的资料，只补台账里没有的"),
+                             (AS_IS, "这次不查，先用现在的台账")]}})
         if mine:
             rows.append({"text": f"**档案草稿**：从台账、项目预设和近 {adoption.DRAFT_DAYS // 7} 周会议整理的。"
                                  "直接改就行，不要的改成「-」。"})
             rows += shared.draft_rows(mine, detail)
         rows += [{"text": text} for text in shared._draft_notes(run, others)]
         if questions := _questions(run):
-            rows.append({"text": "**还差这几项**（不答也能提交" + ("，读资料时会顺便找" if kind.reads else "") + "）"})
-            rows += [_question_row(row, detail) for row in questions]
+            rows.append({"text": "**还差这几项**（不答也能提交，读资料时会顺便找）"})
+            rows += [onboarding.form_row(row, detail=bool(detail)) for row in questions]
         if _can_pause(run):
             rows.append({"text": f"**每天的资料吸收**\n{_grey('这个项目已经在吸收资料。档案确认以后再吸收，提得会准一些。')}",
                          "select": {"name": "absorb", "value": PAUSE, "options": [
                              (PAUSE, "先停一下，档案和基线做完自动恢复"), (CONTINUE, "照常，不停")]}})
         return feishu.build_form_card(f"🧭 {project} · 接入启动清单", rows, submit=("确认并接入", _action(run, "go")),
-                                      buttons=[onboarding._button("这个项目先不接入", _action(run, "decline"))])
+                                      buttons=[*onboarding.help_button(project),
+                                               onboarding._button("这个项目先不接入", _action(run, "decline"))])
 
     return shared._fit(render)
 
@@ -79,17 +88,6 @@ def _offer_card(run: dict, viewer: str) -> dict:
 def _questions(run: dict) -> list[dict]:
     return [row for number in run["results"]["questions"]
             if (row := db.get_question(number)) and row["status"] in onboarding.OPEN]
-
-
-def _question_row(row: dict, detail: int) -> dict:
-    name = f"q{row['id']}"
-    text = f"**{_safe(row['text'])}**" + (f"\n{_grey(_safe(row['reason'], 150))}" if row["reason"] and detail else "")
-    if row["kind"] == "choice":
-        return {"text": text, "select": {"name": name, "value": NONE,
-                                         "options": [(NONE, "先不答"), *((value, value) for value in row["options"])]}}
-    return {"text": text, "input": {"name": name, "lines": 1 if row["kind"] == "short" else 3, "max": shared.INPUT_CHARS,
-                                    "placeholder": f"可以留空；没有就写「{row['options'][-1]}」" if row["options"]
-                                    else "可以留空"}}
 
 
 def _can_pause(run: dict) -> bool:
@@ -100,33 +98,17 @@ def _can_pause(run: dict) -> bool:
 
 
 def on_go(run: dict, form: dict, actor: str, now: datetime) -> tuple[str, dict]:
-    """草稿的控件见 bootstrap_cards.draft_decisions；q<题号>：缺口问题，空着或「先不答」就留着；absorb：停不停吸收。"""
+    """草稿的控件见 bootstrap_cards.draft_decisions，缺口问题的见 onboarding.form_row；absorb：停不停吸收；fill：查不查漏。"""
     if (run["phase"], run["status"]) != ("adopt", "waiting"):
         return "这张卡已经处理过了", build(run, actor)
     mine, _ = shared._mine(run, actor)
     decisions = shared.draft_decisions(run["project"], mine, form)
-    answered = _answer(_questions(run), form, actor)
+    answered = len(onboarding.submit(_questions(run), form, actor, together=True)[0])
     written = shared._review(decisions, actor)
-    run = adoption.accept(run, actor, now, pause=_can_pause(run) and form.get("absorb", PAUSE) == PAUSE)
+    run = adoption.accept(run, actor, now, pause=_can_pause(run) and form.get("absorb", PAUSE) == PAUSE,
+                          fill=not adoption.kind_of(run).reads and form.get("fill", FILL) == FILL)
     done = "，".join(filter(None, [f"写入 {written} 项" if written else "", f"记下 {answered} 个回答" if answered else ""]))
     return "已接入" + (f"：{done}" if done else ""), build(run, actor)
-
-
-def _answer(questions: list[dict], form: dict, actor: str) -> int:
-    """把填了的题交给各自的清单项写入。有一题不能用就把前面写的撤回并提示，整张卡改好再交。"""
-    written, count = [], 0
-    for row in questions:
-        value = str(form.get(f"q{row['id']}") or "").strip()
-        if not value or (row["kind"] == "choice" and value == NONE):
-            continue
-        result = onboarding.answer(row["id"], value, actor)
-        if not result["ok"]:
-            for number in reversed(written):
-                onboarding.undo(number, actor)
-            raise ValueError(f"「{row['text'][:20]}」{result['text']}")
-        written += [row["id"]] if result["undo"] else []
-        count += 1
-    return count
 
 
 def on_decline(run: dict, form: dict, actor: str, now: datetime) -> tuple[str, dict]:
@@ -142,13 +124,15 @@ def _accepted_card(run: dict) -> dict:
     project, reason, buttons = run["project"], absorb.unreadable(run["project"]), []
     lines = shared._written_lines(run) or ["档案没有改动。"]
     if run["status"] in bootstrap.ACTIVE:
-        lines.append("接着读资料：我先挑几份给你确认，确认后才读正文。")
+        lines.append("接着读资料" + ("查漏" if bootstrap.filling(run) else "") + "：我先挑几份给你确认，确认后才读正文。")
+    elif run["results"].get("blocked"):
+        lines.append(f"资料还读不了：{_safe(reason, 100).rstrip('。')}。接好以后我自动接着做：先挑几份给你确认，再读。")
+        buttons += onboarding.help_button(project)
     elif run["phase"] != "adopt":
-        lines.append(f"资料还读不了：{_safe(reason, 100)}。接好以后发 `/onboarding draft {project}`，我再读资料、建基线。"
-                     if reason else f"想让我读资料、建基线时发 `/onboarding draft {project}`。")
+        lines.append(f"想让我读资料、建基线时发 `/onboarding draft {project}`。")
     else:
-        lines.append("现在的台账就是基线，以前的资料不重读。" + (
-            "" if reason or absorb.MODE.get(project=project) != "confirm" else "以后新增和改过的资料，每天早上先问你再读。"))
+        lines.append("现在的台账就是基线，以前的资料不重读。" + shared.reading_note(project))
+        lines.append(f"以后想查漏，发 `/onboarding draft {project}`，我先挑几份资料给你确认。")
     if left := adoption.checkup_left(run):
         lines.append(f"**台账体检**：还有 {len(left)} 条可能过时的没看。")
         buttons.append(onboarding._button("看看可能过时的", _action(run, "checkup"), "primary"))
@@ -172,7 +156,7 @@ def checkup_card(run: dict, viewer: str = "") -> dict | None:
         return None
     shown, summary = rows[:CHECKUP_ROWS], adoption.checkup_summary(run)
     intro = (f"「{run['project']}」有 {len(rows)} 条可能过时：超期，{adoption.STALE_DAYS.get()} 天没更新，"
-             "或里程碑没写日期。逐条选一下，**选了就直接改台账**；不确定的不用管。")
+             "或里程碑没写日期。**选了就直接改台账**；例外的单独选，其余的在最后一次选定。")
     form = [{"text": intro + (f"\n{_grey('已经' + summary)}" if summary else "")}]
     for number, row in enumerate(shown, 1):
         milestone, name = row["table"] == "facts", row["key"].replace(":", "_")
@@ -182,8 +166,10 @@ def checkup_card(run: dict, viewer: str = "") -> dict | None:
                      "select": {"name": f"s_{name}", "value": LATER,
                                 "options": [(LATER, "先不处理"), *labels.items()]},
                      "input": {"name": f"d_{name}", "max": 10, "placeholder": "新日期，如 2027-01-15；改期才填"}})
-    if len(rows) > len(shown):
-        form.append({"text": f"提交后接着看剩下的 {len(rows) - len(shown)} 条。"})
+    more = f"提交后接着看剩下的 {len(rows) - len(shown)} 条。" if len(rows) > len(shown) else ""
+    form.append({"text": f"**其余没单独选的，都按**\n{_grey(f'只管这一页的 {len(shown)} 条。' + more)}",
+                 "select": {"name": "rest", "value": LATER, "options": [
+                     (LATER, "先不处理"), *((key, label) for key, label in adoption.CHECKUP.items() if key != "date")]}})
     return feishu.build_form_card(
         f"🩺 {run['project']} · 台账体检", form,
         submit=("提交", _action(run, "check", shown=[row["key"] for row in shown])),
@@ -210,14 +196,17 @@ def on_checkup(run: dict, form: dict, actor: str, now: datetime) -> tuple[str, d
 
 
 def on_check(run: dict, form: dict, actor: str, now: datetime) -> tuple[str, dict]:
-    """s_<表>_<编号>：怎么处理；d_<表>_<编号>：新日期（填了日期、没选处理方式的当作改期）。"""
+    """s_<表>_<编号>：怎么处理；d_<表>_<编号>：新日期（填了日期、没选处理方式的当作改期）；rest：这一页没单独选的怎么处理。"""
     project, picks, listed = run["project"], [], set(form.get("shown") or [])
+    rest = str(form.get("rest") or LATER)
     for row in adoption.checkup_left(run, now):
         name = row["key"].replace(":", "_")
         choice, day = str(form.get(f"s_{name}") or LATER), str(form.get(f"d_{name}") or "").strip()
-        if row["key"] not in listed or (choice == LATER and not day):
+        if choice == LATER:
+            choice = "date" if day else rest
+        if row["key"] not in listed or choice == LATER:
             continue
-        choice, title = "date" if choice == LATER else choice, row["title"][:20]
+        title = row["title"][:20]
         if choice not in adoption.CHECKUP:
             raise ValueError(f"「{title}」的选择不认识，请重新打开这张卡。")
         if choice == "date" and not day:

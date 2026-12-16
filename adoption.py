@@ -1,11 +1,15 @@
-"""冷启动 P5e「已有项目接入」：给早就在用的项目补上档案和干系人，不重置台账、不重读历史资料。
+"""冷启动 P5e「已有项目接入」：给早就在用的项目补上档案和干系人，查一遍漏，不重置台账、不重读历史资料。
 
 ``assess`` 只查库、不调模型：从台账、会议、资料和人的现状判断项目属于哪一类（``KINDS``，依次匹配），给出接入
-做法和阶段猜测。接入只发一张卡（``adoption_cards.py``），随早报发：评估结果、从台账和近几周会议起草的档案、
-认出的干系人、最多三个缺口问题。PM 提交后项目才进启动清单（``onboarding_mode``），再按类型往下走：
+做法和阶段猜测，``coverage.gaps`` 给出台账可能缺什么。接入只发一张卡（``adoption_cards.py``），随早报发：评估结果、
+可能缺的、从台账和近几周会议起草的档案、认出的干系人、最多三个缺口问题。PM 提交后项目才进启动清单
+（``onboarding_mode``），再按类型往下走：
 
 - 台账薄的（A、D）接着走 ``bootstrap.py`` 的挑资料、起草、基线；
-- 台账厚的（B、C）不读资料，接入时刻就是基线；过时的（B）另附一张台账体检卡；
+- 台账厚的（B、C）现有内容不动。台账多、新，都不代表全，所以卡上问一句要不要查漏（默认要）：同样走挑资料、
+  PM 确认、起草、基线，只提台账里没有的（``results.filling``）。选不要的，接入时刻就是基线。过时的（B）另附一张
+  台账体检卡；
+- 要读资料但工作区还没接好的，接好以后自动接着做（``results.blocked``）；
 - 收尾或不活跃的（E）不发卡，只在档案里记「收尾」。
 
 一次接入就是 ``bootstrap_runs`` 的一行（阶段 ``adopt``），所有改动都是待审建议，origin_ref 同为 ``B编号``，后台可以
@@ -30,6 +34,7 @@ import access
 import bootstrap
 import bootstrap_draft as drafting
 import candidates
+import coverage
 import db
 import ledger
 import meetings
@@ -183,7 +188,7 @@ class Kind:
     plan: str
     match: Callable[[Signals], str]
     offered: bool = True         # 发不发接入卡
-    reads: bool = False          # 接着读资料补档案、建基线；不读的，接入时刻就是基线
+    reads: bool = False          # 接着读资料补档案、建基线；台账已经用起来的由 PM 在卡上选要不要读几份查漏
     hint: str = ""               # 挑资料时附给模型的要求
     pausable: bool = False       # 卡上给不给「先暂停资料吸收」
     checkup: bool = False        # 另附台账体检卡
@@ -218,8 +223,9 @@ _ORDER = (       # 依次匹配，先符合的算；最后一类总是符合
          hint="这个项目已经跑了一段时间。只挑当前在用的方案、计划和近 4 周的纪要、周报；归档的、旧版本的、单项技术资料不挑。"),
     Kind("D", "台账少、资料也少", "先起草档案，再把资料读一遍，建台账基线。", lambda found: _thin(found, many=False),
          reads=True),
-    Kind("B", "台账多、不少已过时", "不读资料，先做一次台账体检，档案从现有台账起草。", _outdated, checkup=True),
-    Kind("C", "台账多、比较新", "不读资料、不动台账，只补档案缺的栏目和干系人。",
+    Kind("B", "台账多、不少已过时", "档案从现有台账起草，另做一次台账体检，再读几份当前在用的资料查漏。", _outdated,
+         checkup=True),
+    Kind("C", "台账多、比较新", "现有台账不动，补档案和干系人，再读几份当前在用的资料查漏：在更新不代表都记全了。",
          lambda found: f"台账有 {found.thickness} 条，多数在更新"),
 )
 KINDS = {kind.key: kind for kind in _ORDER}
@@ -283,13 +289,14 @@ class Assessment:
     reason: str
     automatic: str             # 自动判定的类型，和 kind 不同说明管理员改过
     signals: Signals
+    gaps: tuple[str, ...]      # 台账可能缺什么
     phase: str                 # 猜的阶段
     phase_reason: str
 
     def stored(self) -> dict:
         """存进执行记录的部分：当时按什么接入的。"""
         return {"kind": self.kind, "reason": self.reason, "automatic": self.automatic,
-                "lines": signal_lines(self.signals), "signals": asdict(self.signals)}
+                "lines": signal_lines(self.signals), "gaps": list(self.gaps), "signals": asdict(self.signals)}
 
 
 def assess(project: str, now: datetime | None = None, *, asked: bool = False) -> Assessment:
@@ -303,7 +310,8 @@ def assess(project: str, now: datetime | None = None, *, asked: bool = False) ->
         chosen = kind
     if chosen is not kind:
         reason = f"管理员改过；自动判定是 {kind.key}：{reason}"
-    return Assessment(project, chosen.key, reason, kind.key, found, *guess_phase(project, today))
+    return Assessment(project, chosen.key, reason, kind.key, found, tuple(coverage.gaps(project, today)),
+                      *guess_phase(project, today))
 
 
 def set_kind(project: str, key: str, actor: str) -> None:
@@ -423,8 +431,10 @@ def prepare(project: str, view: Assessment, now: datetime, actor: str = "") -> d
 
 
 def _questions(project: str, now: datetime) -> list[dict]:
-    """卡上问什么：项目类型（决定后面怎么问、怎么提取），另加最多 QUESTIONS 个缺口；起草出来的栏目不问。"""
-    rows = onboarding.questions_for("project", project, QUESTIONS + 1, now=now)
+    """卡上问什么：项目类型（决定后面怎么问、怎么提取），另加最多 QUESTIONS 个缺口，必填的没齐时只问必填的；
+    起草出来的栏目不问。"""
+    only = ("essential",) if onboarding.essential_open(project, now) else ()
+    rows = onboarding.questions_for("project", project, QUESTIONS + 1, now=now, only=only)
     kind = [row for row in rows if row["step"] == templates.FIELD]
     return kind + [row for row in rows if row not in kind][:QUESTIONS]
 
@@ -496,10 +506,11 @@ def mark_sent(run_id: int, open_id: str, now: datetime) -> None:
 
 # ── 确认之后 ────────────────────────────────────────────────
 
-def accept(run: dict, actor: str, now: datetime, *, pause: bool = False) -> dict:
-    """PM 确认接入：进启动清单，不再发启动卡和首张问答卡；然后按类型读资料，或把现在当作基线。
+def accept(run: dict, actor: str, now: datetime, *, pause: bool = False, fill: bool = False) -> dict:
+    """PM 确认接入：进启动清单，不再发启动卡和首张问答卡；然后读资料，或把现在当作基线。
 
-    项目级设置都保持现值，只有 PM 在卡上选了暂停时才改资料吸收的前置条件。"""
+    fill：台账已经用起来的项目，也读几份资料查漏。项目级设置都保持现值，只有 PM 在卡上选了暂停时才改资料吸收的
+    前置条件。"""
     project, kind = run["project"], kind_of(run)
     settings.update(onboarding.MODE.key, "on", actor, project=project)
     notes = {"~enrolled": "", "~daily": _day(now).isoformat(),
@@ -509,12 +520,12 @@ def accept(run: dict, actor: str, now: datetime, *, pause: bool = False) -> dict
     if pause:
         settings.update(bootstrap.REQUIRES_PROFILE.key, True, actor, project=project)
     trial.from_history(project, actor, now)
-    if not kind.reads:
+    if not kind.reads and not fill:
         fields = {"status": "done", "baseline_at": _stamp(now), "notified": "adopt:done"}
-    elif absorb.unreadable(project):       # 资料还没接好：接好以后 PM 发 /onboarding draft 再读
-        fields = {"phase": "pick", "status": "declined", "notified": "pick:declined"}
     else:
-        fields = {"phase": "pick", "status": "queued", "results": {**run["results"], "pick_hint": kind.hint}}
+        blocked = bool(absorb.unreadable(project))      # 资料还没接好：接好以后自动接着做（bootstrap._unblock）
+        fields = {"phase": "pick", "status": "declined" if blocked else "queued",
+                  "results": {**run["results"], "pick_hint": kind.hint, "filling": not kind.reads, "blocked": blocked}}
     db.update_bootstrap_run(run["id"], decided_by=actor, decided_at=_stamp(now), **fields)
     log.info("project adopted project=%s run=%s kind=%s by=%s", project, run["id"], kind.key, actor)
     return db.get_bootstrap_run(run["id"])

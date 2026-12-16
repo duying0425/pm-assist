@@ -3452,6 +3452,24 @@ def project_signals(project: str, *, today: str, stale_before: str, recent_since
                     FROM source_items WHERE project=:project AND status='active') s""", args).fetchone())
 
 
+def ledger_coverage(project: str, *, today: str, recent_since: str) -> dict:
+    """查漏用的计数：upcoming 今天以后的里程碑，risks 在跟的风险类，decisions 决定，docs 登记的资料，unread 其中没读过的，
+    recent_unread 其中最近的，pending 待审的台账建议（不含档案和人员）。只读。"""
+    with closing(get_conn()) as conn:
+        return dict(conn.execute("""
+            SELECT f.*, s.*, c.* FROM
+                (SELECT COALESCE(SUM(type='milestone' AND COALESCE(due_date, '')>=:today), 0) AS upcoming,
+                        COALESCE(SUM(type IN ('risk', 'issue', 'blocker', 'dependency')), 0) AS risks,
+                        COALESCE(SUM(type IN ('decision', 'process')), 0) AS decisions
+                   FROM facts WHERE project=:project AND status='active') f,
+                (SELECT COUNT(*) AS docs, COALESCE(SUM(absorbed_at IS NULL), 0) AS unread,
+                        COALESCE(SUM(absorbed_at IS NULL AND source_date>=:recent_since), 0) AS recent_unread
+                   FROM source_items WHERE project=:project AND status='active') s,
+                (SELECT COUNT(*) AS pending FROM candidates WHERE project=:project AND status='pending'
+                    AND target_type IN ('todo', 'fact', 'schedule')) c""",
+            {"project": project, "today": today, "recent_since": recent_since}).fetchone())
+
+
 def list_outdated(project: str, *, today: str, stale_before: str) -> list[dict]:
     """台账体检要看的：超期或久未更新的未完成待办（超期久的在前），和没写日期的里程碑。只读。
 

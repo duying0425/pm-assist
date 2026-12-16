@@ -10,6 +10,8 @@
 确认的阶段直接往下走。每读完一份资料就存一次，当天额度用完就停在原地、第二天接着读，服务重启也不重来。
 
 - 读正文之前一定先发「我会先读这几份」给 PM 确认；挑资料只给模型看目录。
+- 先读后问：快要读、正在读的时候只问项目类型和当前阶段（``FIRST_QUESTIONS``，挑资料要用），别的等读完，资料里没有的
+  列在草稿卡上给 PM 填（``awaited`` / ``_ask_missing``）。类型和阶段问了一天没答就不等了。
 - 起草的档案、干系人和基线条目都是普通的待审建议（``candidates``，来源 ``draft`` / ``baseline``，origin_ref 为
   ``B执行编号``），``/inbox`` 里也能处理；这里的卡只是把同一批放在一张表单里，一次确认。
 - 基线开始读的时间（``db.bootstrap_baseline``）是增量吸收的起点：之前就有、没挑中的资料按历史资料处理，
@@ -40,6 +42,7 @@ import projects
 import reconcile
 import settings
 import sources
+import templates
 import workspace
 
 log = logging.getLogger(__name__)
@@ -74,6 +77,10 @@ ORIGINS = {"adopt": "adopt", "draft": "draft", "baseline": "baseline"}     # 阶
 MAX_CHANGES = 10                # 基线每份资料最多几条
 RESCAN_HOURS = 1                # 登记资料早于这么久，挑资料前先扫一遍
 ACTIVE_MINUTES = 30             # 刚点过卡的人还在，免打扰时段也把下一张卡发出去
+FIRST_QUESTIONS = ("profile:template", "profile:phase")     # 读资料之前就问的题
+FIRST_HOURS = 24                # 上面两题问了这么久没答，就不等了，直接挑资料
+AWAIT_DAYS = 2                  # 卡发出去这么多天没人确认，就不等资料了，照常提问
+MISSING_QUESTIONS = 8           # 草稿卡上最多列几道资料里没有的必填题
 
 NOTIFY: Callable[[str, dict], Awaitable[None]] | None = None   # main 注入：私聊发卡 (open_id, card)
 
@@ -92,6 +99,11 @@ def ref_of(run: dict) -> str:
 
 def selected(run: dict) -> list[dict]:
     return [doc for doc in run["docs"] if doc["selected"]]
+
+
+def filling(run: dict) -> bool:
+    """这次是给已经用起来的台账查漏（见 adoption.py），不是从头建基线。"""
+    return bool(run["results"].get("filling"))
 
 
 def latest(project: str) -> dict | None:
@@ -131,7 +143,8 @@ def start(project: str, actor: str = "", *, now: datetime | None = None) -> dict
     with db.transaction(write=True) as conn:
         if open_runs := db.list_bootstrap_runs(project=project, statuses=ACTIVE, conn=conn):
             return open_runs[0]
-        run_id = db.add_bootstrap_run(project, requested_by=actor, conn=conn)
+        again = bool(db.list_bootstrap_runs(project=project, statuses=("done",), conn=conn))   # 已经有基线：再来一次是查漏
+        run_id = db.add_bootstrap_run(project, requested_by=actor, results={"filling": again}, conn=conn)
     log.info("bootstrap started project=%s run=%s by=%s", project, run_id, actor or "auto")
     return db.get_bootstrap_run(run_id)
 
@@ -248,8 +261,9 @@ async def _choose(session: _Session, items: list[dict], limit: int) -> list[dict
         return [drafting.doc_row(item, "资料不多，全部读", "all")
                 for item in sorted(items, key=lambda item: (item["source_date"], item["ref"]))]
     shown = drafting.listed(items)
-    messages = await asyncio.to_thread(drafting.pick_messages, session.project, shown, limit, session.today,
-                                       session.run["results"].get("pick_hint", ""))
+    hint = (await asyncio.to_thread(drafting.fill_hint, session.project, session.today) if filling(session.run)
+            else session.run["results"].get("pick_hint", ""))
+    messages = await asyncio.to_thread(drafting.pick_messages, session.project, shown, limit, session.today, hint)
     return drafting.read_pick(await session.ask(messages, "docs"), shown, limit)
 
 
@@ -289,6 +303,7 @@ async def _draft(session: _Session) -> None:
     await asyncio.to_thread(_submit, run, draft.proposals, session.now)
     if await asyncio.to_thread(_open, run):
         await asyncio.to_thread(db.update_bootstrap_run, run["id"], status="waiting")
+        await asyncio.to_thread(_ask_missing, run, session.now)
     elif problem := _all_failed(found):
         raise ValueError(f"选的资料都没读成：{problem}")
     else:
@@ -302,6 +317,14 @@ def _submit(run: dict, proposals: list[dict], now: datetime) -> None:
     if dropped:
         log.info("bootstrap proposals dropped run=%s count=%d first=%s", run["id"], len(dropped), dropped[0])
     db.mark_candidates_pushed([row["id"] for row in db.get_candidates(ids) if for_leads(row)], _stamp(now))
+
+
+def _ask_missing(run: dict, now: datetime) -> None:
+    """资料里没有的必填项：出成问题列在草稿卡上，一次填完。要在草稿等确认之后调，草稿里有的才不会重复问。"""
+    rows = onboarding.questions_for("project", run["project"], MISSING_QUESTIONS, now=now, only=("essential",), ahead=True)
+    run["results"]["questions"] = [row["id"] for row in rows]
+    db.update_bootstrap_run(run["id"], results=run["results"])
+    onboarding._mark_asked(rows, now)
 
 
 def _open(run: dict) -> list[dict]:
@@ -337,7 +360,7 @@ async def _baseline(session: _Session) -> None:
     """带着确认过的档案重读同一批资料，提出眼下在跑的事；过门槛、对账后出一张基线清单。"""
     run, project, today = session.run, session.project, session.today
     floor = MIN_IMPORTANCE.get()
-    system = drafting.baseline_system(floor, MAX_CHANGES)
+    system = drafting.baseline_system(floor, MAX_CHANGES, filling=filling(run))
     if selected(run) and not run["baseline_at"]:
         run["baseline_at"] = _stamp(session.now)
         await asyncio.to_thread(db.update_bootstrap_run, run["id"], baseline_at=run["baseline_at"])
@@ -461,25 +484,75 @@ def tick(now: datetime | None = None) -> None:
         name = row["name"]
         try:
             _restore(name, now)
-            if onboarding.enrolled(name) and _due(name, now):
-                start(name, now=now)
+            if onboarding.enrolled(name):
+                if _due(name, now):
+                    start(name, now=now)
+                _unblock(name, now)
         except Exception:
             log.exception("bootstrap tick failed project=%s", name)
 
 
+def _unblock(project: str, now: datetime) -> None:
+    """确认接入时资料还读不了的（``results.blocked``）：接好以后自动接着挑资料。"""
+    run = latest(project)
+    if run and run["status"] == "declined" and run["results"].get("blocked") and not absorb.unreadable(project) \
+            and not onboarding.suspended(project, now=now):
+        db.update_bootstrap_run(run["id"], only_if=("declined",), status="queued",
+                                results={**run["results"], "blocked": False})
+
+
 def _due(project: str, now: datetime) -> bool:
-    """从没起草过、没挂起、清单项没跳过、工作区接好了（或标了不适用、跳过），而且有资料或会议可用。"""
-    if latest(project) or onboarding.suspended(project, now=now):
+    return _can_read(project, now, scan=True) and _first_settled(project, now)
+
+
+def _can_read(project: str, now: datetime, *, scan: bool = False) -> bool:
+    """从没起草过、没挂起、没收尾、清单项没跳过、工作区接好了（或标了不适用、跳过），而且有资料或会议可用。
+    工作区还没扫过时，scan 先扫一遍；不扫就当作有资料。"""
+    if latest(project) or onboarding.suspended(project, now=now) or templates.phase_of(project).closed:
         return False
     rows = {row["key"]: row for row in onboarding.status("project", project, now=now)}
     if rows["bootstrap"]["state"] != "open" or not rows["workspace"]["settled"]:
         return False
     if not absorb.unreadable(project):
         if not db.last_source_scan(project):
+            if not scan:
+                return True
             sources.scan(project, triggered_by="bootstrap")
         if readable(project):
             return True
     return _meetings_help(project, now)
+
+
+def _first_settled(project: str, now: datetime) -> bool:
+    """项目类型和当前阶段答了（或跳过了），或者问了一天还没答。"""
+    filled, asked = db.get_profile(project), {}
+    for row in db.list_questions("project", project, statuses=(*onboarding.OPEN, "answered", "skipped", "expired")):
+        asked.setdefault(row["key"], row)                # 新的在前，每题只看最近一次
+    waiting = [asked.get(key) for key in FIRST_QUESTIONS if key.removeprefix("profile:") not in filled
+               and (key not in asked or asked[key]["status"] in onboarding.OPEN)]
+    if not waiting:
+        return True
+    enrolled = db.get_onboarding_mark("project", project, "~enrolled")
+    stamps = [row["asked_at"] for row in waiting if row and row["asked_at"]] or (
+        [enrolled["updated_at"]] if enrolled else [])
+    return bool(stamps) and now - _parse(max(stamps)) >= timedelta(hours=FIRST_HOURS)
+
+
+def awaited(project: str, now: datetime | None = None) -> set[str]:
+    """马上能从资料里读出来、所以先不问人的内容：profile 档案和干系人，ledger 里程碑这些在跑的事。"""
+    now, run = now or _now(), latest(project)
+    if not run:
+        return {"profile", "ledger"} if onboarding.enrolled(project) and _can_read(project, now) else set()
+    since = _parse(run["decided_at"] or run["picked_at"] or run["created_at"])
+    if run["status"] not in ACTIVE or run["phase"] == "adopt" or now - since > timedelta(days=AWAIT_DAYS):
+        return set()
+    return {"profile", "ledger"} if run["phase"] in ("pick", "draft") else {"ledger"}
+
+
+def waiting(project: str) -> bool:
+    """有没有一张卡正等着负责人确认。"""
+    run = latest(project)
+    return bool(run and run["status"] == "waiting")
 
 
 def _settle(run: dict, now: datetime) -> None:
@@ -525,7 +598,8 @@ def progress(project: str, now: datetime | None = None) -> onboarding.Status:
     if run["status"] == "waiting":
         text = _WAITING[run["phase"]]
     elif run["status"] == "declined":
-        text = "上次选了先不接入" if run["phase"] == "adopt" else "还没读过资料"
+        text = ("上次选了先不接入" if run["phase"] == "adopt" else "等资料接好，接好后我自动接着做"
+                if run["results"].get("blocked") else "还没读过资料")
     elif run["status"] == "failed":
         text = f"{PHASES[run['phase']]}没成功：{run['error']}"
     else:
@@ -541,7 +615,11 @@ def hint(project: str) -> str:
         return f"在卡片上确认；找不到卡片就发 {command_text}"
     if run and run["status"] in ("queued", "running"):
         return "不用操作，做完会发卡给你"
-    return f"发 {command_text}，我先挑几份资料给你确认，再起草档案、建立基线"
+    if run and run["results"].get("blocked"):
+        return "不用操作，资料接好后我先挑几份给你确认"
+    if run or absorb.unreadable(project):
+        return f"发 {command_text}，我先挑几份资料给你确认，再起草档案、建立基线"
+    return "不用操作：资料接好后我先挑几份给你确认，再起草档案、建立基线"
 
 
 def drafted(project: str) -> set[str]:
@@ -674,6 +752,10 @@ def handle_card(value: dict, form: dict | None, actor: str) -> dict:
         if action == "degrade":
             text = degrade(project, actor)
             return onboarding._toast("已开始", True, onboarding._build(f"▶️ {project} 先开始吸收", [text]))
+        if action == "open":          # 停滞卡上的「调出等我确认的卡」
+            current = latest(project)
+            return (onboarding._toast("这张等你确认", True, card(current, actor)) if waiting(project)
+                    else onboarding._toast("现在没有等你确认的卡。", True))
         if not run:
             return onboarding._toast("未知操作。", False)
         phase, status = _BUTTONS[action]

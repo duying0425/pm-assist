@@ -10,6 +10,9 @@
 
 文件在导入时读取并校验：键、档案栏目、选项、角色写错就报错，不会带着坏模板启动。新增模板只加一个文件。
 「照已有项目」（``copy_from``）把另一个项目的客户、模板、例会模式作为待审建议带过来，不带人员和台账。
+
+项目所处的阶段也决定问什么（``templates/phases.yaml``，``phase_of``）：开工以后不再问哪天开工，量产维护不问交付物，
+收尾什么都不问。写法和校验同上，阶段一一对应档案「当前阶段」的选项。
 设计见 Claude 文档《pm-assist 冷启动改善方案》「项目模板与先验」。
 """
 from __future__ import annotations
@@ -26,6 +29,7 @@ import settings
 import stakeholders
 
 DIRECTORY = Path(__file__).resolve().parent / "templates" / "projects"
+PHASES_FILE = DIRECTORY.parent / "phases.yaml"
 FIELD = "template"
 _KEYS = {"name", "order", "description", "profile", "clues", "meetings", "roles", "milestones", "extract_include",
          "extract_exclude"}
@@ -127,6 +131,66 @@ project_profile.define(
                 + "；".join(f"{item.name}：{item.description}" for item in _TEMPLATES.values()))
 
 
+# ── 阶段 ────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Phase:
+    name: str = ""                          # 空 = 还没填阶段
+    clues: tuple[str, ...] = ()             # 这个阶段先看哪些资料
+    skip: frozenset[str] = frozenset()      # 这个阶段不问的题（问题键）
+    asks: tuple[tuple[str, str], ...] = ()  # (问题键, 换的问法)
+    closed: bool = False                    # 不再推进：不提问、不提醒、不自动读资料
+
+    def wording(self, key: str, default: str) -> str:
+        return dict(self.asks).get(key, default)
+
+
+_PHASE_QUESTIONS = {"milestones", "milestones:start"}     # 档案栏目以外、可以按阶段调的题
+
+
+def parse_phases(text: str, where: str = "阶段") -> dict[str, Phase]:
+    """读阶段规则并校验：阶段要和档案栏目的选项一一对应，问题键要认识。有误时抛 TemplateError。"""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise TemplateError(f"{where} 不是合法的 YAML：{exc}") from None
+    expected = project_profile.lookup("phase").options()
+    if not isinstance(data, dict) or set(data) != set(expected):
+        raise TemplateError(f"{where} 的阶段要和档案「当前阶段」的选项一致：{'、'.join(expected)}")
+
+    questions = _PHASE_QUESTIONS | {f"profile:{item.key}" for item in project_profile.fields()}
+
+    def keys(raw, at: str) -> list[str]:
+        if unknown := [key for key in raw if key not in questions]:
+            raise TemplateError(f"{at} 里有不认识的题：{'、'.join(unknown)}")
+        return list(raw)
+
+    found = {}
+    for name, raw in data.items():
+        raw, at = raw or {}, f"{where} {name}"
+        if not isinstance(raw, dict) or set(raw) - {"clues", "skip", "asks", "closed"}:
+            raise TemplateError(f"{at} 只能写 clues、skip、asks、closed")
+        asks = raw.get("asks") or {}
+        if not isinstance(asks, dict) or not isinstance(raw.get("closed", False), bool):
+            raise TemplateError(f"{at} 的 asks 应为「题: 问法」，closed 应为 true 或 false")
+        found[name] = Phase(name, _texts(raw.get("clues"), f"{at} clues"),
+                            frozenset(keys(_texts(raw.get("skip"), f"{at} skip"), at)),
+                            tuple((key, " ".join(str(asks[key]).split())) for key in keys(asks, at)),
+                            raw.get("closed", False))
+    return found
+
+
+_PHASES = parse_phases(PHASES_FILE.read_text(encoding="utf-8"), PHASES_FILE.name)
+
+
+def phase_of(project: str) -> Phase:
+    """项目现在的阶段和它的规则；没填时是一个空的 Phase。"""
+    row = db.get_profile(project).get("phase")
+    return _PHASES.get(row["value"], Phase()) if row else Phase()
+
+
+# ── 类型 ────────────────────────────────────────────────
+
 def names() -> tuple[str, ...]:
     return tuple(_TEMPLATES)
 
@@ -143,13 +207,14 @@ def override(project: str, key: str) -> Override:
 
 
 def prompt(project: str) -> str:
-    """起草档案时附给模型的模板提示；没选模板返回空串。"""
-    item = of(project)
-    if not item:
-        return ""
-    lines = [f"项目类型：{item.name}（{item.description}）"]
-    if item.clues:
-        lines.append("这类项目里，目标、范围、人和计划通常写在：" + "；".join(item.clues))
+    """挑资料、起草档案时附给模型的提示：项目类型和当前阶段；都没填时为空串。"""
+    item, phase, lines = of(project), phase_of(project), []
+    if item:
+        lines.append(f"项目类型：{item.name}（{item.description}）")
+        if item.clues:
+            lines.append("这类项目里，目标、范围、人和计划通常写在：" + "；".join(item.clues))
+    if phase.name:
+        lines.append(f"当前阶段：{phase.name}" + (f"。这个阶段先看：{'；'.join(phase.clues)}" if phase.clues else ""))
     return "\n".join(lines)
 
 

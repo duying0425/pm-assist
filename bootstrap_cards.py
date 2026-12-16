@@ -10,10 +10,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
 
+import absorb
 import access
 import bootstrap
 import bootstrap_draft as drafting
 import candidates
+import coverage
 import db
 import feishu
 import ledger
@@ -23,20 +25,13 @@ import stakeholders
 
 CARD_BYTES = 27000
 CARD_ELEMENTS = 190
-INPUT_CHARS = 1000         # 飞书输入框的上限；更长的清单只能整条要或不要
+INPUT_CHARS = feishu.FORM_INPUT_CHARS     # 更长的清单只能整条要或不要
 BASELINE_ITEMS = 40        # 基线卡最多列几条，多出来的留在收件箱
 MORE_DOCS = 30             # 「再加几份」里最多列几份
-NONE = "none"              # 下拉框里「不填」「不登记」的值
+NONE = feishu.FORM_NONE    # 下拉框里「不填」「不登记」的值
 KEEP = "keep"
 DROP = "-"                 # 输入框里写这个表示不要
-
-
-def _safe(text, limit: int = 0) -> str:
-    """资料里来的文字放进卡片：压成一行，尖括号转义（避免被当成 @ 或标签）。"""
-    line = " ".join(str(text or "").split())
-    if limit and len(line) > limit:
-        line = line[:limit - 1] + "…"
-    return line.replace("<", "&#60;").replace(">", "&#62;")
+_safe = feishu.safe_text
 
 
 def _source(payload: dict, detail: int) -> str:
@@ -80,17 +75,18 @@ def build(run: dict, viewer: str) -> dict:
         return _WAITING[run["phase"]](run, viewer)
     project = run["project"]
     if run["status"] == "done":
-        return onboarding._build(f"✅ {project} · 建档完成", _result_lines(run), color="green")
+        return _done_card(run)
     if run["status"] == "declined":
         return onboarding._build(f"{project} · 这次不读资料", [
             "没有读任何资料。想起草时发 " + f"`/onboarding draft {project}`。档案也可以自己填：`/onboarding ask {project}`。"],
             color="grey")
     if run["status"] == "failed":
+        read = any(not found.get("error") for found in (run["results"].get(run["phase"]) or {}).values())
         return onboarding._build(f"⚠️ {project} · {bootstrap.PHASES[run['phase']]}没有成功", [
-            _safe(run["error"], 300), "读成功的资料不会重读。"],
+            _safe(run["error"], 300), *(["读成功的资料不会重读。"] if read else [])],
             buttons=[_plain_button(run, "重试", "retry", "primary")], color="red")
     return onboarding._build(f"⏳ {project} · {bootstrap.progress(project).detail}", [
-        *_result_lines(run), "做完会发卡给你，不用等在这里。"], color="wathet")
+        *_written_lines(run), "做完会发卡给你，不用等在这里。"], color="wathet")
 
 
 # ── 挑资料、补挑资料 ──────────────────────────────────────────
@@ -115,7 +111,8 @@ def _others(run: dict) -> list[dict]:
 
 def _pick_card(run: dict, viewer: str) -> dict:
     docs, others = bootstrap.selected(run), _others(run)
-    rows = [{"text": f"起草「{run['project']}」的项目档案前，我会先读这 {len(docs)} 份资料。现在只看了目录，还没读正文。\n\n"
+    why = f"给「{run['project']}」的台账查漏" if bootstrap.filling(run) else f"起草「{run['project']}」的项目档案"
+    rows = [{"text": f"{why}前，我会先读这 {len(docs)} 份资料。现在只看了目录，还没读正文。\n\n"
                      + "\n".join(_doc_line(number, doc) for number, doc in enumerate(docs, 1))},
             {"text": "**不读哪几份**（不选就全部读）",
              "multi": {"name": "skip", "options": _doc_options(docs), "placeholder": "都读"}}]
@@ -228,15 +225,25 @@ def _people_rows(rows: list[dict]) -> list[dict]:
 
 def _draft_card(run: dict, viewer: str) -> dict:
     mine, others = _mine(run, viewer)
+    missing = _missing(run)
 
     def render(detail: int) -> dict:
         read = len(bootstrap.selected(run))
         rows = [{"text": (f"读了 {read} 份资料" if read else "没有资料可读，只看了会议记录")
                  + "，起草了下面的内容。直接改就行；不要的改成「-」。提交后才写进档案。"}]
         rows += draft_rows(mine, detail) + [{"text": text} for text in _draft_notes(run, others)]
+        if missing:
+            rows.append({"text": f"**还差这 {len(missing)} 项，资料里没有写**（知道的现在填，不填也能提交）"})
+            rows += [onboarding.form_row(row, detail=bool(detail)) for row in missing]
         return feishu.build_form_card(f"📝 {run['project']} · 档案草稿", rows, submit=_submit(run, "提交", "draft"))
 
     return _fit(render)
+
+
+def _missing(run: dict) -> list[dict]:
+    """这张草稿卡上一起问的必填项里，还没答的（bootstrap._ask_missing 出的题）。"""
+    return [row for number in run["results"].get("questions") or []
+            if (row := db.get_question(number)) and row["status"] in onboarding.OPEN]
 
 
 def draft_rows(mine: list[dict], detail: int) -> list[dict]:
@@ -302,13 +309,13 @@ def _unread(run: dict, phase: str) -> list[str]:
 
 
 def on_draft(run: dict, form: dict, actor: str, now: datetime) -> str:
-    mine, _ = _mine(run, actor)
-    if not mine:
-        bootstrap.advance(run, actor, now)
-        return "这份草稿已经处理过了"
-    done = _review(draft_decisions(run["project"], mine, form), actor)
+    """草稿的控件见 draft_decisions，资料里没有的几题见 onboarding.form_row。有一处不合格就什么都不写。"""
+    decisions = draft_decisions(run["project"], _mine(run, actor)[0], form)
+    answered = len(onboarding.submit(_missing(run), form, actor, together=True)[0])
+    done = _review(decisions, actor)
     bootstrap.advance(run, actor, now)
-    return f"已写入 {done} 项，接着建立基线"
+    return f"已写入 {done} 项" + (f"，记下 {answered} 个回答" if answered else "") + "，接着" + (
+        "对照台账查漏" if bootstrap.filling(run) else "建立基线")
 
 
 def draft_decisions(project: str, mine: list[dict], form: dict) -> list[tuple[dict, bool, dict | None]]:
@@ -384,7 +391,9 @@ def _baseline_card(run: dict, viewer: str) -> dict:
         return _safe(title, 60) + (f"（{facts}）" if facts else "") + note
 
     def render(detail: int) -> dict:
-        rows = [{"text": f"按确认过的档案，从资料里整理出 {len(shown)} 条现在在跑的事。不用入库的在下面选出来，其余一次入库。"}]
+        found = (f"读了 {len(bootstrap.selected(run))} 份资料，对照现有台账，找出 {len(shown)} 条台账里没有的事。"
+                 if bootstrap.filling(run) else f"按确认过的档案，从资料里整理出 {len(shown)} 条现在在跑的事。")
+        rows = [{"text": found + "不用入库的在下面选出来，其余一次入库。"}]
         number = 0
         for key, title in _SECTIONS:
             group = [row for row in shown if _section(row) == key]
@@ -399,7 +408,7 @@ def _baseline_card(run: dict, viewer: str) -> dict:
         if more > 0:
             rows.append({"text": f"另有 {more} 条放在收件箱，发 `/inbox` 查看。"})
         rows += [{"text": text} for text in _unread(run, "baseline")]
-        return feishu.build_form_card(f"📋 {run['project']} · 台账基线", rows,
+        return feishu.build_form_card(f"📋 {run['project']} · " + ("查漏结果" if bootstrap.filling(run) else "台账基线"), rows,
                                       submit=_submit(run, "入库（选中的除外）", "baseline",
                                                      shown=[row["id"] for row in shown]))
 
@@ -428,7 +437,7 @@ def _written_lines(run: dict) -> list[str]:
         lines.append(f"**档案和干系人**：写入 {len(labels)} 项（{_safe('、'.join(labels), 200)}）")
     if kept := [row for row in rows["baseline"] if row["status"] == "approved"]:
         counts = [(title, sum(_section(row) == key for row in kept)) for key, title in _SECTIONS]
-        lines.append("**台账基线**：入库 " + "，".join(f"{title} {count} 条" for title, count in counts if count))
+        lines.append(("**查漏**" if bootstrap.filling(run) else "**台账基线**") + "：入库 " + "，".join(f"{title} {count} 条" for title, count in counts if count))
     if failed := [row for row in (*drafted, *rows["baseline"]) if row["status"] == "failed"]:
         lines.append("没写进去的：" + "；".join(
             f"{_safe(row['payload'].get('title') or row['payload'].get('entity_title'), 30)}（{_safe(row['error'], 60)}）"
@@ -436,14 +445,42 @@ def _written_lines(run: dict) -> list[str]:
     return lines
 
 
-def _result_lines(run: dict) -> list[str]:
-    lines = _written_lines(run)
-    if run["status"] == "done":
-        if not lines:
-            lines.append("资料里没有找到需要记进台账的内容。")
-        lines += _unread(run, "baseline")
-        lines.append("以后新增和改过的资料，每天早上先问你再读。")
-    return lines
+def reading_note(project: str) -> str:
+    """以后新资料怎么读，照实写：资料读不了、关着、被没填完的档案挡着，都不说「每天会读」。"""
+    mode = absorb.MODE.get(project=project)
+    if absorb.unreadable(project) or mode == "off":
+        return ""
+    if reason := bootstrap.absorb_gate(project):
+        return f"补齐之前，我不会每天读新资料（{reason}）。"
+    return "以后新增和改过的资料，每天早上" + ("自动读，提出来的进待审建议。" if mode == "auto" else "先问你再读。")
+
+
+def _unread_docs(run: dict) -> str:
+    """读了几份、还有多少没读：读过的几份不代表全部，想再读时怎么说。"""
+    if not (read := len(bootstrap.selected(run))):
+        return ""
+    found = coverage.counts(run["project"], onboarding._day(bootstrap._now()))
+    if not found["unread"]:
+        return f"**资料**：这次读了 {read} 份，登记的都读过了。"
+    recent = f"（最近 {coverage.RECENT_DAYS} 天的 {found['recent_unread']} 份）" if found["recent_unread"] else ""
+    return (f"**资料**：这次只读了 {read} 份，还有 {found['unread']} 份没读过{recent}，里面可能还有没记的事。"
+            f"想接着读就发 `/absorb run {run['project']} 目录或文件`。")
+
+
+def _done_card(run: dict) -> dict:
+    """读完以后：写了什么、还有多少资料没读、必填的还差什么。没齐就照实说，不写「建档完成」。"""
+    project, missing, buttons = run["project"], onboarding.essential_gaps(run["project"]), []
+    lines = _written_lines(run) or ["资料里没有找到需要记进台账的内容。"]
+    lines += [*_unread(run, "baseline"), *filter(None, [_unread_docs(run)])]
+    if missing:
+        lines.append(f"**还差**：{'；'.join(missing)}。")
+        buttons = [onboarding._button("现在补", {"action": "onboarding_now", "project": project}, "primary")]
+    if note := reading_note(project):
+        lines.append(note)
+    if missing:
+        return onboarding._build(f"📋 {project} · 资料读完了，档案还没齐", lines, buttons=buttons, color="orange")
+    title = "查漏完成" if bootstrap.filling(run) else "建档完成"
+    return onboarding._build(f"✅ {project} · {title}", lines, color="green")
 
 
 _WAITING = {"pick": _pick_card, "draft": _draft_card, "refresh": _refresh_card, "baseline": _baseline_card}

@@ -13,7 +13,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from support import main, web_admin
-from test_bootstrap import CHARTER, DRAFTS, WEEKLY, BootstrapCase, controls, nodes, text_of
+from support import bind
+from test_bootstrap import BASELINE_WEEKLY, CHARTER, DRAFTS, WEEKLY, BootstrapCase, controls, nodes, text_of
 import absorb
 import adoption
 import adoption_cards
@@ -43,6 +44,7 @@ class AdoptionCase(BootstrapCase):
     def setUp(self):
         super().setUp()
         settings.reset(onboarding.MODE.key, "admin", project="719")
+        db.delete_onboarding_mark("project", "719", "~enrolled")
         self.enterContext(patch.object(adoption, "_now", side_effect=lambda: self.now))
         for module in (adoption, onboarding):
             self.enterContext(patch.object(module, "NOTIFY", self.notify))
@@ -347,7 +349,7 @@ class PathTests(AdoptionCase):
         before = self.ledger()
         run, card = self.offered()
         self.assertEqual("C", run["results"]["assessment"]["kind"])
-        self.ok(self.press("go", {}, card))
+        self.ok(self.press("go", {"fill": adoption_cards.AS_IS}, card))
         run = bootstrap.latest("719")
         self.assertEqual(("adopt", "done"), (run["phase"], run["status"]))
         self.assertEqual(onboarding._stamp(self.now), run["baseline_at"])
@@ -360,10 +362,51 @@ class PathTests(AdoptionCase):
         sources.scan("719")
         self.assertEqual(["资料/new.md"], [item["ref"] for item in absorb.pending_items("719", now=self.now)])
 
+    def test_a_fresh_ledger_is_still_checked_for_gaps(self):
+        """新不代表全：台账多而新的项目默认也读几份资料，只补台账里没有的。"""
+        self.todos(25)
+        db.add_todo("完成接口联调", project="719", owner="李四", due_date="2026-12-20")
+        self.materials()
+        sources.scan("719")
+        before = [row[:-1] for row in self.ledger()]                   # 最后一列是印证时间，资料里又提到的会更新
+        run, card = self.offered()
+        self.assertEqual("C", run["results"]["assessment"]["kind"])
+        self.assertIn("台账里没有今天以后的里程碑、在跟的风险或问题、做过的决定", text_of(card))
+        self.assertIn("2 份没读过", text_of(card))
+        self.assertEqual(adoption_cards.FILL, controls(card)["fill"]["initial_option"])
+        answer = self.card_of(self.press("go", {}, card))
+        self.assertIn("接着读资料查漏", text_of(answer))
+        self.assertFalse(bootstrap.absorb_gate("719"))                 # 查漏期间每天的吸收照常
+        settings.update("bootstrap_max_docs", 1, "admin")              # 超过份数，要模型挑
+        run, model = self.step({"docs": [{"n": 1, "reason": "最新周报"}]})
+        hint = model.calls[0][1]["content"]
+        self.assertIn("这次是查漏", hint)
+        self.assertIn("台账里没有今天以后的里程碑", hint)
+        self.assertIn("台账查漏", text_of(bootstrap.card(run, "pm")))
+        settings.update("bootstrap_max_docs", 2, "admin")
+        self.ok(self.click("pick", {"paths": CHARTER}))
+        run, _ = self.step(DRAFTS)
+        self.ok(self.click("draft"))
+        run, model = self.step({CHARTER: {"changes": []}, WEEKLY: BASELINE_WEEKLY})
+        system = model.calls[-1][0]["content"]
+        self.assertIn("只提台账里没有的", system)
+        self.assertIn("完成接口联调", model.calls[-1][1]["content"])     # 现有台账跟着一起给模型
+        card = bootstrap.card(run, "pm")
+        self.assertIn("查漏结果", title_of(card))
+        self.assertIn("对照现有台账", text_of(card))
+        self.assertEqual(before, [row[:-1] for row in self.ledger()])  # 点入库前台账一条没动
+        self.ok(self.click("baseline"))
+        self.assertIn("A 样交付", [row["title"] for row in db.list_facts(project="719")])
+        self.assertEqual(1, sum(row["title"] == "完成接口联调" for row in db.list_todos(project="719")))
+
     def test_no_welcome_or_start_card_after_adoption(self):
         _, card = self.offered()
         self.ok(self.press("go", {}, card))
         self.assertEqual([], self.push(hours=0) + self.push(hours=3))   # 接入当天不再发别的
+        self.assertEqual([], self.push(days=1))                        # 资料还没读：先不问资料里可能有的
+        for _ in range(3):
+            self.step()                                                # 没有资料也没有会议，很快就做完
+        self.assertEqual("done", bootstrap.latest("719")["status"])
         titles = self.push(days=1)
         self.assertEqual(1, len(titles), titles)                       # 之后按每日上限追问
         self.assertFalse([title for title in titles if "欢迎" in title or "启动清单" in title], titles)
@@ -411,11 +454,18 @@ class PathTests(AdoptionCase):
     def test_unbound_workspace_is_mentioned_and_does_not_block(self):
         main.workspace.command("admin", "/workspace unbind 719")
         _, card = self.offered()
-        self.assertIn("/workspace bind 719", text_of(card))
-        self.assertIn("/onboarding draft 719", text_of(self.card_of(self.press("go", {}, card))))
+        self.assertIn("onboarding_help", text_of(card))                # PM 绑不了，点一下转告管理员
+        self.assertIn("尚未绑定 NAS 工作区。接好以后我自动接着做", text_of(self.card_of(self.press("go", {}, card))))
         self.sent.clear()
+        bootstrap.tick(self.now)
         self.step()
         self.assertFalse(self.sent)
+        bind(self)                                                     # 管理员接好以后自动接着做，不用再点
+        self.material("资料/plan.md", "# 计划\n本周讨论了接口联调安排和负责人。")
+        bootstrap.tick(self.now)
+        run, _ = self.step()
+        self.assertEqual(("pick", "waiting"), (run["phase"], run["status"]))
+        self.assertEqual(["资料/plan.md"], [doc["ref"] for doc in run["docs"]])
 
     def test_history_counts_towards_the_trial(self):
         self.todos(25)
@@ -471,6 +521,19 @@ class CheckupTests(AdoptionCase):
             with self.subTest(form=form):
                 self.assertIn(words, self.refused(self.press("check", form, self.checkup)))
         self.assertEqual("open", db.get_todo(first)["status"])
+
+    def test_the_rest_of_the_page_in_one_choice(self):
+        keys = self.rows(self.checkup)
+        first, second, others = keys[0], keys[1], keys[2:]
+        card = self.card_of(self.press("check", {"rest": "done", f"s_{first}": "drop", f"d_{second}": "2027-01-15"},
+                                       self.checkup))
+        status = {key: (db.get_todo(int(key.rsplit("_", 1)[1])) or {}).get("status") for key in keys}
+        self.assertEqual("cancelled", status[first])                   # 单独选的、填了日期的按各自的
+        self.assertEqual("open", status[second])
+        self.assertEqual({"done"}, {status[key] for key in others if key.startswith("todos_")})
+        self.assertTrue(self.rows(card))                               # 没列出来的不受影响，接着看
+        self.assertFalse(set(keys) & set(self.rows(card)))
+        self.assertEqual({"open"}, {db.get_todo(number)["status"] for number in self.fresh})
 
     def test_only_listed_rows_are_touched(self):
         hidden = self.overdue[-1]

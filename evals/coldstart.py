@@ -2,6 +2,7 @@
 
     python -m evals.coldstart                     # 合成项目（evals/fixtures/coldstart），真实模型
     python -m evals.coldstart --slow              # 慢节奏：草稿放了若干天才确认，期间又来了新资料
+    python -m evals.coldstart --fill              # 查漏：台账里已经有一部分（gold.json 的 ledger），只该补没有的
     python -m evals.coldstart --case <目录>        # 真实项目：同样的目录结构，gold.json 由 PM 标注
 
 真实模型要有 `.env` 里的模型网关密钥。全程在临时目录里跑：新建的数据库、复制过来的资料，不碰线上库和原件，
@@ -56,6 +57,7 @@ class Report:
     missed: list[str] = field(default_factory=list)       # 标准答案里有、没提出来的
     extra: list[str] = field(default_factory=list)        # 提了、标准答案里没有的人和里程碑
     leaked: list[str] = field(default_factory=list)       # 不该出现的内容
+    repeated: list[str] = field(default_factory=list)     # 查漏时把台账里已有的又提成新的
     docs: list[str] = field(default_factory=list)
     calls: int = 0
     tokens: int = 0
@@ -68,6 +70,8 @@ class Report:
                   if key in self.metrics and self.metrics[key] < floor]
         if self.leaked:
             failed.append("出现了不该有的内容：" + "、".join(self.leaked))
+        if self.repeated:
+            failed.append("台账里已有的又提了一遍：" + "、".join(self.repeated))
         if self.baseline > bootstrap_cards.BASELINE_ITEMS:
             failed.append(f"基线 {self.baseline} 条，超过 {bootstrap_cards.BASELINE_ITEMS} 条")
         return [self.error] if self.error else failed
@@ -83,13 +87,19 @@ def _content(payload: dict) -> str:
     return json.dumps([payload[key] for key in CONTENT if payload.get(key)], ensure_ascii=False)
 
 
+def _kind(type_: str) -> str:
+    """待办、里程碑各算一类，风险、问题、阻塞、依赖算一类。"""
+    return db.TYPE_TO_DIMENSION.get(type_, type_)
+
+
 def _share(part: int, whole: int) -> float:
     return part / whole if whole else 1.0
 
 
 class _Replay:
-    def __init__(self, case: Path, gold: dict, root: Path, model_call, slow: bool):
+    def __init__(self, case: Path, gold: dict, root: Path, model_call, slow: bool, fill: bool):
         self.case, self.gold, self.root, self.model_call, self.slow = case, gold, root, model_call, slow
+        self.known = gold["ledger"] if fill else []       # 台账里已经有的，查漏时不该再提
         self.project = gold["project"]
         self.now = datetime.combine(date.fromisoformat(gold["today"]), time(10), db.SHANGHAI)
         self.report = Report()
@@ -116,6 +126,11 @@ class _Replay:
         workspace.set_binding(db.get_user("eval-admin"), self.project, ROOT)
         if template := self.gold.get("template"):
             project_profile.save(self.project, templates.FIELD, template, actor=PM)
+        for item in self.known:
+            if item["type"] == "todo":
+                db.add_todo(item["title"], owner=item.get("owner", ""), due_date=item.get("due", ""), project=self.project)
+            else:
+                db.add_fact(item["type"], item["title"], "", due_date=item.get("due", ""), project=self.project)
 
     async def until_card(self) -> dict:
         """一直执行到要人确认、做完或出错；当天调用次数用完就过到第二天。"""
@@ -143,6 +158,9 @@ class _Replay:
         self.copy("materials")
         sources.scan(self.project)
         bootstrap.start(self.project, PM, now=self.clock())
+        if self.known:
+            run = bootstrap.latest(self.project)
+            db.update_bootstrap_run(run["id"], results={**run["results"], "filling": True})
         try:
             run = await self.until_card()
             while run["status"] == "waiting":
@@ -200,7 +218,13 @@ class _Replay:
     def score_baseline(self, rows: list[dict]) -> None:
         report, today = self.report, self.clock().astimezone(db.SHANGHAI).date().isoformat()
         wanted = [*self.gold["milestones"], *(self.gold.get("late_milestones", []) if self.slow else [])]
-        wanted = [item for item in wanted if item["due"] >= today]
+        rows = [row for row in rows if row["op"] == "add"]
+        for item in self.known:
+            report.repeated += [f"{item['title']}（提成「{row['payload']['title']}」）" for row in rows
+                                if _kind(row["payload"].get("type") or "todo") == _kind(item["type"])
+                                and _has(row["payload"]["title"], item["has"])]
+        listed = {json.dumps(item["has"]) for item in self.known}
+        wanted = [item for item in wanted if item["due"] >= today and json.dumps(item["has"]) not in listed]
         marks = [row["payload"] for row in rows if row["payload"].get("type") == "milestone"]
 
         def same(payload: dict, item: dict) -> bool:
@@ -214,7 +238,7 @@ class _Replay:
         report.extra += [f"里程碑·{payload['title']}（{payload.get('due_date') or '无日期'}）" for payload in marks
                          if payload not in good]
         others = [_content(row["payload"]) for row in rows if row["payload"] not in marks]
-        expected = self.gold.get("other", [])
+        expected = [item for item in self.gold.get("other", []) if json.dumps(item["has"]) not in listed]
         found = [item for item in expected if any(_has(text, item["has"]) for text in others)]
         report.metrics["other_recall"] = _share(len(found), len(expected))
         report.missed += [f"风险或待办·{' '.join(item['has'][0])}" for item in expected if item not in found]
@@ -230,13 +254,13 @@ def _buttons(node) -> list[dict]:
     return [value for child in node for value in _buttons(child)] if isinstance(node, list) else []
 
 
-async def replay(case: Path = CASE, *, model_call=None, slow: bool = False) -> Report:
+async def replay(case: Path = CASE, *, model_call=None, slow: bool = False, fill: bool = False) -> Report:
     """在临时目录里跑一遍。model_call 缺省用线上同一个模型。"""
     gold = json.loads((case / "gold.json").read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ExitStack() as stack:
         root = Path(tmp) / ROOT[1:]
         root.mkdir(parents=True)
-        run = _Replay(case, gold, root, model_call, slow)
+        run = _Replay(case, gold, root, model_call, slow, fill)
         catalog = Path(tmp) / "roots.json"
         catalog.write_text(json.dumps({"roots": [ROOT]}), encoding="utf-8")
         stack.enter_context(patch.object(db, "DB_PATH", str(Path(tmp) / "eval.sqlite")))
@@ -263,8 +287,8 @@ def show(report: Report, title: str) -> str:
 
 async def main_async(args) -> int:
     case = Path(args.case).resolve()
-    report = await replay(case, slow=args.slow)
-    text = show(report, f"冷启动回放 · {case.name}{'（慢节奏）' if args.slow else ''}")
+    report = await replay(case, slow=args.slow, fill=args.fill)
+    text = show(report, f"冷启动回放 · {case.name}{'（慢节奏）' if args.slow else ''}{'（查漏）' if args.fill else ''}")
     out = Path(args.out) / datetime.now().strftime("coldstart-%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     (out / "summary.md").write_text(text + "\n", encoding="utf-8")
@@ -276,6 +300,7 @@ def cli():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--case", default=str(CASE), help="资料和标准答案所在的目录，默认合成项目")
     parser.add_argument("--slow", action="store_true", help="草稿放了若干天才确认，期间放入 late/ 里的资料")
+    parser.add_argument("--fill", action="store_true", help="台账里先放 gold.json 的 ledger，看能不能只补没有的")
     parser.add_argument("--out", default=str(HERE / "results"))
     sys.exit(asyncio.run(main_async(parser.parse_args())))
 

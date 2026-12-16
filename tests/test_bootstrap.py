@@ -74,6 +74,9 @@ class BootstrapCase(unittest.TestCase):
         main.sources.command(db.get_user("admin"), "/absorb owner 719 杜莹芳")
         settings.update("onboarding_mode", "on", "admin", project="719")
         self.sent, self.now = [], NOW
+        self.enterContext(patch.object(onboarding, "_working", lambda now: True))
+        db.set_onboarding_mark("project", "719", "~enrolled",       # 类型和阶段已经问过一天，不等了（见 FirstQuestionTests）
+                               at=onboarding._stamp(NOW - timedelta(hours=bootstrap.FIRST_HOURS)))
         for module in (bootstrap, absorb, sources, candidates, onboarding):
             self.enterContext(patch.object(module, "_now", side_effect=lambda now=None: now or self.now))
 
@@ -248,7 +251,8 @@ class FlowTests(BootstrapCase):
         def asked():
             return {row["key"] for row in onboarding.questions_for("project", "719", 50)}
 
-        self.assertIn("profile:client", asked())
+        self.assertEqual(set(bootstrap.FIRST_QUESTIONS), asked() & {"profile:client", "profile:goals", "profile:phase",
+                                                                    "profile:template"})   # 有资料可读：只先问这两题
         self.drafted()
         self.assertFalse({"profile:client", "profile:goals"} & asked())
         self.assertIn("profile:phase", asked())                # 草稿里没有的照常问
@@ -310,6 +314,103 @@ class FlowTests(BootstrapCase):
             {"op": "new_fact", "type": "risk", "title": "供应商产能可能不足", "importance": 5,
              "evidence": evidence(ref, "供应商产能可能不足")}]})
         self.assertEqual(["完成验收"], [row["payload"]["title"] for row in bootstrap.proposed(run)])
+
+
+class FirstQuestionTests(BootstrapCase):
+    """资料读得到时先读后问：先只问项目类型和阶段，其余等草稿出来，只问资料里没有的。"""
+
+    def setUp(self):
+        super().setUp()
+        db.set_onboarding_mark("project", "719", "~enrolled", at=onboarding._stamp(NOW))
+        self.materials()
+
+    def asked(self, now=None):
+        return {row["key"]: row["id"] for row in onboarding.questions_for("project", "719", 50, now=now or self.now)}
+
+    def test_reading_starts_once_both_are_settled(self):
+        bootstrap.tick(self.now)
+        self.assertIsNone(self.run_now())
+        asked = self.asked()
+        self.assertEqual(set(bootstrap.FIRST_QUESTIONS), {key for key in asked if key.startswith("profile:")})
+        self.assertNotIn("people", asked)
+        self.assertTrue(onboarding.answer(asked["profile:template"], "客户量产交付", "pm")["ok"])
+        bootstrap.tick(self.now)
+        self.assertIsNone(self.run_now())
+        onboarding.skip(asked["profile:phase"], "pm")                   # 跳过也算定了
+        bootstrap.tick(self.now)
+        self.assertEqual(("pick", "queued"), (self.run_now()["phase"], self.run_now()["status"]))
+
+    def test_silence_does_not_hold_it_up_for_more_than_a_day(self):
+        onboarding._mark_asked(onboarding.questions_for("project", "719", 6, now=self.now), self.now)
+        for hours, started in ((1, False), (bootstrap.FIRST_HOURS - 1, False), (bootstrap.FIRST_HOURS, True)):
+            bootstrap.tick(self.now + timedelta(hours=hours))
+            self.assertEqual(started, bool(self.run_now()), hours)
+
+    def test_an_ignored_card_gives_the_questions_back(self):
+        bootstrap.start("719", "pm")
+        self.step()
+        self.assertNotIn("profile:client", self.asked())
+        self.assertIn("profile:client", self.asked(self.now + timedelta(days=bootstrap.AWAIT_DAYS, hours=1)))
+
+    def test_declining_to_read_gives_the_questions_back(self):
+        bootstrap.start("719", "pm")
+        self.step()
+        self.ok(self.click("decline"))
+        self.assertIn("profile:client", self.asked())
+
+
+class MissingTests(BootstrapCase):
+    """资料里没有的必填项，列在草稿卡上一次填完；没填齐时结果卡照实说。"""
+
+    def setUp(self):
+        super().setUp()
+        db.add_org_unit("person", "王海")
+        self.materials()
+        bootstrap.tick(self.now)
+        self.step()
+        self.ok(self.click("pick"))
+        self.run_row, _ = self.step(DRAFTS)
+        self.rows = {row["key"]: row for row in bootstrap_cards._missing(self.run_row)}
+
+    def test_the_draft_card_asks_for_what_the_documents_lack(self):
+        self.assertLessEqual({"profile:template", "profile:summary", "profile:phase"}, set(self.rows))
+        self.assertFalse({"profile:client", "profile:goals"} & set(self.rows))
+        card = self.sent[-1][1]
+        self.assertIn(f"还差这 {len(self.rows)} 项，资料里没有写", text_of(card))
+        self.assertTrue({f"q{row['id']}" for row in self.rows.values()} <= set(controls(card)))
+        self.ok(self.click("draft", {f"q{self.rows['profile:phase']['id']}": "开发",
+                                     f"q{self.rows['profile:summary']['id']}": "泊车域控，交付样件和软件"}))
+        values = project_profile.get("719")
+        self.assertEqual(("开发", "泊车域控，交付样件和软件"), (values["phase"], values["summary"]))
+        self.assertIn("client", values)                        # 草稿里的照样写入
+
+    def test_a_bad_answer_writes_nothing_at_all(self):
+        answer = self.click("draft", {f"q{self.rows['profile:summary']['id']}": "长" * 900})
+        self.assertEqual("error", answer["toast"]["type"])
+        self.assertNotIn("card", answer)
+        self.assertFalse(project_profile.get("719"))
+        self.assertEqual({"pending"}, {row["status"] for row in bootstrap.proposed(self.run_row)})
+
+    def finish(self, form=None):
+        self.ok(self.click("draft", form or {}))
+        run, _ = self.step({CHARTER: {"changes": []}, WEEKLY: BASELINE_WEEKLY})
+        return self.ok(self.click("baseline"))["card"]["data"]
+
+    def test_the_result_says_the_profile_is_not_complete(self):
+        card = self.finish()
+        self.assertIn("资料读完了，档案还没齐", card["header"]["title"]["content"])
+        self.assertIn("项目类型", text_of(card))
+        self.assertIn("onboarding_now", text_of(card))
+        self.assertNotIn("建档完成", text_of(card))
+
+    def test_complete_only_when_the_required_ones_are_there(self):
+        form = {f"q{self.rows[key]['id']}": value for key, value in (
+            ("profile:template", "客户量产交付"), ("profile:summary", "泊车域控，交付样件和软件"), ("profile:phase", "开发"))}
+        li = next(row for row in bootstrap.proposed(self.run_row) if row["payload"].get("person_name") == "李四")
+        db.add_org_unit("person", "李四")
+        card = self.finish({**form, f"c{li['id']}": "技术负责人"})
+        self.assertEqual([], onboarding.essential_gaps("719"))
+        self.assertIn("建档完成", card["header"]["title"]["content"])
 
 
 class PickTests(BootstrapCase):

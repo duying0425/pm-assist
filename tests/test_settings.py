@@ -37,7 +37,7 @@ EXPECTED = {
     "profile_prompt_chars", "profile_inject", "project_person_roles",
     "onboarding_mode", "onboarding_ready_percent", "onboarding_card_questions", "onboarding_questions_per_day",
     "onboarding_stall_days", "question_expire_days", "profile_review_days", "onboarding_core_roles",
-    "onboarding_summary_weeks",
+    "onboarding_summary_weeks", "onboarding_ask_hour", "onboarding_auto_suspend_days",
     "absorb_min_importance", "reconcile_same", "reconcile_near", "absorb_requires_profile", "bootstrap_max_docs",
     "bootstrap_doc_chars", "bootstrap_daily_calls", "bootstrap_min_importance", "bootstrap_refresh_days",
     "trial_min_samples", "trial_min_days", "trial_max_weeks", "trust_up_percent", "trust_down_percent",

@@ -37,6 +37,7 @@ def report(now: datetime) -> list[str]:
                   if item["kind"] == "update_profile"]
         lines += [f"## {project}：{view.kind} {adoption.KINDS[view.kind].label}", f"依据：{view.reason}",
                   *(f"- {line}" for line in adoption.signal_lines(view.signals)),
+                  *(f"- 可能缺：{line}" for line in view.gaps),
                   f"阶段猜测：{view.phase or '看不出来'}" + (f"（{view.phase_reason}）" if view.phase else ""),
                   f"能起草：{'、'.join(fields) or '没有档案栏目'}；干系人 {len(draft.proposals) - len(fields)} 位",
                   f"做法：{adoption.KINDS[view.kind].plan}", ""]
