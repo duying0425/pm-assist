@@ -42,6 +42,8 @@ EXPECTED = {
     "bootstrap_doc_chars", "bootstrap_daily_calls", "bootstrap_min_importance", "bootstrap_refresh_days",
     "trial_min_samples", "trial_min_days", "trial_max_weeks", "trust_up_percent", "trust_down_percent",
     "trust_rest_days", "trust_routing_samples",
+    "onboarding_existing_mode", "existing_thin_items", "existing_many_docs", "existing_stale_days",
+    "existing_stale_percent", "existing_undated_percent", "existing_quiet_days", "existing_backlog_limit",
 }
 
 

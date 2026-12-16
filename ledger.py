@@ -46,6 +46,8 @@ class Target:
     fingerprint: Callable[[str, dict], str]                 # stable identity of the change
     similar: Callable[[str, dict, str], dict | None] = lambda op, payload, project: None
     needs_project: bool = True                              # ledger entries always belong to a project
+    # (op, payload, *, project, target_id, actor, conn): take back a written change, ValueError when it cannot be
+    undo: Callable[..., None] | None = None
 
 
 _TARGETS: dict[str, Target] = {}
@@ -85,6 +87,18 @@ def from_proposal(item, project: str) -> Change:
 def apply(change: Change, *, project: str, actor: str, conn) -> int | None:
     """Write a checked change in `conn`'s transaction and return the written entry's id."""
     return _TARGETS[change.target_type].apply(change.op, change.payload, project=project, actor=actor, conn=conn)
+
+
+def can_undo(target_type: str, payload: dict) -> bool:
+    return _TARGETS[target_type].undo is not None and payload.get("field") != "note"
+
+
+def undo(change: Change, *, project: str, target_id: int | None, actor: str, conn) -> None:
+    """Take back a change `apply` wrote, in `conn`'s transaction. What has been edited since stays: ValueError."""
+    if not can_undo(change.target_type, change.payload):
+        raise ValueError("这类改动不能自动撤回，请在后台改。")
+    _TARGETS[change.target_type].undo(change.op, change.payload, project=project, target_id=target_id, actor=actor,
+                                      conn=conn)
 
 
 def fingerprint(change: Change) -> str:
@@ -185,6 +199,35 @@ def _unchanged(target_type: str, payload: dict) -> dict | None:
     if str(payload.get("old_value")) == str(payload.get("value")):
         return {"ref": f"{prefix}{payload['id']}", "note": "当前已是这个值"}
     return None
+
+
+# ── 撤回：恢复到写入之前；写入以后又被改过的不动 ─────────────────────────────
+
+CHANGED_SINCE = "入库之后又改过，没有撤回。需要时请直接修改。"
+_LEDGER_ROWS = {"todo": (db.get_todo, db.update_todo, "open", "cancelled"),       # 读、改、新建时的状态、撤回后的状态
+                "fact": (db.get_fact, db.update_fact, "active", "archived")}
+
+
+def _undo_entry(target_type: str) -> Callable[..., None]:
+    """改过一个字段的改回原值；新增的作废（待办）或归档（事项），被替代的旧事项恢复在用。"""
+    read, write, created, withdrawn = _LEDGER_ROWS[target_type]
+
+    def undo_entry(op: str, payload: dict, *, project: str, target_id: int | None, actor: str, conn) -> None:
+        wrote = ({payload["field"]: payload["value"]} if op == "update" else
+                 {"status": created, **{key: payload[key] for key in ("title", "owner", "due_date", "priority")
+                                        if payload.get(key)}})
+        row = read(target_id, conn=conn)
+        if not row or any(str(row.get(key) or "") != str(value) for key, value in wrote.items()):
+            raise ValueError(CHANGED_SINCE)
+        if op == "update":
+            old = payload.get("old_value")
+            write(target_id, conn=conn, **{payload["field"]: "" if old in (None, "—") else old})
+            return
+        write(target_id, conn=conn, status=withdrawn)
+        if op == "supersede":
+            write(payload["id"], conn=conn, status=created)
+
+    return undo_entry
 
 
 # ── todo ───────────────────────────────────────────────────────
@@ -443,9 +486,9 @@ def _schedule_fingerprint(op: str, payload: dict) -> str:
 
 
 register(Target("todo", {"new_todo": "add", "update_todo": "update"},
-                _todo_validate, _todo_apply, _todo_fingerprint, _todo_similar))
+                _todo_validate, _todo_apply, _todo_fingerprint, _todo_similar, undo=_undo_entry("todo")))
 register(Target("fact", {"new_fact": "add", "update_fact": "update", "supersede_fact": "supersede"},
-                _fact_validate, _fact_apply, _fact_fingerprint, _fact_similar))
+                _fact_validate, _fact_apply, _fact_fingerprint, _fact_similar, undo=_undo_entry("fact")))
 register(Target("person", {"new_person": "add", "update_person": "update"},
                 _person_validate, _person_apply, _person_fingerprint, needs_project=False))
 register(Target("schedule", {"new_schedule": "add"}, _schedule_validate, _schedule_apply, _schedule_fingerprint,
@@ -462,6 +505,8 @@ def _delegate(module: str, name: str) -> Callable:
 
 
 register(Target("profile", {"update_profile": "set"}, _delegate("project_profile", "validate_change"),
-                _delegate("project_profile", "apply_change"), _delegate("project_profile", "change_fingerprint")))
+                _delegate("project_profile", "apply_change"), _delegate("project_profile", "change_fingerprint"),
+                undo=_delegate("project_profile", "undo_change")))
 register(Target("project_person", {"link_person": "link"}, _delegate("stakeholders", "validate_change"),
-                _delegate("stakeholders", "apply_change"), _delegate("stakeholders", "change_fingerprint")))
+                _delegate("stakeholders", "apply_change"), _delegate("stakeholders", "change_fingerprint"),
+                undo=_delegate("stakeholders", "undo_change")))

@@ -251,6 +251,16 @@ def apply_change(op: str, payload: dict, *, project: str, actor: str, conn) -> i
                                   influence=payload["influence"], source="candidate", conn=conn)
 
 
+def undo_change(op: str, payload: dict, *, project: str, target_id: int | None, actor: str, conn) -> None:
+    """停用这条登记；后来又改过的不动。随登记新建的人员留在组织结构里。"""
+    import ledger
+
+    row = db.get_project_person(target_id, conn=conn) if target_id else None
+    if not row or not row["active"] or any(row[key] != payload[key] for key in ("role", "side", "duty", "influence")):
+        raise ValueError(ledger.CHANGED_SINCE)
+    db.update_project_person(target_id, active=0, conn=conn)
+
+
 def change_fingerprint(op: str, payload: dict) -> str:
     import ledger
 

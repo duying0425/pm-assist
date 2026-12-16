@@ -87,12 +87,12 @@ def listed(items: list[dict], limit: int = LISTED) -> list[dict]:
     return recent + shallow[:limit - len(recent)]
 
 
-def pick_messages(project: str, items: list[dict], limit: int, today: date) -> list[dict]:
+def pick_messages(project: str, items: list[dict], limit: int, today: date, hint: str = "") -> list[dict]:
     rows = "\n".join(f"{number} | {item['ref']} | {item['source_date'] or '日期不明'} | {chars_of(item)} 字"
                      for number, item in enumerate(items, 1))
     known = project_profile.for_consumer(project, "absorb", "pm")
     user = "\n\n".join(filter(None, [
-        f"今天：{today.isoformat()}\n项目：{project}", templates.prompt(project),
+        f"今天：{today.isoformat()}\n项目：{project}", hint, templates.prompt(project),
         f"已知的项目档案：\n{known}" if known else "", f"## 资料目录（共 {len(items)} 份）\n{rows}"]))
     return [{"role": "system", "content": PICK_SYSTEM.format(limit=limit)}, {"role": "user", "content": user}]
 
@@ -215,6 +215,7 @@ def _frequency(days: list[date]) -> str:
 
 @dataclass
 class MeetingFacts:
+    days: int = MEETING_DAYS                               # 看了多少天
     count: int = 0                                         # 看了几场会
     attended: Counter = field(default_factory=Counter)     # 人 -> 到过几场
     mentions: dict = field(default_factory=dict)           # 人 -> (写法, 所属方)
@@ -222,9 +223,9 @@ class MeetingFacts:
     series: list[dict] = field(default_factory=list)       # 例会栏目的行，另带 times
 
 
-def from_meetings(project: str, index: people.NameIndex, today: date) -> MeetingFacts:
-    rows = meetings.recent_people(project, (today - timedelta(days=MEETING_DAYS)).isoformat(), today.isoformat())
-    facts, groups = MeetingFacts(count=len(rows)), defaultdict(list)
+def from_meetings(project: str, index: people.NameIndex, today: date, days: int = MEETING_DAYS) -> MeetingFacts:
+    rows = meetings.recent_people(project, (today - timedelta(days=days)).isoformat(), today.isoformat())
+    facts, groups = MeetingFacts(days=days, count=len(rows)), defaultdict(list)
     for row in rows:
         present = set()
         for mention in row["people"]:
@@ -282,14 +283,15 @@ class Draft:
     left_out: int = 0                                     # 超过人数上限没列的人
 
 
-def build(project: str, docs: list[dict], results: dict[str, dict], today: date) -> Draft:
-    """docs 是读过的资料（含 ref、date），results 是每份读出的内容；返回整张草稿。"""
+def build(project: str, docs: list[dict], results: dict[str, dict], today: date, *,
+          days: int = MEETING_DAYS) -> Draft:
+    """docs 是读过的资料（含 ref、date），results 是每份读出的内容；会议看最近 days 天。返回整张草稿。"""
     trusted = set(project_profile.get(project).get("authoritative_docs") or ())
     order = sorted((doc for doc in docs if doc["ref"] in results),
                    key=lambda doc: (doc["ref"] in trusted, doc["date"]), reverse=True)
     index = people.NameIndex.build()
-    facts = from_meetings(project, index, today)
-    draft = Draft(_profile(project, order, results, facts.series))
+    facts = from_meetings(project, index, today, days)
+    draft = Draft(_profile(project, order, results, facts))
     linked = _people(project, order, results, facts, index)
     draft.proposals += linked[:DRAFT_PEOPLE]
     draft.left_out, draft.unclear = len(linked[DRAFT_PEOPLE:]), sorted(facts.unclear)
@@ -310,7 +312,7 @@ def _from(refs: list[str]) -> str:
                                                                           else "")
 
 
-def _profile(project: str, order: list[dict], results: dict[str, dict], series: list[dict]) -> list[dict]:
+def _profile(project: str, order: list[dict], results: dict[str, dict], facts: MeetingFacts) -> list[dict]:
     proposals = []
     for item in draftable(project):
         found = [(doc, row["value"], row["quote"]) for doc in order
@@ -325,7 +327,7 @@ def _profile(project: str, order: list[dict], results: dict[str, dict], series: 
         merged, used = _union(item, rows)
         reason = _from([doc["ref"] for doc, _ in used]) if used else ""
         if item.key == "regular_meetings":
-            merged, counted = _with_series(merged, series, item.limit)
+            merged, counted = _with_series(merged, facts, item.limit)
             reason = "；".join(filter(None, [reason, counted]))
         if merged:
             proposals.append({**base, "value": merged, "reason": reason,
@@ -376,10 +378,10 @@ def _same_line(item: project_profile.Field, one: str, other: str) -> bool:
     return reconcile.alike(one, other)
 
 
-def _with_series(rows: list[dict], series: list[dict], limit: int) -> tuple[list[dict], str]:
+def _with_series(rows: list[dict], facts: MeetingFacts, limit: int) -> tuple[list[dict], str]:
     """资料里写的例会和会议记录里数出来的合在一起；返回 (行, 说明)。"""
     counted = []
-    for found in series:
+    for found in facts.series:
         row = {key: found[key] for key in ("name", "frequency", "attendees")}
         twin = next((other for other in rows if similarity.ratio(other["name"], row["name"]) >= SIMILAR_NAME), None)
         if twin:
@@ -389,7 +391,7 @@ def _with_series(rows: list[dict], series: list[dict], limit: int) -> tuple[list
         else:
             continue
         counted.append(f"「{found['name']}」{found['times']} 次")
-    return rows, f"近 {MEETING_DAYS} 天开过 " + "、".join(counted[:3]) if counted else ""
+    return rows, f"近 {facts.days} 天开过 " + "、".join(counted[:3]) if counted else ""
 
 
 def _people(project: str, order: list[dict], results: dict[str, dict], facts: MeetingFacts,
@@ -414,7 +416,7 @@ def _people(project: str, order: list[dict], results: dict[str, dict], facts: Me
             continue
         name, side = facts.mentions[identity]
         person = found.setdefault(identity, {"name": name, "role": "", "side": "", "duty": "", "refs": []})
-        person["side"], person["times"] = person["side"] or side, times
+        person["side"], person["times"] = person["side"] or side, f"近 {facts.days} 天到过 {times} 场会"
     return [_link(identity, person, index, roles) for identity, person in found.items()]
 
 
@@ -422,7 +424,7 @@ def _link(identity: str, person: dict, index: people.NameIndex, roles: tuple[str
     role = person["role"] or _DEFAULT_ROLE.get(person["side"], "核心成员")
     reason = [_from(person["refs"])] if person["refs"] else []
     if person.get("times"):
-        reason.append(f"近 {MEETING_DAYS} 天到过 {person['times']} 场会")
+        reason.append(person["times"])
     proposal = {"kind": "link_person", "role": role if role in roles else roles[0], "side": person["side"],
                 "duty": person["duty"], "influence": "", "reason": "；".join(reason)}
     if "evidence" in person:

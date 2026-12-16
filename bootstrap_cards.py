@@ -73,6 +73,9 @@ def _plain_button(run: dict, text: str, action: str, style: str = "default") -> 
 
 def build(run: dict, viewer: str) -> dict:
     """这次执行现在该看到的卡。"""
+    if run["phase"] == "adopt":
+        import adoption_cards
+        return adoption_cards.build(run, viewer)
     if run["status"] == "waiting":
         return _WAITING[run["phase"]](run, viewer)
     project = run["project"]
@@ -225,37 +228,40 @@ def _people_rows(rows: list[dict]) -> list[dict]:
 
 def _draft_card(run: dict, viewer: str) -> dict:
     mine, others = _mine(run, viewer)
-    fields, persons, notes = _by_field(mine), _people_rows(mine), run["results"].get("notes") or {}
-    roles = [(role, role) for role in stakeholders.ROLES.get()]
 
     def render(detail: int) -> dict:
         read = len(bootstrap.selected(run))
         rows = [{"text": (f"读了 {read} 份资料" if read else "没有资料可读，只看了会议记录")
                  + "，起草了下面的内容。直接改就行；不要的改成「-」。提交后才写进档案。"}]
-        for item, options in fields:
-            rows.append(_field_row(item, options, detail))
-        if persons:
-            rows.append({"text": "**干系人**（改一下角色，不对的选「不登记」）"})
-        for row in persons:
-            payload = row["payload"]
-            current = [] if payload["role"] in stakeholders.ROLES.get() else [(payload["role"], payload["role"])]
-            about = "，".join(filter(None, [payload["side"], _safe(payload["duty"], 40)]))
-            new = "（组织结构里还没有，会一起新建）" if payload.get("new_person") else ""
-            rows.append({"text": f"**{_safe(payload['person_name'])}**{new}" + (f" · {about}" if about else "")
-                                 + _source(payload, detail),
-                         "select": {"name": f"c{row['id']}", "value": payload["role"],
-                                    "options": [*current, *roles, (NONE, "不登记")]}})
-        rows += [{"text": text} for text in _draft_notes(run, others, notes)]
+        rows += draft_rows(mine, detail) + [{"text": text} for text in _draft_notes(run, others)]
         return feishu.build_form_card(f"📝 {run['project']} · 档案草稿", rows, submit=_submit(run, "提交", "draft"))
 
     return _fit(render)
+
+
+def draft_rows(mine: list[dict], detail: int) -> list[dict]:
+    """草稿里能改的部分：档案栏目和干系人。档案草稿卡和接入卡共用，提交时由 draft_decisions 读回。"""
+    rows = [_field_row(item, options, detail) for item, options in _by_field(mine)]
+    persons, roles = _people_rows(mine), [(role, role) for role in stakeholders.ROLES.get()]
+    if persons:
+        rows.append({"text": "**干系人**（改一下角色，不对的选「不登记」）"})
+    for row in persons:
+        payload = row["payload"]
+        current = [] if payload["role"] in stakeholders.ROLES.get() else [(payload["role"], payload["role"])]
+        about = "，".join(filter(None, [payload["side"], _safe(payload["duty"], 40)]))
+        new = "（组织结构里还没有，会一起新建）" if payload.get("new_person") else ""
+        rows.append({"text": f"**{_safe(payload['person_name'])}**{new}" + (f" · {about}" if about else "")
+                             + _source(payload, detail),
+                     "select": {"name": f"c{row['id']}", "value": payload["role"],
+                                "options": [*current, *roles, (NONE, "不登记")]}})
+    return rows
 
 
 def _field_row(item: project_profile.Field, options: list[dict], detail: int) -> dict:
     if len(options) > 1:       # 几份资料说法不同：并排列出来选
         lines = [f"{chr(65 + number)}. {_safe(item.inline(row['payload']['value']), 160)}{_source(row['payload'], detail)}"
                  for number, row in enumerate(options)]
-        return {"text": f"**{item.label}**：资料里有 {len(options)} 种说法，选一种\n" + "\n".join(lines),
+        return {"text": f"**{item.label}**：有 {len(options)} 种说法，选一种\n" + "\n".join(lines),
                 "select": {"name": f"f_{item.key}", "value": str(options[0]["id"]),
                            "options": [(str(row["id"]), f"{chr(65 + number)}. {item.inline(row['payload']['value'])}")
                                        for number, row in enumerate(options)] + [(NONE, "都不用")]}}
@@ -275,8 +281,8 @@ def _field_row(item: project_profile.Field, options: list[dict], detail: int) ->
     return {"text": title, "input": {"name": name, "value": text, "lines": lines, "max": INPUT_CHARS}}
 
 
-def _draft_notes(run: dict, others: list[dict], notes: dict) -> list[str]:
-    lines = []
+def _draft_notes(run: dict, others: list[dict]) -> list[str]:
+    lines, notes = [], run["results"].get("notes") or {}
     if others:
         names = "、".join(_safe(row["payload"].get("person_name")) for row in others[:8])
         lines.append(f"组织结构里还没有：{names}。新建人员要管理员确认，已转给管理员，不影响你提交。")
@@ -296,12 +302,20 @@ def _unread(run: dict, phase: str) -> list[str]:
 
 
 def on_draft(run: dict, form: dict, actor: str, now: datetime) -> str:
-    """c<编号>：输入框或下拉框；f_<栏目>：几种说法里选的编号。表单里没带的键按卡上原来的内容处理。"""
     mine, _ = _mine(run, actor)
     if not mine:
         bootstrap.advance(run, actor, now)
         return "这份草稿已经处理过了"
-    filled = project_profile.get(run["project"])
+    done = _review(draft_decisions(run["project"], mine, form), actor)
+    bootstrap.advance(run, actor, now)
+    return f"已写入 {done} 项，接着建立基线"
+
+
+def draft_decisions(project: str, mine: list[dict], form: dict) -> list[tuple[dict, bool, dict | None]]:
+    """草稿每一条怎么处理：(条目, 入不入库, 改过的值)。有不合格的抛 ValueError，什么都还没写。
+
+    c<编号>：输入框或下拉框；f_<栏目>：几种说法里选的编号。表单里没带的键按卡上原来的内容处理。"""
+    filled = project_profile.get(project)
     decisions: list[tuple[dict, bool, dict | None]] = []
     for item, options in _by_field(mine):
         chosen = str(form.get(f"f_{item.key}") or options[0]["id"]) if len(options) > 1 else str(options[0]["id"])
@@ -314,10 +328,8 @@ def on_draft(run: dict, form: dict, actor: str, now: datetime) -> str:
         decisions.append((row, role != NONE, {"role": role} if role not in (NONE, row["payload"]["role"]) else {}))
     for row, approve, amend in decisions:
         if approve and amend:
-            ledger.from_proposal({**row["payload"], **amend}, run["project"])    # 不合格就抛错，什么都还没写
-    done = _review(decisions, actor)
-    bootstrap.advance(run, actor, now)
-    return f"已写入 {done} 项，接着建立基线"
+            ledger.from_proposal({**row["payload"], **amend}, project)
+    return decisions
 
 
 def _field_amend(item: project_profile.Field, row: dict, form: dict) -> dict | None:
@@ -406,21 +418,26 @@ def on_baseline(run: dict, form: dict, actor: str, now: datetime) -> str:
 
 # ── 结果 ───────────────────────────────────────────────
 
-def _result_lines(run: dict) -> list[str]:
-    """到目前为止写了什么。"""
-    ref, rows = bootstrap.ref_of(run), {"draft": [], "baseline": []}
+def _written_lines(run: dict) -> list[str]:
+    """到目前为止写了什么，哪些没写进去。"""
+    ref, rows = bootstrap.ref_of(run), {origin: [] for origin in bootstrap.ORIGINS.values()}
     for row in db.list_candidates(projects=[run["project"]], status=None, origin_ref=ref):
         rows.setdefault(row["origin"], []).append(row)
-    lines = []
-    if labels := [row["payload"].get("entity_title", "") for row in rows["draft"] if row["status"] == "approved"]:
+    drafted, lines = [*rows["adopt"], *rows["draft"]], []
+    if labels := [row["payload"].get("entity_title", "") for row in drafted if row["status"] == "approved"]:
         lines.append(f"**档案和干系人**：写入 {len(labels)} 项（{_safe('、'.join(labels), 200)}）")
     if kept := [row for row in rows["baseline"] if row["status"] == "approved"]:
         counts = [(title, sum(_section(row) == key for row in kept)) for key, title in _SECTIONS]
         lines.append("**台账基线**：入库 " + "，".join(f"{title} {count} 条" for title, count in counts if count))
-    if failed := [row for row in (*rows["draft"], *rows["baseline"]) if row["status"] == "failed"]:
+    if failed := [row for row in (*drafted, *rows["baseline"]) if row["status"] == "failed"]:
         lines.append("没写进去的：" + "；".join(
             f"{_safe(row['payload'].get('title') or row['payload'].get('entity_title'), 30)}（{_safe(row['error'], 60)}）"
             for row in failed[:5]))
+    return lines
+
+
+def _result_lines(run: dict) -> list[str]:
+    lines = _written_lines(run)
     if run["status"] == "done":
         if not lines:
             lines.append("资料里没有找到需要记进台账的内容。")

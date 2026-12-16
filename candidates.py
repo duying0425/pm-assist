@@ -204,7 +204,7 @@ def _label(candidate: dict) -> str:
 
 
 def _done_text(candidate: dict) -> str:
-    return {"approved": "已入库", "ignored": "已忽略", "expired": "已过期，未入库",
+    return {"approved": "已入库", "ignored": "已忽略", "expired": "已过期，未入库", "reverted": "已撤回",
             "failed": f"未入库：{candidate.get('error', '')}"}.get(candidate["status"], "已处理")
 
 
@@ -240,7 +240,8 @@ def review(candidate_id: int, actor: str, *, approve: bool, amend: dict | None =
                 db.finish_candidate(conn, candidate_id, "failed", reviewer=actor, error=str(exc))
                 return {"ok": False, "status": "failed", "message": f"{_label(candidate)}未入库：{exc}"}
             conn.execute("RELEASE candidate_apply")
-            if amend:
+            if amend or change.payload.get("old_value") != candidate["payload"].get("old_value"):
+                # Keep what was written and what it replaced: `undo` restores exactly that.
                 db.amend_candidate(conn, candidate_id, {**change.payload, **_display(candidate["payload"])})
             db.finish_candidate(conn, candidate_id, "approved", reviewer=actor, target_id=target_id)
             return {"ok": True, "status": "approved", "target_id": target_id, "message": f"已入库{_label(candidate)}"}
@@ -248,6 +249,44 @@ def review(candidate_id: int, actor: str, *, approve: bool, amend: dict | None =
         # Nothing was written: the whole transaction rolled back and the change is still pending.
         log.exception("candidate review failed id=%s", candidate_id)
         return {"ok": False, "status": "pending", "message": "保存失败，请稍后重试。"}
+
+
+def decide(project: str, origin: str, item: dict, actor: str) -> dict:
+    """A decision someone just made on a form of ours (not a suggestion from a model): queue the change and approve
+    it under their name, so it is checked, recorded and undoable like any other. Returns what `review` returns."""
+    with db.transaction(write=True) as conn:
+        candidate_id, existing = _insert(conn, project, origin, item, requested_by=actor, batch=uuid.uuid4().hex[:12])
+    return review(candidate_id or existing["id"], actor, approve=True)
+
+
+def undo(candidate_id: int, actor: str) -> dict:
+    """Take back one approved change, if what it wrote is still as it left it. Returns {"ok", "message", "status"}."""
+    user = db.get_user(actor) if actor else None
+    try:
+        with db.transaction(write=True) as conn:
+            candidate = db.get_candidate(candidate_id, conn=conn)
+            if not candidate:
+                return {"ok": False, "status": "", "message": "找不到这条建议，可能已被删除"}
+            if not access.can_review(user, candidate["project"], candidate["target_type"], candidate["payload"]):
+                return {"ok": False, "status": candidate["status"], "message": "无权限：你不能处理这条改动"}
+            if candidate["status"] != "approved":
+                return {"ok": False, "status": candidate["status"],
+                        "message": f"{_label(candidate)}{_done_text(candidate)}，没有可撤回的"}
+            ledger.undo(ledger.Change(candidate["target_type"], candidate["op"], candidate["payload"]),
+                        project=candidate["project"], target_id=candidate["target_id"], actor=actor, conn=conn)
+            db.finish_candidate(conn, candidate_id, "reverted", reviewer=actor)
+    except ValueError as exc:       # nothing was written: the transaction rolled back
+        return {"ok": False, "status": "approved", "message": f"{_label(candidate)}{exc}"}
+    return {"ok": True, "status": "reverted", "message": f"已撤回{_label(candidate)}"}
+
+
+def withdraw(ids: list[int]) -> None:
+    """Close pending changes nobody decided on (the run that proposed them was called off). Like expired ones, they
+    can be proposed again when somebody asks for a new run."""
+    with db.transaction(write=True) as conn:
+        for candidate in db.get_candidates(ids, conn=conn):
+            if candidate["status"] == "pending":
+                db.finish_candidate(conn, candidate["id"], "expired", reviewer="")
 
 
 def handle_card(value: dict, actor: str) -> dict:

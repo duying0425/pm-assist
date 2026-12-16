@@ -3116,9 +3116,9 @@ def delete_profile_value(project: str, key: str, *, actor: str = "", source: str
     return True
 
 
-def list_profile_changes(project: str, key: str | None = None, limit: int = 50) -> list[dict]:
+def list_profile_changes(project: str, key: str | None = None, limit: int = 50, *, conn=None) -> list[dict]:
     sql = "SELECT * FROM project_profile_changes WHERE project=?" + (" AND key=?" if key else "")
-    with closing(get_conn()) as conn:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?",
                             (project, *((key,) if key else ()), limit)).fetchall()
     result = []
@@ -3422,6 +3422,52 @@ def count_dated_milestones(project: str) -> int:
                             " AND COALESCE(due_date,'')!=''", (project,)).fetchone()[0]
 
 
+# 「超期」和「久未更新」只在这里定义一次：接入评估的计数和体检清单用同一个口径。印证过（last_verified_at）也算新。
+_OVERDUE = "(due_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND due_date<:today)"
+_TOUCHED = "substr(MAX(COALESCE(updated_at, created_at, ''), COALESCE(last_verified_at, '')), 1, 10)"
+_STALE = f"({_TOUCHED}<:stale_before)"
+_LEDGER_FACT = "type NOT IN ('report', 'morning_status')"
+
+
+def project_signals(project: str, *, today: str, stale_before: str, recent_since: str) -> dict:
+    """已有项目接入评估用的数字，一次读齐；只读。日期参数都是 YYYY-MM-DD。"""
+    args = {"project": project, "today": today, "stale_before": stale_before, "recent_since": recent_since}
+    with closing(get_conn()) as conn:
+        return dict(conn.execute(f"""
+            SELECT (SELECT substr(created_at, 1, 10) FROM projects WHERE name=:project) AS created,
+                   f.facts, f.milestones, f.undated, t.todos, t.overdue, t.stale, t.outdated,
+                   m.meetings, m.recent_meetings, m.first_meeting, m.last_meeting, s.docs, s.absorbed,
+                   (SELECT MAX(day) FROM (SELECT MAX({_TOUCHED}) AS day FROM facts WHERE project=:project AND {_LEDGER_FACT}
+                     UNION ALL SELECT MAX({_TOUCHED}) FROM todos WHERE project=:project)) AS last_update
+            FROM (SELECT COUNT(*) AS facts, COALESCE(SUM(type='milestone'), 0) AS milestones,
+                         COALESCE(SUM(type='milestone' AND COALESCE(due_date, '')=''), 0) AS undated
+                    FROM facts WHERE project=:project AND status='active' AND {_LEDGER_FACT}) f,
+                 (SELECT COUNT(*) AS todos, COALESCE(SUM({_OVERDUE}), 0) AS overdue, COALESCE(SUM({_STALE}), 0) AS stale,
+                         COALESCE(SUM({_OVERDUE} OR {_STALE}), 0) AS outdated
+                    FROM todos WHERE project=:project AND status='open') t,
+                 (SELECT COUNT(*) AS meetings, COALESCE(SUM(day>=:recent_since), 0) AS recent_meetings,
+                         MIN(NULLIF(day, '')) AS first_meeting, MAX(day) AS last_meeting
+                    FROM meetings WHERE project=:project AND status='active') m,
+                 (SELECT COUNT(*) AS docs, COALESCE(SUM(absorbed_at IS NOT NULL), 0) AS absorbed
+                    FROM source_items WHERE project=:project AND status='active') s""", args).fetchone())
+
+
+def list_outdated(project: str, *, today: str, stale_before: str) -> list[dict]:
+    """台账体检要看的：超期或久未更新的未完成待办（超期久的在前），和没写日期的里程碑。只读。
+
+    每行 table / id / title / owner / due_date / touched（最后一次更新或印证的日期）。"""
+    args = {"project": project, "today": today, "stale_before": stale_before}
+    columns = f"id, title, COALESCE(owner, '') AS owner, COALESCE(due_date, '') AS due_date, {_TOUCHED} AS touched"
+    with closing(get_conn()) as conn:
+        todos = conn.execute(f"SELECT 'todos' AS \"table\", {columns} FROM todos WHERE project=:project AND status='open'"
+                             f" AND ({_OVERDUE} OR {_STALE}) ORDER BY NOT {_OVERDUE}, due_date, touched, id", args)
+        rows = [dict(row) for row in todos]
+        milestones = conn.execute(f"SELECT 'facts' AS \"table\", {columns} FROM facts WHERE project=:project"
+                                  " AND status='active' AND type='milestone' AND COALESCE(due_date, '')=''"
+                                  " ORDER BY touched, id", {"project": project})
+        return rows + [dict(row) for row in milestones]
+
+
 def count_project_meetings(project: str) -> int:
     with closing(get_conn()) as conn:
         return conn.execute("SELECT COUNT(*) FROM meetings WHERE project=? AND status='active'",
@@ -3456,7 +3502,8 @@ def _init_bootstrap(conn):
         CREATE TABLE IF NOT EXISTS bootstrap_runs (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             project      TEXT NOT NULL,
-            phase        TEXT NOT NULL DEFAULT 'pick',      -- pick 挑资料 | draft 起草档案 | refresh 补挑 | baseline 基线
+            phase        TEXT NOT NULL DEFAULT 'pick',      -- adopt 已有项目接入 | pick 挑资料 | draft 起草档案
+                                                            -- | refresh 补挑 | baseline 基线
             status       TEXT NOT NULL DEFAULT 'queued',    -- queued 排队 | running 进行中 | waiting 等人确认
                                                             -- | done | declined | failed
             docs         TEXT NOT NULL DEFAULT '[]',        -- JSON：[{ref, date, chars, reason, by, selected}]

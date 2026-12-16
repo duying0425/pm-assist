@@ -18,6 +18,7 @@ import access
 import agent
 import ai_client
 import absorb
+import adoption
 import agent_work
 import bootstrap
 import candidates
@@ -509,6 +510,7 @@ async def _morning_review_and_report():
                 name, status_by_project[name], review_by_project[name], today, extra=onboarding.report_section(name))
             for uid in recipients:
                 await feishu.send_reply_to_user(uid, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
+            await adoption.deliver(name)      # 已有项目的接入卡随早报发，不另外打扰
         # 兜底：没有在用项目时，给 NOTIFY 发一张空卡
         if not status_by_project:
             for uid in NOTIFY_OPEN_IDS:
@@ -682,7 +684,7 @@ async def lifespan(app: FastAPI):
                        max_instances=1, coalesce=True)
     # 冷启动 P5c：起草档案与基线建档逐步执行，重启后从断点接着做
     bootstrap.recover()
-    bootstrap.NOTIFY = _send_card_to_user
+    bootstrap.NOTIFY = adoption.NOTIFY = _send_card_to_user
     _scheduler.add_job(bootstrap.run_next, "interval", seconds=20, id="bootstrap_runs", max_instances=1, coalesce=True)
     _scheduler.add_job(bootstrap.tick, "interval", minutes=5, id="bootstrap_tick", max_instances=1, coalesce=True)
     _scheduler.start()
@@ -867,6 +869,7 @@ _CARD_MODULES: dict[str, Callable[[dict, str, str, dict | None], dict]] = {
     "absorb_": lambda value, actor, message_id, form: absorb.handle_card(value, actor, message_id),
     "onboarding_": lambda value, actor, message_id, form: onboarding.handle_card(value, actor, message_id),
     "bootstrap_": lambda value, actor, message_id, form: bootstrap.handle_card(value, form, actor),
+    "adopt_": lambda value, actor, message_id, form: adoption.handle_card(value, form, actor),
     "handover_": lambda value, actor, message_id, form: handover.handle_card(value, actor),
     "trial_": lambda value, actor, message_id, form: trial.handle_card(value, actor),
     "trust_": lambda value, actor, message_id, form: trust.handle_card(value, actor),

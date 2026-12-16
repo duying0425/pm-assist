@@ -296,9 +296,22 @@ def gaps(rows: list[dict]) -> list[dict]:
 
 # ── 项目的启动情况 ───────────────────────────────────────────
 
+_HOLDS: list[Callable[[str], bool]] = []
+
+
+def register_hold(check: Callable[[str], bool]) -> Callable[[str], bool]:
+    """登记一种「整个停下来」的情况：成立时当作没走启动流程，不发卡、不提问，数据都留着。"""
+    _HOLDS.append(check)
+    return check
+
+
+def held(project: str) -> bool:
+    return any(check(project) for check in _HOLDS)
+
+
 def enrolled(project: str | None) -> bool:
     record = db.get_project_by_name(project) if project and not access.is_unbound(project) else None
-    return bool(record and record["active"] and MODE.get(project=project) == "on")
+    return bool(record and record["active"] and MODE.get(project=project) == "on" and not held(project))
 
 
 def last_progress(project: str) -> datetime | None:
@@ -953,6 +966,7 @@ HELP = (
     "- `/onboarding [项目]` 你的上手清单；项目的 PM 和管理员另看项目启动清单和待答问题\n"
     "- `/onboarding ask [项目]` 现在发一张问答卡；不写项目时问关于你的和当前项目的\n"
     "- `/onboarding draft 项目` 读几份资料起草项目档案和台账基线；读之前先给你看清单，写入前都要你确认\n"
+    "- `/onboarding adopt 项目` 把已经在用的项目接进来：调出接入卡，或没看完的台账体检卡\n"
     "- `/onboarding trial 项目` 看资料吸收的试用期到哪了，调出试用期小结\n"
     "- `/onboarding skip 项目 清单项` 跳过一项\n"
     "- `/onboarding na 项目 清单项` 标为不适用，如 `/onboarding na 项目 例会`\n"
@@ -960,9 +974,9 @@ HELP = (
     "- `/onboarding restore 项目 清单项` 撤销上面的标记\n"
     "- `/onboarding suspend 项目 日期或天数` 挂起启动清单，期间不发问题和提醒\n"
     "- `/onboarding resume 项目` 提前恢复\n\n"
-    "直接回复待答问题也可以，如「Q12：张三」。新建的项目自动走启动流程，已有项目在后台「项目」页打开。"
+    "直接回复待答问题也可以，如「Q12：张三」。新建的项目自动走启动流程；已有项目由管理员在后台「项目」页打开接入。"
 )
-SUBCOMMANDS = ("ask", "draft", "trial", "skip", "later", "na", "restore", "suspend", "resume")
+SUBCOMMANDS = ("ask", "draft", "adopt", "trial", "skip", "later", "na", "restore", "suspend", "resume")
 _COMMAND_MARKS = {"skip": "skipped", "later": "later", "na": "na", "restore": "clear"}
 
 
@@ -975,6 +989,9 @@ def command(user: dict, text: str) -> dict | str:
             return HELP
         if not access.can_manage_project(user, project):
             return f"只有「{project}」的 PM 和管理员可以查看和操作它的启动清单。"
+        if action == "adopt":          # 还没走启动流程的项目才要接入
+            import adoption
+            return adoption.command(user, project)
         if not enrolled(project):
             return f"「{project}」没有走启动流程，可在后台「项目」页的「本项目设置」里打开。"
     try:

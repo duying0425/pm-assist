@@ -224,6 +224,13 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
     <div id="ob-started" class="table-wrap" style="margin:0 0 14px" hidden><table>
       <thead><tr><th>启动中的项目</th><th>阶段</th><th style="width:240px">就绪度</th><th style="width:110px">最近推进</th></tr></thead>
       <tbody id="ob-started-rows"></tbody></table></div>
+    <details id="adopt-block" style="margin:0 0 14px" hidden>
+      <summary style="cursor:pointer;font-size:13px;font-weight:600">接入评估：已有项目 <span id="adopt-count" style="font-weight:400;color:var(--muted)"></span></summary>
+      <p class="org-meta" style="margin:6px 0">启动清单上线前就有的项目。「只评估」在这里看分类，不发卡；改成「接入」后，随早报给项目 PM 发一张接入卡，由 PM 确认。分类不对可以改，改的只影响怎么接入。</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th style="width:110px">项目</th><th style="width:110px">接入</th><th style="width:190px">类型</th><th>现状和依据</th><th style="width:120px">进展</th></tr></thead>
+        <tbody id="adopt-rows"></tbody></table></div>
+    </details>
     <div id="proj-empty" class="org-meta" hidden>你还没有可管理的项目。</div>
     <div id="proj-body">
       <div id="ob-block">
@@ -233,6 +240,13 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
           <span id="ob-actions" style="margin-left:auto"></span>
         </div>
         <div id="ob-content"></div>
+      </div>
+      <div id="batch-block" hidden>
+        <div class="toolbar" style="margin-top:14px">
+          <span class="toolbar-label">接入和建档记录</span>
+          <span style="font-size:12px;color:var(--muted)">每次接入、起草和基线写了什么；改错的可以逐条撤回，入库后又改过的要手动改</span>
+        </div>
+        <div id="batch-rows"></div>
       </div>
       <div class="toolbar" style="margin-top:8px">
         <span class="toolbar-label">项目档案</span>
@@ -849,7 +863,7 @@ async function showSettingHistory(){
 // ── Projects：档案、干系人、本项目设置 ──────────────────────────
 // 栏目（project_profile.define）、项目角色（stakeholders.ROLES）、可按项目设置的参数（settings per_project）
 // 都来自后端声明：新增栏目或参数不用改这里。启动清单（onboarding）同样只做展示和转发，就绪度、停滞、阶段都在后端算。
-let projProfile=null, projPeople=null, projSettings=null, projOnboarding=null;
+let projProfile=null, projPeople=null, projSettings=null, projOnboarding=null, projBatches=null;
 const curProj=()=>document.getElementById('proj-pick').value;
 const projBase=()=>'/projects/'+encodeURIComponent(curProj());
 async function loadProjects(){
@@ -866,9 +880,46 @@ async function loadProjects(){
 async function loadProjectPage(push=false){
   if(!curProj())return;
   if(push) history.pushState({tab:'projects'}, '', '?tab=projects&project='+encodeURIComponent(curProj()));
-  [projProfile,projPeople,projSettings,projOnboarding]=await Promise.all([api('GET',projBase()+'/profile'),api('GET',projBase()+'/people'),
-    api('GET',projBase()+'/settings'),api('GET',projBase()+'/onboarding'),loadStartedProjects()]);
-  renderProfile(); renderPeople(); renderProjectSettings(); renderOnboarding();
+  [projProfile,projPeople,projSettings,projOnboarding,{batches:projBatches}]=await Promise.all([api('GET',projBase()+'/profile'),api('GET',projBase()+'/people'),
+    api('GET',projBase()+'/settings'),api('GET',projBase()+'/onboarding'),api('GET',projBase()+'/batches'),loadStartedProjects(),loadAdoption()]);
+  renderProfile(); renderPeople(); renderProjectSettings(); renderOnboarding(); renderBatches();
+}
+// 管理员看的已有项目接入评估。分类规则、阈值和说明都在后端（adoption.py）。
+async function loadAdoption(){
+  const v=isAdmin()?await api('GET','/adoption/projects'):{projects:[]};
+  const options=(items,cur)=>items.map(([k,l])=>`<option value="${escA(k)}"${k===cur?' selected':''}>${esc(l)}</option>`).join('');
+  document.getElementById('adopt-block').hidden=!v.projects.length;
+  document.getElementById('adopt-count').textContent=`（${v.projects.length} 个，接入打开的 ${v.projects.filter(p=>p.mode==='on').length} 个）`;
+  document.getElementById('adopt-rows').innerHTML=v.projects.map(p=>`<tr>
+    <td><button class="btn btn-sm" data-name="${escA(p.project)}" onclick="pickProject(this.dataset.name)">${esc(p.project)}</button></td>
+    <td><select data-name="${escA(p.project)}" aria-label="${escA(p.project)} 接入" onchange="setAdoptionMode(this)">${options(v.modes.map(m=>[m.value,m.label]),p.mode)}</select></td>
+    <td style="font-size:12px">${!p.kind?'—':p.adopted?esc(`${p.kind} ${p.kind_label}`):`<select data-name="${escA(p.project)}" aria-label="${escA(p.project)} 类型" onchange="setAdoptionKind(this)">${options([['',`自动：${p.automatic}`],...v.kinds.map(k=>[k.key,`${k.key} ${k.label}`])],p.kind!==p.automatic?p.kind:'')}</select>
+      <div style="margin-top:4px">${esc(`${p.kind} ${p.kind_label}`)}</div>`}</td>
+    <td style="font-size:12px;overflow-wrap:anywhere">${!p.kind?'<span style="color:var(--muted)">没有评估</span>':`<div style="font-weight:600">${esc(p.reason)}</div>${p.lines.map(l=>`<div style="color:var(--muted)">${esc(l)}</div>`).join('')}${p.phase?`<div>现在可能在「${esc(p.phase)}」（${esc(p.phase_reason)}）</div>`:''}<div>做法：${esc(p.plan)}</div>`}</td>
+    <td style="font-size:12px">${esc(p.state)}${p.readiness===undefined?'':`<div class="date">就绪度 ${p.readiness}%</div>`}</td></tr>`).join('');
+}
+async function setAdoptionMode(el){
+  try{ await api('PATCH','/projects/'+encodeURIComponent(el.dataset.name)+'/settings/onboarding_existing_mode',{value:el.value}); }
+  finally{ await loadProjectPage(); }
+}
+async function setAdoptionKind(el){
+  try{ await api('PUT','/projects/'+encodeURIComponent(el.dataset.name)+'/adoption',{kind:el.value}); }
+  finally{ await loadAdoption(); }
+}
+function renderBatches(){
+  document.getElementById('batch-block').hidden=!projBatches.length;
+  document.getElementById('batch-rows').innerHTML=projBatches.map((b,i)=>`<details${i?'':' open'} style="margin:0 0 8px">
+    <summary style="cursor:pointer;font-size:13px">${esc(b.ref)} · ${b.adoption?'已有项目接入':'起草与基线'} · ${esc(b.created_at)} · ${b.entries.length} 条${b.checkup?`<span style="color:var(--muted)">；体检${esc(b.checkup)}</span>`:''}</summary>
+    <div class="table-wrap" style="margin-top:6px"><table><tbody>${b.entries.map(e=>`<tr>
+      <td style="font-size:12px;overflow-wrap:anywhere">${esc(e.text)}</td>
+      <td style="width:170px;font-size:12px;color:var(--muted)">${esc(e.reviewer)} ${esc(e.reviewed_at)}</td>
+      <td style="width:80px;text-align:right">${e.status==='reverted'?bdg('已撤回','#f1f5f9','#64748b'):e.undoable?`<button class="btn btn-sm" onclick="undoBatchEntry(${e.id})">撤回</button>`:''}</td>
+    </tr>`).join('')}</tbody></table></div></details>`).join('');
+}
+async function undoBatchEntry(id){
+  if(!confirm('撤回这一条？内容会恢复到入库之前。')) return;
+  await api('POST',projBase()+'/batches/undo',{id});
+  await loadProjectPage();
 }
 // 管理员看的全部启动中项目，停滞的在前（顺序由后端给）。
 async function loadStartedProjects(){
@@ -896,7 +947,7 @@ function obStateBadge(s,until){
 function renderOnboarding(){
   const v=projOnboarding, body=document.getElementById('ob-content');
   if(!v.enrolled){
-    body.innerHTML='<p style="color:var(--muted);font-size:13px;margin:4px 0 8px">本项目没有走启动流程。要打开，把下面「本项目设置」里的「启动流程」改为「走启动流程」。</p>';
+    body.innerHTML='<p style="color:var(--muted);font-size:13px;margin:4px 0 8px">本项目没有走启动流程。已经在用的项目，把下面「本项目设置」里的「已有项目接入」改为「接入」，会随早报给 PM 发接入卡；想直接从头走，把「启动流程」改为「走启动流程」。</p>';
     document.getElementById('ob-meta').innerHTML='';
     document.getElementById('ob-actions').innerHTML='';
     return;

@@ -1059,7 +1059,7 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
     return _card(elements, header=_header(title_text, header_color), forward=False)
 
 
-_CANDIDATE_DONE = {"approved": "saved", "ignored": "skipped"}
+_CANDIDATE_DONE = {"approved": "saved", "ignored": "skipped", "reverted": "skipped"}
 
 
 def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
@@ -1101,6 +1101,8 @@ def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
         lines.append("⏭ 已忽略")
     elif status == "expired":
         lines.append("⌛ 已过期，未入库")
+    elif status == "reverted":
+        lines.append("↩️ 入库后已撤回")
     elif status == "failed":
         lines.append(f"⚠️ 未入库：{candidate.get('error', '')[:80]}")
     return "\n".join(lines)

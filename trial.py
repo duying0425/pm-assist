@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import absorb
 import access
@@ -168,6 +168,17 @@ def _confirm_note(project: str) -> str:
 def _start(project: str, actor: str, now: datetime, count: int = 1) -> None:
     db.set_onboarding_mark("project", project, STEP, "on", note=onboarding._stamp(now), count=count, actor=actor,
                            at=onboarding._stamp(now))
+
+
+def from_history(project: str, actor: str, now: datetime) -> None:
+    """已有项目接入：以前审过的资料吸收建议够多时从第一条算起，直接按历史采纳率判断；不够的照常从头攒。"""
+    if db.get_onboarding_mark("project", project, STEP) or absorb.MODE.get(project=project) != "confirm":
+        return
+    counted = tally(project, datetime.fromtimestamp(0, timezone.utc))
+    if counted.reviewed >= MIN_SAMPLES.get(project=project):
+        first = min(row["created_at"] for row in (*counted.approved, *counted.ignored))
+        db.set_onboarding_mark("project", project, STEP, "on", note=first, count=1, actor=actor,
+                               at=onboarding._stamp(now))
 
 
 def _plan(project: str, now: datetime) -> list[onboarding.Delivery]:

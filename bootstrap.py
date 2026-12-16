@@ -4,6 +4,8 @@
 
     pick 挑资料 → draft 起草档案 → （确认得太晚时 refresh 补挑新资料）→ baseline 基线建档
 
+已有项目接入（``adoption.py``）在最前面多一个 adopt 阶段，由它自己发卡和推进。
+
 每个阶段先排队（queued），``run_next`` 逐个执行，做完等人确认（waiting）；PM 在卡上确认后进下一阶段。没有东西要
 确认的阶段直接往下走。每读完一份资料就存一次，当天额度用完就停在原地、第二天接着读，服务重启也不重来。
 
@@ -67,8 +69,8 @@ REQUIRES_PROFILE = settings.define(
                 "新建的项目自动打开；已有项目默认不打开，行为不变。")
 
 ACTIVE = ("queued", "running", "waiting")
-PHASES = {"pick": "挑资料", "draft": "起草档案", "refresh": "补挑新资料", "baseline": "建立基线"}
-ORIGINS = {"draft": "draft", "baseline": "baseline"}     # 阶段 -> 待审建议的来源
+PHASES = {"adopt": "接入", "pick": "挑资料", "draft": "起草档案", "refresh": "补挑新资料", "baseline": "建立基线"}
+ORIGINS = {"adopt": "adopt", "draft": "draft", "baseline": "baseline"}     # 阶段 -> 待审建议的来源
 MAX_CHANGES = 10                # 基线每份资料最多几条
 RESCAN_HOURS = 1                # 登记资料早于这么久，挑资料前先扫一遍
 ACTIVE_MINUTES = 30             # 刚点过卡的人还在，免打扰时段也把下一张卡发出去
@@ -136,8 +138,8 @@ def start(project: str, actor: str = "", *, now: datetime | None = None) -> dict
 
 def retry(run: dict, actor: str, now: datetime) -> bool:
     """失败的执行从出错的那一步接着做：读成功的不重读。"""
-    results = {phase: {ref: found for ref, found in run["results"][phase].items() if not found.get("error")}
-               for phase in PHASES if phase in run["results"]}
+    results = {key: {ref: found for ref, found in value.items() if not found.get("error")} if key in PHASES else value
+               for key, value in run["results"].items()}
     return db.update_bootstrap_run(run["id"], only_if=("failed",), status="queued", results=results, error="",
                                    decided_by=actor, decided_at=_stamp(now))
 
@@ -245,7 +247,8 @@ async def _choose(session: _Session, items: list[dict], limit: int) -> list[dict
     if len(items) <= limit:
         return [drafting.doc_row(item, "资料不多，全部读", "all") for item in drafting.listed(items)]
     shown = drafting.listed(items)
-    messages = await asyncio.to_thread(drafting.pick_messages, session.project, shown, limit, session.today)
+    messages = await asyncio.to_thread(drafting.pick_messages, session.project, shown, limit, session.today,
+                                       session.run["results"].get("pick_hint", ""))
     return drafting.read_pick(await session.ask(messages, "docs"), shown, limit)
 
 
@@ -379,7 +382,7 @@ def _claim(now: datetime) -> dict | None:
     for run in reversed(db.list_bootstrap_runs(statuses=("queued",))):
         read = run["results"].get(run["phase"], {})
         unread = run["phase"] in ("pick", "refresh") or any(doc["ref"] not in read for doc in selected(run))
-        if unread and calls_left(run["project"], now) <= 0:
+        if (unread and calls_left(run["project"], now) <= 0) or onboarding.held(run["project"]):
             continue
         if db.update_bootstrap_run(run["id"], only_if=("queued",), status="running", error=""):
             return db.get_bootstrap_run(run["id"])
@@ -420,7 +423,7 @@ async def push(now: datetime | None = None) -> int:
     now, sent = now or _now(), 0
     for run in await asyncio.to_thread(db.list_bootstrap_runs, statuses=("waiting", "done", "failed")):
         state = f"{run['phase']}:{run['status']}"
-        if run["notified"] == state:
+        if run["notified"] == state or await asyncio.to_thread(onboarding.held, run["project"]):
             continue
         at_work = run["decided_at"] and now - _parse(run["decided_at"]) < timedelta(minutes=ACTIVE_MINUTES)
         if not at_work and (await asyncio.to_thread(candidates.quiet_now, now)
@@ -480,7 +483,7 @@ def _due(project: str, now: datetime) -> bool:
 
 def _settle(run: dict, now: datetime) -> None:
     """草稿或基线清单里的条目在收件箱里都处理完了：当作已确认，往下走。没人处理就过期的，停下来等人重新发起。"""
-    if run["phase"] not in ORIGINS or _open(run):
+    if run["phase"] not in ("draft", "baseline") or _open(run):     # 接入不接入要 PM 在接入卡上定
         return
     rows = [row for row in proposed(run) if for_leads(row)]
     if any(row["status"] != "expired" for row in rows):
@@ -503,7 +506,7 @@ def advance(run: dict, actor: str, now: datetime) -> None:
 
 # ── 清单项和吸收的前置条件 ─────────────────────────────────────────
 
-_WAITING = {"pick": "等你确认要读哪几份资料", "draft": "档案草稿等你确认", "refresh": "等你确认要不要补读新资料",
+_WAITING = {"adopt": "接入卡等你确认", "pick": "等你确认要读哪几份资料", "draft": "档案草稿等你确认", "refresh": "等你确认要不要补读新资料",
             "baseline": "基线清单等你确认"}
 
 
@@ -521,7 +524,7 @@ def progress(project: str, now: datetime | None = None) -> onboarding.Status:
     if run["status"] == "waiting":
         text = _WAITING[run["phase"]]
     elif run["status"] == "declined":
-        text = "上次选了先不读资料"
+        text = "上次选了先不接入" if run["phase"] == "adopt" else "还没读过资料"
     elif run["status"] == "failed":
         text = f"{PHASES[run['phase']]}没成功：{run['error']}"
     else:
@@ -543,7 +546,7 @@ def hint(project: str) -> str:
 def drafted(project: str) -> set[str]:
     """正等着在草稿卡上确认的内容，写成问题键（profile:栏目、people:角色）：问答卡先不重复问。"""
     run = latest(project)
-    if not run or (run["phase"], run["status"]) != ("draft", "waiting"):
+    if not run or run["status"] != "waiting" or run["phase"] not in ("adopt", "draft"):
         return set()
     return {f"profile:{row['payload']['field']}" if row["target_type"] == "profile" else f"people:{row['payload']['role']}"
             for row in _open(run)}
@@ -570,7 +573,7 @@ def _core_missing(project: str) -> list[str]:
 @absorb.register_guard
 def absorb_gate(project: str) -> str:
     """现在还不自动吸收的原因；可以吸收时为空。"""
-    if not REQUIRES_PROFILE.get(project=project):
+    if not REQUIRES_PROFILE.get(project=project) or onboarding.held(project):
         return ""
     if missing := _core_missing(project):
         return "项目档案还缺" + "、".join(missing)

@@ -130,6 +130,8 @@ pm-assist/
 ├── bootstrap_draft.py # P5c 的提示、草稿合并、从会议认人认例会、基线取舍规则
 ├── bootstrap_cards.py # P5c 的表单卡和提交处理
 ├── handover.py      # 冷启动 P5d：/handover 交接（成员、资料作者、定时任务一个事务）、交接简报
+├── adoption.py      # 冷启动 P5e：已有项目接入，评估分类（不调模型）、从台账起草、台账体检、批次和撤回（默认关闭）
+├── adoption_cards.py # P5e 的接入卡、台账体检卡和提交处理
 ├── trial.py         # 冷启动 P5d：新项目资料吸收的试用期，按样本结束，小结卡由 PM 决定
 ├── trust.py         # 冷启动 P5d：按表现建议放手或收回一档（trust.capability 登记），只发建议卡
 ├── templates.py     # 项目类型模板的读取、校验和应用（templates/projects/*.yaml，发布时必须带上）
@@ -140,7 +142,7 @@ pm-assist/
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
 ├── skills/          # 按需加载的工作方法（Markdown）
-├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow]）
+├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow]）；已有项目分类（python -m evals.adoption 备份库，不调模型）
 ├── feishu.py        # 飞书 API：send_reply/send_reply_to_user（统一出口）、所有卡片 builder、卡片响应格式
 ├── db.py            # SQLite CRUD：四层数据（assumptions/org_units/facts/todos）+ 用户/项目 + 历史/审计/定时任务
 ├── web_admin.py     # Web 管理后台 REST API（FastAPI Router，挂载于 /admin）
@@ -303,7 +305,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8`、`agent_seconds=540`、`agent_result_chars=450000`。`model_context_tokens` 仍按模型窗口配置，缺省 128000。显式设置优先。飞书入口的外层超时取实际 `agent_seconds + 30`，每次同意继续时重新读取预算。
 
-**candidates**（温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(内部 C 编号，卡片不显示) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）。
+**candidates**（温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(内部 C 编号，卡片不显示) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed|reverted) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）。
 
 **source_items**（温故知新资料登记，规格见 `docs/项目自动化/温故知新.md` 第 10 节）：`id / project / kind(file，以后 meeting|intake|chat 共用) / ref(工作区相对路径) / author(open_id) / size / mtime / hash(sha256) / segments(JSON [[指纹12位, 有效字数], …]) / source_date(资料日期) / status(active|deleted|excluded|skipped|error) / error / absorbed_hash / absorbed_segments / absorbed_at / extractor_version / first_seen_at / changed_at / scanned_at`，时间列 UTC。`(project, kind, ref)` 唯一。待吸收 = `status=active` 且有段落指纹不在 `absorbed_segments` 中，没有单独状态；`absorbed_*` 由 2b 吸收后写入。
 
@@ -319,7 +321,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **assistant_questions**（冷启动 P5b）：`id（对外 Q 编号）/ subject_kind / subject / step / key / text / kind(choice|short|open) / options / reason / status(pending|asked|answered|skipped|expired) / asked_at / answered_at / answer(JSON：value、text、undo、pending) / answered_by / created_at`，时间列 UTC。同一对象同一 key 只有一道未答题（部分唯一索引）。
 
-**bootstrap_runs**（冷启动 P5c）：`id（对外 B 编号）/ project / phase(pick|draft|refresh|baseline) / status(queued|running|waiting|done|declined|failed) / docs(JSON 挑中的资料) / results(JSON 各阶段每份资料读出的内容，重启后接着读) / usage(JSON 按北京日期的调用量) / requested_by / decided_by / decided_at / picked_at / baseline_at（日常吸收的起点）/ notified / error / created_at / updated_at`，时间列 UTC。草稿和基线条目本身是 `candidates`（origin `draft` / `baseline`，origin_ref `B编号`）。
+**bootstrap_runs**（冷启动 P5c）：`id（对外 B 编号）/ project / phase(adopt|pick|draft|refresh|baseline) / status(queued|running|waiting|done|declined|failed) / docs(JSON 挑中的资料) / results(JSON 各阶段每份资料读出的内容，重启后接着读) / usage(JSON 按北京日期的调用量) / requested_by / decided_by / decided_at / picked_at / baseline_at（日常吸收的起点）/ notified / error / created_at / updated_at`，时间列 UTC。草稿和基线条目本身是 `candidates`（origin `draft` / `baseline`，P5e 另有 `adopt`（接入卡上的草稿）和 `checkup`（台账体检），origin_ref `B编号`）。已有项目接入的那次在 `results.assessment` 里存当时的评估；管理员改过的类型存在 `onboarding_marks` 的 `~adopt_kind`。
 
 **project_settings**（冷启动 P5a）：`project / key / value`，`settings.define(per_project=True)` 的项目覆盖值；修改记录写 `setting_changes`（新增 `project` 列，全局为空串）。读取 `X.get(project=)`：项目值 → 全局值 → 默认值。
 
@@ -417,6 +419,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **起草档案与基线建档（冷启动 P5c）**：形状固定，在 `bootstrap.py` 编排，不进对话工具循环。`bootstrap.run_next` 每 20 秒执行排队的一步并发卡，`bootstrap.tick` 每 5 分钟自动开始、推进在收件箱里处理完的、结束降级。读正文前必须先由 PM 确认资料清单；起草和基线的结果都是待审建议，表单卡只是把同一批放在一起确认（`candidates.review(amend=)` 按改后的值校验）。新建项目自动打开 `absorb_requires_profile`，`absorb.register_guard` 在档案和基线没做完前挡住每日自动吸收，不挡 `/absorb run`；已有项目默认不受影响。
 
 **交接、试用期与信任建议（冷启动 P5d）**：`handover.execute` 在一个事务里改成员、资料作者和定时任务；简报全部取自台账现状，不调模型。资料作者按份记在 `source_items.author`，吸收提示把作者不同的资料单独标出，交接后旧资料里的「我」仍是原 PM。`trial.py` 按审过的条数结束试用期，`trust.py` 管之后的放手和收回；都只发建议卡，改设置要人点。各模块的定时卡片用 `onboarding.register_planner` 登记，由 `onboarding.push` 统一发；卡片按钮按前缀登记在 `main._CARD_MODULES`。说明见 `docs/项目自动化/冷启动.md`「P5d 已完成的内容」。
+
+**已有项目接入（冷启动 P5e）**：`adoption.assess` 只查库，把项目分成 A、B、C、D、E 五类（`adoption._ORDER` 依次匹配，阈值都是设置项）。项目级设置 `onboarding_existing_mode`：off（默认）什么都不做，shadow 只在后台「接入评估」显示，on 才由 `adoption.deliver` 随早报发接入卡；改回 off 或 shadow 时 `onboarding.register_hold` 让这个项目的发卡、提问和起草都停住。现有台账只经体检卡上人逐条选的改动，写入走 `candidates.decide`，可用 `candidates.undo`（`ledger.Target.undo`）撤回。说明见 `docs/项目自动化/冷启动.md`「P5e 已完成的内容」。
 
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 
@@ -537,6 +541,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /onboarding [项目]                         上手清单、项目启动清单和待答问题
 /onboarding ask [项目]                     现在发一张问答卡
 /onboarding draft 项目                     读几份资料起草档案和台账基线（P5c，逐步确认）；找不到卡片时重发
+/onboarding adopt 项目                     已有项目接入：调出接入卡或没看完的台账体检卡（P5e，要先打开「已有项目接入」）
 /onboarding trial 项目                     资料吸收的试用期进展，调出小结卡（P5d）
 /onboarding skip|na|restore 项目 清单项      跳过、标为不适用、撤销标记
 /onboarding later 项目 清单项 [天数]         过几天再问（默认 7 天）
@@ -700,6 +705,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 22 | 项目启动（冷启动 P5b） | `build_onboarding_card(title, body, questions=, buttons=, color=)`，文字由 `onboarding.py` 生成 | 启动卡、问答卡、停滞卡、欢迎卡、周小结等共用；每题带选项和「跳过」，已答的带「撤销」，点击后按当前状态重画 |
 | 23 | 起草与基线（冷启动 P5c） | `build_form_card(...)`，内容由 `bootstrap_cards.build(run, viewer)` 生成 | 选资料、档案草稿、补挑资料、基线清单、结果和出错共用；表单提交，超过飞书单卡上限时自动缩短出处说明 |
 | 24 | 交接、试用期、信任建议（冷启动 P5d） | 复用 `build_onboarding_card` | 交接确认卡、交接简报、交接通知、试用期小结、信任建议 |
+| 25 | 已有项目接入、台账体检（冷启动 P5e） | `build_form_card(...)`，内容由 `adoption_cards.build(run, viewer)` / `checkup_card` 生成 | `onboarding_existing_mode=on` 的项目随早报各发一次，或 `/onboarding adopt 项目` |
 
 **卡片交互 action 汇总**：
 
@@ -726,6 +732,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `handover_go` / `handover_cancel` / `handover_read` | `value` 带 `project`、`to`、`from`、`keep`、`at`。前两个限原 PM 和管理员，一天内有效，重复点击只生效一次；「看过了」限收到简报的人 |
 | `trial_auto` / `trial_keep` / `trial_again` / `trial_now` | 试用期小结卡，`value` 带 `project`；限该项目的 PM 和管理员 |
 | `trust_accept` / `trust_keep` | 信任建议卡，`value` 带 `key`、`project`、`from`、`to`；项目的设置限该项目的 PM 和管理员，全局的只限管理员；设置已改过时不再生效 |
+| `adopt_go` / `adopt_decline` | 接入卡，`value` 带 `run`，内容在 `form_value`。限该项目的 PM 和管理员；开关不是 on 时不生效；有一处不合格就什么都不写 |
+| `adopt_checkup` / `adopt_check` / `adopt_check_stop` | 台账体检卡：打开、提交、先到这里；提交只处理这张卡上列出的条目（`shown`） |
 | `bootstrap_degrade` | 停滞卡上的「先开始吸收资料」，`value` 带 `project` |
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
@@ -754,6 +762,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 洗盘建议 | 洗盘报告的合并/清洗建议，暂不进收件箱（第 4 阶段并入待审建议） | `pending_commands` 等，卡片2、5、6 |
 | 启动清单 | 新项目要补齐的几项（档案、干系人、工作区等）和完成比例「就绪度」；用户自己的叫「上手清单」 | `onboarding.step`，卡片22 |
 | 建档问题 / 待答问题 | 助手为补清单缺口提的问题，带 Q 编号 | `assistant_questions` |
+| 接入 / 接入卡 | 把启动清单上线前就有的项目接进启动流程 | `adoption.py`，卡片25 |
+| 台账体检 | 逐条看可能过时的待办和里程碑，选已完成、改期、作废、仍有效 | `adoption.CHECKUP`，卡片25 |
 | 资料吸收 | 让 AI 读工作区里新增或改过的资料，提出待审建议。读之前先发确认卡，点「开始吸收」才调模型 | `absorb.py`、`absorb_runs`，卡片21 |
 
 - 待审建议里的新待办叫「新增待办」或「新增待办的建议」，不单独叫「待办」；「候选」只在代码和设计文档里用，界面上不出现。
@@ -829,7 +839,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口（v1.9.8）、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
-- [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档→ P5d 新 PM、交接与试用期（P5a 到 P5d 在分支 `claude/coldstart` 本地提交，未发布；P5c 待用真实模型跑 `python -m evals.coldstart` 验收，P5d 的首周采纳率待真实项目验收）→ P5e 已有项目接入（默认 off / shadow）
+- [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档→ P5d 新 PM、交接与试用期（P5a 到 P5e 在分支 `claude/coldstart` 本地提交，未发布；P5c 待用真实模型跑 `python -m evals.coldstart` 验收，P5d 的首周采纳率待真实项目验收）→ P5e 已有项目接入（默认 off；分类待用生产备份库核对）
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`

@@ -403,6 +403,17 @@ def apply_change(op: str, payload: dict, *, project: str, actor: str, conn) -> N
     return None
 
 
+def undo_change(op: str, payload: dict, *, project: str, target_id: int | None, actor: str, conn) -> None:
+    """改回写入之前的值（原来没填就清空）；这一栏后来又改过的不动。"""
+    import ledger
+
+    item = lookup(payload["field"])
+    last = next(iter(db.list_profile_changes(project, item.key, 1, conn=conn)), None)
+    if not last or last["new_value"] != payload["value"]:
+        raise ValueError(ledger.CHANGED_SINCE)
+    _write(project, item, last["old_value"], actor=actor, source="undo", conn=conn)
+
+
 def change_fingerprint(op: str, payload: dict) -> str:
     import ledger
     return f"profile:{payload['field']}:{ledger.digest(json.dumps(payload['value'], ensure_ascii=False))}"

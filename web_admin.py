@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import access
+import adoption
 import db
 import onboarding
 import people
@@ -790,6 +791,39 @@ def api_suspend_onboarding(name: str, data: dict, user: dict = Depends(staff_use
 @router.get("/api/onboarding/projects")
 def api_onboarding_projects(user: dict = Depends(active_admin)):
     return {"projects": onboarding.started_projects()}
+
+
+# ── 项目页：已有项目接入（冷启动 P5e）─────────────────────────────
+# 评估、类型和撤回的规则在 adoption.py；接入开关是项目级设置 onboarding_existing_mode，走上面的设置接口。
+
+@router.get("/api/adoption/projects")
+def api_adoption_projects(user: dict = Depends(active_admin)):
+    return {"projects": adoption.evaluations(),
+            "modes": [{"value": value, "label": label} for value, label in adoption.MODE.choices],
+            "kinds": [{"key": kind.key, "label": kind.label} for kind in adoption.KINDS.values()]}
+
+
+@router.put("/api/projects/{name}/adoption")
+def api_set_adoption_kind(name: str, data: dict, user: dict = Depends(active_admin)):
+    name, kind = _managed_project(user, name), data.get("kind")
+    if not isinstance(kind, str):
+        raise HTTPException(status_code=400, detail="请提供类型 kind；空串表示恢复自动判定。")
+    _onboarding_call(adoption.set_kind, name, kind, user["open_id"])
+    return {"ok": True}
+
+
+@router.get("/api/projects/{name}/batches")
+def api_project_batches(name: str, user: dict = Depends(staff_user)):
+    return {"batches": adoption.batches(_managed_project(user, name))}
+
+
+@router.post("/api/projects/{name}/batches/undo")
+def api_undo_batch_entry(name: str, data: dict, user: dict = Depends(staff_user)):
+    name, entry = _managed_project(user, name), data.get("id")
+    if not isinstance(entry, int) or isinstance(entry, bool):
+        raise HTTPException(status_code=400, detail="请提供要撤回的条目编号 id。")
+    text = _onboarding_call(adoption.undo, name, entry, user["open_id"])
+    return {"text": text, "batches": adoption.batches(name)}
 
 
 # ── Logs ──────────────────────────────────────────────────────
