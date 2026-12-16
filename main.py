@@ -415,6 +415,7 @@ def _collect_review_suggestion_items(report: str, project: str = "") -> list[dic
             "reason":      c.get("reason", ""),
             "append_text": c.get("append_text", ""),
             "title":       f"合并到 #{c.get('keep_id')}",
+            "project":     project,
         })
     for c in _extract_action_candidates(report):
         items.append({
@@ -462,20 +463,31 @@ async def _broadcast_suggestion_items(open_ids: set[str], items: list[dict]):
     log.info("broadcast %d suggestion items to %d users", len(items), len(open_ids))
 
 
-async def _send_review_items_to_pms(items_by_project: dict[str, list[dict]], pm_by_project: dict[str, set[str]]):
-    """One review suggestion card per PM. The old card keeps a single pending list per chat
-    (pending_commands), so a PM of several projects gets their projects' items on one card."""
-    per_pm: dict[str, list[dict]] = {}
-    for project, items in items_by_project.items():
-        for uid in pm_by_project.get(project, set()):
-            per_pm.setdefault(uid, []).extend(items)
-    for uid, items in per_pm.items():
+async def _send_review_suggestion_cards(items_by_project: dict[str, list[dict]]):
+    """One 洗盘建议 card per reviewer, limited to the projects they may review.
+
+    The recipients and their projects come from access.review_projects: a PM gets their own
+    projects' suggestions, an admin only the projects they joined (an admin without a bound
+    project gets all active projects). A reviewer with several projects gets one card, as the
+    pending list is kept per chat (pending_commands); every item carries its project, which the
+    card shows when it mixes projects.
+    """
+    per_user: dict[str, list[dict]] = {}
+    for user in db.list_users(status="active"):
+        if not access.is_active_staff(user):
+            continue
+        projects = [p for p in access.review_projects(user) if p in items_by_project]
+        items = [item for p in projects for item in items_by_project[p]]
+        if items:
+            per_user[user["open_id"]] = items
+    for uid, items in per_user.items():
         await _broadcast_suggestion_items({uid}, items)
 
 
 async def _morning_review_and_report():
     """每天09:00：按项目逐一洗盘，每个项目一张卡，发给负责该项目的人（_lead_ids）和 NOTIFY_OPEN_IDS。
-    洗盘建议卡只发给负责该项目的人。管理员不因为是管理员而收到。
+    管理员不因为是管理员而收到。
+    洗盘建议卡按 access.review_projects 只发本人可审的项目（PM 的项目 / 管理员加入的项目）。
     """
     from config import NOTIFY_OPEN_IDS
     try:
@@ -519,11 +531,11 @@ async def _morning_review_and_report():
         log.info("morning report sent: %d projects", len(status_by_project))
 
         if effective_mode != _REVIEW_MODE_DIRECT:
-            # 各收自己项目的建议卡片（负责多个项目的人合并成一张）
-            await _send_review_items_to_pms({
+            # 建议卡片只发本人可审的项目（PM 的项目 / 管理员加入的项目），一人一张、项目混排时每条注明项目
+            await _send_review_suggestion_cards({
                 proj_name: _collect_review_suggestion_items(full_report, proj_name)
                 for proj_name, full_report in full_reports.items() if full_report
-            }, leads)
+            })
     except Exception:
         log.exception("morning review and report error")
 
@@ -2991,13 +3003,13 @@ async def _run_review_and_broadcast(mode: str | None = None, project: str = "") 
     merge_count  = sum(1 for x in review_items if x["kind"] == "merge_fact")
     action_count = sum(1 for x in review_items if x["kind"] == "review_action")
     if effective_mode != _REVIEW_MODE_DIRECT:
-        await _broadcast_suggestion_items(recipients, review_items)
+        await _send_review_suggestion_cards({project: review_items})
     return report, merge_count, action_count
 
 
 async def _run_review_all_projects(mode: str | None = None) -> list[tuple[str, str | None, int, int]]:
     """管理员：遍历所有活跃项目逐一洗盘。
-    PM 各收自己项目的建议卡片；管理员收合并后的全量建议卡片（一张）。
+    建议卡片按 access.review_projects 只发本人可审的项目。
     返回 [(project_name, report, merge_count, action_count), ...]。
     """
     effective_mode = mode or _get_review_mode()
@@ -3006,7 +3018,6 @@ async def _run_review_all_projects(mode: str | None = None) -> list[tuple[str, s
     pm_by_project = _pm_ids_by_project(projects)
 
     results: list[tuple[str, str | None, int, int]] = []
-    all_admin_items: list[dict] = []
     items_by_project: dict[str, list[dict]] = {}
 
     for proj in projects:
@@ -3027,14 +3038,10 @@ async def _run_review_all_projects(mode: str | None = None) -> list[tuple[str, s
 
         if effective_mode != _REVIEW_MODE_DIRECT and items:
             items_by_project[name] = items
-            all_admin_items.extend(items)
 
-    # PM 收自己项目的建议（admin 不在 pm_by_project 中；负责多个项目的 PM 合并成一张）
+    # 建议卡片发本人可审的项目（PM 的项目 / 管理员加入的项目），一人一张、项目混排时每条注明项目
     if effective_mode != _REVIEW_MODE_DIRECT:
-        await _send_review_items_to_pms(items_by_project, pm_by_project)
-    # 管理员收所有项目建议合并成一张卡片
-    if effective_mode != _REVIEW_MODE_DIRECT and all_admin_items:
-        await _broadcast_suggestion_items(set(ADMIN_OPEN_IDS), all_admin_items)
+        await _send_review_suggestion_cards(items_by_project)
 
     return results
 

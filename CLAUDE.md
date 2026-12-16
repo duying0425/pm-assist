@@ -15,7 +15,9 @@
 业务运行在 NAS（Synology DS220+）的 Docker 中，2026-11-28 从阿里云迁入。
 - SSH：`ssh nas-cf`（经 Cloudflare Access，本地 `~/.ssh/config` 已配置；局域网的 `nas` 会在握手时被断开），用户 `duyingfang`，可直接用 `/usr/local/bin/docker`、`docker-compose`，无需 sudo
 - 部署目录：`/volume2/docker/pm-assist`
-  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，其余转 business）。容器只读、非 root（`1027:100`）
+  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business）。容器只读、非 root（`1027:100`）
+  - Hub 单独发布：镜像 `pm-assist:hub-d354eea`，代码由 `./app` 只读挂载（business 只用其中的 `.env`），状态在 `hub/`。部署与回退见 `HUB_API.md`「线上部署」
+  - chatlog-mcp（chatlogger 归档的只读 MCP 服务）：目录 `/volume2/docker/chatlog-mcp`，代码和说明在 chatlogger 仓库 `AGENTS.md`；它接在 `pm-assist-local` 网络上，删这个网络前要先停它
   - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、ADMIN_REDIRECT_URI 等
   - `business/`：业务的 `/state`（工作目录），含 `pm_assist.db`、每日备份 `backups/`、收件原件 `intake/`
   - `releases/<名称>-<提交>/`：每次发布的目录，含 `Dockerfile`、`app/`（相对上一镜像变化的文件）、`tests/`、`ship.py`、`live.py`、`check.log`、`switch.log`
@@ -88,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.10.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.11.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -315,7 +317,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **project_profiles / project_profile_changes**（冷启动 P5a）：项目档案按栏目存，`(project, key)` 主键，`value` 为 JSON，带 `source / source_ref / confirmed_by / updated_at`；每次改动在 `project_profile_changes` 留一行。栏目由 `project_profile.define` 声明，见 `docs/项目自动化/冷启动.md`。
 
-**project_people**（冷启动 P5a）：`project / person_id（org_units 人员）/ role / side / duty / influence / active / source / source_ref`，`(project, person_id, role)` 唯一。角色可选值是设置项 `project_person_roles`。
+**project_people**（冷启动 P5a）：`project / person_id（org_units 人员）/ role / side / duty / influence / active / source / source_ref`，`(project, person_id, role)` 唯一。角色可选值是设置项 `project_person_roles`。项目和单位、部门之间没有关联表：`stakeholders.units` 从干系人和项目成员在人员树里的归属推出参与单位（2026-12-16 定）。
 
 **onboarding_marks**（冷启动 P5b）：`subject_kind(project|user) / subject / step / state / until / note / count / actor / created_at / updated_at`，主键 `(subject_kind, subject, step)`，时间列 UTC。人对清单项的处理（skipped | later | na）和 `~` 开头的系统记号（`~enrolled`、`~suspend`、`~paused` 和 `~degraded` 的时段、`~trial`、`~trust:能力`、`~handover:项目`；全局能力的 subject_kind 为 `system`）；清单项完成与否每次查数据算，不存。
 
@@ -384,7 +386,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - `direct` 模式：从 `action_candidates` JSON 自动执行动作（close/archive/done/cancel），不发确认卡片
 - 合法动作：`(risk,close)` / `(fact,archive)` / `(todo,done)` / `(todo,cancel)`；不执行 delete、新增、正文改写
 - 管理员触发洗盘 → 遍历所有活跃项目逐一洗，各项目报告独立发送；PM 触发洗盘 → 仅洗自己绑定的项目（未绑定项目则报错）
-- 建议卡片：手动洗盘时 PM 只收自己项目的建议，管理员收所有项目建议合并成的一张卡片；随早报发的只给负责该项目的人
+- 建议卡片：只发本人可审的项目（`access.review_projects`：PM 的当前和另外加入的项目；管理员只收自己加入的项目，未绑定项目的管理员收全部），一人一张；项目混排时每条注明项目，单项目卡的标题带项目名
 
 ## AI 上下文注入顺序（agent.build_system）
 
@@ -640,7 +642,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - `NOTIFY_OPEN_IDS`：收全部项目的早报，无管理权限
 - `INGEST_KEYS`：统一收件密钥，格式 `渠道:上传人open_id:密钥`，多项逗号分隔。格式错误项启动时跳过并只记录位置，不打印密钥。密钥对应的上传人必须是 active 的 `pm` 或 `super_admin`。
 - `INTAKE_STORE_DIR` 是统一收件的托管原件目录，默认 `<仓库>/data/intake`。原件按 `<kind>/<YYYY-MM>/<来源编号>-<哈希前 8 位>.<扩展名>` 存放。托管来源保存相对路径，读取兼容已有绝对路径。
-- APScheduler 早报：每个项目一张，发给负责该项目的人（`main._lead_ids`，即 `access.project_staff`：项目的 PM 和自己加入了该项目的管理员）和 `NOTIFY_OPEN_IDS`；管理员不因为是管理员而收到（2026-12-15 定），随早报的洗盘建议卡也只给负责人
+- APScheduler 早报：每个项目一张，发给负责该项目的人（`main._lead_ids`，即 `access.project_staff`：项目的 PM 和自己加入了该项目的管理员）和 `NOTIFY_OPEN_IDS`；管理员不因为是管理员而收到（2026-12-15 定）；随早报的洗盘建议卡按 `access.review_projects` 只发本人可审的项目
 - 手动 `/review run` 发送给 `.env ADMIN_OPEN_IDS` + 数据库中 active 的 `super_admin` 和 `pm`
 - 获取 open_id：让对方发一条消息，从 `logs/app.log` 找 `sender=ou_xxx`
 
@@ -833,13 +835,14 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 测试：`python -m unittest discover -s tests -p 'test_*.py'`。
 - Windows 取 token 脚本：`tools/Get-UserAccessToken.ps1`。配置文件含 API Key，单独提供，不放入 Git。
 - Aliyun 取 token 脚本：`tools/get_user_access_token.sh`，安装副本在 `~/get_user_access_token.sh`，含中文用法；读取现有 `.env`，输出 `~/user_access_token.json`（`0600`），支持立即更新和飞书身份验证。同步脚本不需要重启服务。
+- OAuth 2.1 授权服务器（MCP 客户端登录）：claude.ai、Claude Code 等用飞书账号登录，拿 JWT 访问 chatlog-mcp 等资源。模块分工、端点、安全要点、钥匙轮换和部署事项见 `HUB_API.md`「OAuth 2.1 授权服务器」。在 `hub_config.json` 的 `oauth` 段开启，没有这一段时端点都是 404。
 
 ## 待开发
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口（v1.9.8）、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
-- [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档→ P5d 新 PM、交接与试用期（P5a 到 P5e 在分支 `claude/coldstart` 本地提交，未发布；P5c 待用真实模型跑 `python -m evals.coldstart` 验收，P5d 的首周采纳率待真实项目验收）→ P5e 已有项目接入（默认 off；分类待用生产备份库核对）
+- [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档→ P5d 新 PM、交接与试用期（P5a 到 P5e 已随 v1.11.0 上线；P5c 待用真实模型跑 `python -m evals.coldstart` 验收，P5d 的首周采纳率待真实项目验收）→ P5e 已有项目接入（默认 off；分类待用生产备份库核对）
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B
 - [ ] 资料完整度感知（C 人员与一致性 → D 成稿与附件；A/B 已并入温故知新），需求见 `docs/项目自动化/资料完整度感知.md`
 - [ ] 记忆与会话存档（A 会话存档与检索，`/clear` 不再删除 → B 个人记忆，即时写入 → C 后台提炼与整理），需求见 `docs/项目自动化/记忆与会话存档.md`

@@ -2,7 +2,10 @@
   "_readme": [
     "认证跳板配置：改动即时生效，无需重启 pm-hub。",
     "scopes：所有接入应用统一申请的用户授权权限（全局一份）；按你自己飞书应用「权限管理」里已开通的用户授权权限填写，混入未开通项会导致授权页报 20027；飞书单次授权上限 200 个。",
-    "clients：接入应用注册表，新增应用加一项即可。secret 为接入方与 hub 之间的凭证，与飞书无关。"
+    "clients：接入应用注册表，新增应用加一项即可。secret 为接入方与 hub 之间的凭证，与飞书无关。",
+    "oauth（可选）：OAuth 2.1 授权服务器（MCP 客户端登录）。没有这一段时所有 /hub/oauth/ 端点返回 404。写错或不认识的字段会让这些端点报 500，原因见 Hub 日志；以 _ 开头的字段当作注释。",
+    "oauth.clients：预登记的客户端，每项含 client_id、redirect_uris，可选 client_name、secret（有 secret 即机密客户端）。动态注册的客户端存在数据库，不写在这里。",
+    "oauth.resources[].allowed_open_ids：留空表示不限制；填了则只有名单内的人能授权，移出名单的人下次刷新令牌时失效。"
   ],
   "scopes": [
     "im:message",
@@ -21,5 +24,36 @@
       "secret": "换成随机密钥",
       "redirect_uri": "https://chatlogger.tmhcorps.cn/auth/callback"
     }
-  ]
+  ],
+  "oauth": {
+    "issuer": "https://pm.tmhcorps.cn/hub",
+    "resources": [
+      {
+        "resource": "https://chatlog.example.com/mcp",
+        "name": "聊天记录归档（只读）",
+        "scopes": {
+          "chatlog:read": "只读查询你在 chatlogger 中有权限、且已对 AI 开放的群聊记录"
+        },
+        "allowed_open_ids": []
+      }
+    ],
+    "redirect_hosts": ["claude.ai", "claude.com"],
+    "trusted_client_hosts": [],
+    "clients": [
+      {
+        "_说明": "claude.ai 网页、桌面和手机版。服务器取不到 claude.ai 的客户端文档时，这样预先登记；能取到就删掉这两项，把 trusted_client_hosts 写成 claude.ai、claude.com",
+        "client_id": "https://claude.ai/oauth/mcp-oauth-client-metadata",
+        "client_name": "Claude",
+        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]
+      },
+      {
+        "client_id": "https://claude.ai/oauth/claude-code-client-metadata",
+        "client_name": "Claude Code",
+        "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback"]
+      }
+    ],
+    "dcr": true,
+    "access_token_ttl": 3600,
+    "refresh_token_ttl_days": 30
+  }
 }

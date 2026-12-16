@@ -45,7 +45,7 @@ class HubApiTests(unittest.TestCase):
             ],
         }
         self.addCleanup(patch.stopall)
-        patch.dict(sys.modules, {"auth_hub": hub}).start()
+        patch.dict(sys.modules, {"auth_hub": hub, "config": fake_config}).start()
         patch.object(hub, "load_hub_config", return_value=self.clients).start()
         patch.object(hub, "_token_store", self.store).start()
         patch.object(hub, "_token_locks", {}).start()
