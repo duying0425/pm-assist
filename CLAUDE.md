@@ -357,7 +357,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - `direct` 模式：从 `action_candidates` JSON 自动执行动作（close/archive/done/cancel），不发确认卡片
 - 合法动作：`(risk,close)` / `(fact,archive)` / `(todo,done)` / `(todo,cancel)`；不执行 delete、新增、正文改写
 - 管理员触发洗盘 → 遍历所有活跃项目逐一洗，各项目报告独立发送；PM 触发洗盘 → 仅洗自己绑定的项目（未绑定项目则报错）
-- 建议卡片：PM 只收自己项目的建议；管理员收所有项目建议合并为一张卡片
+- 建议卡片：只发本人可审的项目（`access.review_projects`：PM 的当前和另外加入的项目；管理员只收自己加入的项目，未绑定项目的管理员收全部），一人一张；项目混排时每条注明项目，单项目卡的标题带项目名
 
 ## AI 上下文注入顺序（agent.build_system）
 

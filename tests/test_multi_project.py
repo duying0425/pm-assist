@@ -95,14 +95,40 @@ class MultiProjectTests(IntakeTestCase):
         self.assertIn("无权限", meetings.command(self.pm, f"/meeting move {meeting} 第三个"))
         self.assertIn("已移动到「719」", meetings.command(self.pm, f"/meeting move {meeting} 719"))
 
-    async def test_morning_review_sends_one_card_per_pm(self):
+    async def test_morning_review_sends_one_card_per_reviewer_scoped_to_their_projects(self):
         sent = AsyncMock()
         with patch.object(main, "_broadcast_suggestion_items", sent):
-            await main._send_review_items_to_pms(
-                {"719": [{"kind": "merge_fact", "title": "a"}], "雅迪2": [{"kind": "merge_fact", "title": "b"}]},
-                {"719": {"pm"}, "雅迪2": {"pm", "pm-b"}})
+            await main._send_review_suggestion_cards({
+                "719": [{"kind": "merge_fact", "title": "a", "project": "719"}],
+                "雅迪2": [{"kind": "merge_fact", "title": "b", "project": "雅迪2"}],
+                "第三个": [{"kind": "merge_fact", "title": "c", "project": "第三个"}],
+            })
         calls = {next(iter(c.args[0])): [i["title"] for i in c.args[1]] for c in sent.await_args_list}
-        self.assertEqual({"pm": ["a", "b"], "pm-b": ["b"]}, calls)
+        # 负责多个项目的 PM 收一张合并卡；未绑定项目的管理员仍收全部项目；other-pm 没有可审条目就不发卡
+        self.assertEqual({"pm": ["a", "b"], "admin": ["a", "b", "c"]}, calls)
+
+    async def test_bound_admin_does_not_get_suggestions_for_unjoined_projects(self):
+        db.update_user("admin", project="719")
+        sent = AsyncMock()
+        with patch.object(main, "_broadcast_suggestion_items", sent):
+            await main._send_review_suggestion_cards({
+                "719": [{"kind": "merge_fact", "title": "a", "project": "719"}],
+                "第三个": [{"kind": "merge_fact", "title": "c", "project": "第三个"}],
+            })
+        calls = {next(iter(c.args[0])): [i["title"] for i in c.args[1]] for c in sent.await_args_list}
+        self.assertEqual({"pm": ["a"], "admin": ["a"]}, calls)
+
+    def test_suggestion_card_names_projects_when_it_mixes_them(self):
+        mixed = main.feishu.build_ai_suggestions_card([
+            {"kind": "merge_fact", "keep_id": 1, "merge_ids": [2], "project": "719", "title": "a"},
+            {"kind": "merge_fact", "keep_id": 3, "merge_ids": [4], "project": "雅迪2", "title": "b"},
+        ], "pm")
+        self.assertIn("项目：719", str(mixed))
+        self.assertIn("项目：雅迪2", str(mixed))
+        single = main.feishu.build_ai_suggestions_card([
+            {"kind": "merge_fact", "keep_id": 1, "merge_ids": [2], "project": "719", "title": "a"},
+        ], "pm")
+        self.assertIn("洗盘建议 · 719", str(single))
 
 
 def card_click(who, action, **value):

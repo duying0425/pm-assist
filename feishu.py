@@ -961,8 +961,11 @@ def _suggestion_row_text(item: dict) -> str:
 def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
     """洗盘建议确认卡片（旧 pending_commands）：按类型分组，实时状态更新，支持逐条/批量保存跳过。"""
     groups: dict[str, list[tuple[int, dict]]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
-    for i, item in enumerate(items[:10]):
+    shown = items[:10]
+    for i, item in enumerate(shown):
         groups[_suggestion_group(item)].append((i, item))
+    project_names = sorted({item.get("project") for item in shown if item.get("project")})
+    mixed_projects = len(project_names) > 1
 
     elements: list[dict] = []
     for group_key, group_title in _SUGGESTION_SECTIONS:
@@ -971,6 +974,9 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
             continue
         elements.append(_md(f"**{group_title}**"))
         for idx, item in group_items:
+            row_text = _suggestion_row_text(item)
+            if mixed_projects and item.get("project"):
+                row_text = f"**项目：{item['project']}**\n{row_text}"
             elements.append({
                 "tag": "column_set",
                 "flex_mode": "none",
@@ -979,7 +985,7 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
                         "tag": "column",
                         "width": "weighted",
                         "weight": 5,
-                        "elements": [_lark_div(_suggestion_row_text(item))],
+                        "elements": [_lark_div(row_text)],
                     },
                     {
                         "tag": "column",
@@ -1006,8 +1012,9 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
     n_skipped = sum(1 for x in items if x.get("status") == "skipped")
     processed = n_saved + n_skipped
 
+    project_tag = f" · {project_names[0]}" if len(project_names) == 1 else ""
     if processed >= total and total > 0:
-        title_text = f"✅ 洗盘建议处理完毕（保存 {n_saved} · 跳过 {n_skipped}）"
+        title_text = f"✅ 洗盘建议{project_tag}处理完毕（保存 {n_saved} · 跳过 {n_skipped}）"
         header_color = "green"
         elements.append({"tag": "hr"})
         elements.append(_md(
@@ -1015,8 +1022,8 @@ def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
         ))
     else:
         title_text = (
-            f"💡 洗盘建议（已处理 {processed}/{total}）" if processed > 0
-            else f"💡 洗盘建议（{total} 项）"
+            f"💡 洗盘建议{project_tag}（已处理 {processed}/{total}）" if processed > 0
+            else f"💡 洗盘建议{project_tag}（{total} 项）"
         )
         header_color = "green" if processed > 0 else "blue"
         elements.extend([
