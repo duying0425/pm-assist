@@ -232,6 +232,8 @@ def brief_lines(project: str, user: dict, previous: dict | None = None, moved: l
         lines.append(f"- 还没填：{'、'.join(missing)}（问问原 PM，告诉我就行）")
     who = stakeholders.render(project, viewer)
     lines += ["", "**关键干系人**", *(who[:ROWS * 2] or ["还没有登记。"])]
+    if placed := stakeholders.unit_lines(project, viewer, unplaced=False):
+        lines += ["", "**参与单位**", *placed[:ROWS]]
     lines += _section("在用的风险和问题", db.query_facts(project, types=list(RISKS), limit=ROWS),
                       lambda row: _entry(row, "事项 #", today))
     lines += _section(f"近 {AHEAD_DAYS} 天的里程碑（含过期的）", db.query_facts(

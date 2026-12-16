@@ -51,7 +51,7 @@ DOC_CHARS = settings.define(
     "bootstrap_doc_chars", group=onboarding.GROUP, label="每份最多读多少字", kind="int", default=30000, minimum=2000,
     maximum=100000, unit="字", description="起草和基线建档时一份资料最多读多少字；基线没读到的部分留给日常吸收。")
 DAILY_CALLS = settings.define(
-    "bootstrap_daily_calls", group=onboarding.GROUP, label="起草每天最多调用几次", kind="int", default=12, minimum=1,
+    "bootstrap_daily_calls", group=onboarding.GROUP, label="起草每天最多调用几次", kind="int", default=20, minimum=1,
     maximum=100, unit="次",
     description="每个项目每天用于挑资料、起草和基线建档的模型调用上限；用完当天停下，第二天接着做。")
 MIN_IMPORTANCE = settings.define(

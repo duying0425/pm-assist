@@ -659,7 +659,8 @@ def api_save_project_profile(name: str, data: dict, user: dict = Depends(staff_u
 @router.get("/api/projects/{name}/people")
 def api_project_people(name: str, user: dict = Depends(staff_user)):
     name = _managed_project(user, name)
-    return {"people": stakeholders.listing(name, "pm", active_only=False), "roles": list(stakeholders.ROLES.get()),
+    return {"people": stakeholders.listing(name, "pm", active_only=False), "units": stakeholders.units(name, "pm"),
+            "roles": list(stakeholders.ROLES.get()),
             "sides": list(stakeholders.SIDES), "influence": list(stakeholders.INFLUENCE)}
 
 

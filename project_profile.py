@@ -364,6 +364,8 @@ def for_consumer(project: str | None, consumer: str, viewer: str | None) -> str:
              if item.key in values and consumer in item.inject and viewer in item.visible]
     if people:
         lines += ["关键干系人：", *people]
+    if placed := stakeholders.unit_lines(project, viewer, unplaced=False):
+        lines += ["参与单位（按项目成员和干系人的归属）：", *placed]
     if viewer == "pm" and consumer == "agent":
         gaps = [item.label for item in _FIELDS.values() if item.required and item.key not in values]
         if gaps:
@@ -479,6 +481,8 @@ def show(user: dict, project: str, chat_type: str = "p2p") -> str:
         lines.append(f"选填未填：{'、'.join(empty)}")
     people = stakeholders.render(project, viewer)
     lines += ["", "**干系人**", *(people or ["还没有登记。"])]
+    if placed := stakeholders.unit_lines(project, viewer):
+        lines += ["", "**参与单位**（按成员和干系人在组织结构里的归属）", *placed]
     if viewer == "pm":
         lines += ["", f"修改：`/profile set {project} 栏目 值`，或在后台「项目」页编辑（干系人在那里登记）。"]
     return "\n".join(lines)

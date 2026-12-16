@@ -9,6 +9,9 @@
   复用 ledger 的 ``new_person`` 校验和写入；带 ``new_person`` 的建议和人员树改动一样只发管理员确认
   （``access.needs_admin``），只挂已有人员的发给项目 PM。
 
+项目和单位、部门之间不另外登记：关联到项目的人（干系人和项目成员）在人员树里属于哪里，项目就有哪些参与单位
+（``units``）。人员归属一改，各项目跟着变。
+
 影响力只给本项目 PM 和管理员看：谁按什么眼光看由 ``access.profile_viewer`` 判断，这里只按 viewer 过滤。
 """
 from __future__ import annotations
@@ -116,6 +119,47 @@ def render(project: str, viewer: str | None) -> list[str]:
             current["duties"].append(entry["duty"])
     return [line({**entry, "role": "、".join(entry["roles"]), "duty": "；".join(entry["duties"])})
             for entry in merged.values()]
+
+
+# ── 参与单位：从人推出来 ───────────────────────────────────
+
+def units(project: str, viewer: str | None) -> list[dict]:
+    """参与这个项目的单位，每项 {"unit", "depts", "people"}，人多的在前。
+
+    还没归属到单位的人合成最后一项，unit 为空串。单位、部门和归属本来就人人可查（query_people），不按 viewer 区分。"""
+    if viewer not in ("pm", "member"):
+        return []
+    import people
+
+    org = people.Org()
+    linked = {entry["person_id"]: entry["name"] for entry in listing(project, viewer)}
+    nodes = {row["feishu_id"]: row for row in org.nodes.values() if row["type"] == "person" and row["feishu_id"]}
+    unplaced = []
+    for member in db.list_users(status="active", project=project):
+        if node := nodes.get(member["open_id"]):
+            linked.setdefault(node["id"], node["name"])
+        elif member["name"]:
+            unplaced.append(member["name"])       # 账号还没进人员树
+    found: dict[int, dict] = {}
+    for person_id, name in linked.items():
+        unit, depts = org.placement(person_id) if person_id in org.nodes else (None, [])
+        if not unit:
+            unplaced.append(name)
+            continue
+        entry = found.setdefault(unit["id"], {"unit": unit["name"], "depts": [], "people": []})
+        entry["people"].append(name)
+        if depts and (dept := " / ".join(row["name"] for row in depts)) not in entry["depts"]:
+            entry["depts"].append(dept)
+    result = sorted(found.values(), key=lambda entry: -len(entry["people"]))
+    if unplaced:
+        result.append({"unit": "", "depts": [], "people": list(dict.fromkeys(unplaced))})
+    return result
+
+
+def unit_lines(project: str, viewer: str | None, *, unplaced: bool = True) -> list[str]:
+    """一个单位一行：东软睿驰（软件部、测试部）：张三、李四。"""
+    return [f"- {entry['unit'] or '还没登记单位'}" + (f"（{'、'.join(entry['depts'])}）" if entry["depts"] else "")
+            + f"：{'、'.join(entry['people'])}" for entry in units(project, viewer) if entry["unit"] or unplaced]
 
 
 # ── 后台直接登记（权限由调用方检查） ──────────────────────────

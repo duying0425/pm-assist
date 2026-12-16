@@ -352,6 +352,48 @@ class AgentProfileTests(unittest.TestCase):
         self.assertLess(text.index("## 项目档案"), text.index("## 台账概况"))
 
 
+class UnitTests(unittest.TestCase):
+    """参与单位由关联到项目的人推出来。"""
+
+    def setUp(self):
+        setup_world(self)
+        company = db.add_org_unit("company", "东软睿驰")
+        software = db.add_org_unit("dept", "软件中心", parent_id=company)
+        self.group = db.add_org_unit("dept", "平台组", parent_id=software)
+        self.client_company = db.add_org_unit("company", "星河汽车")
+        self.zhang = db.add_org_unit("person", "张三", parent_id=self.group)
+        self.zhao = db.add_org_unit("person", "赵总", parent_id=self.client_company)
+        self.wang = db.add_org_unit("person", "王海")
+
+    def test_units_follow_the_people(self):
+        self.assertEqual("", project_profile.for_consumer("719", "agent", "pm"))      # 没建档的项目照旧什么都不带
+        db.upsert_person("pm", "杜莹芳")
+        pm = next(row for row in db.list_org_units("person") if row["feishu_id"] == "pm")
+        db.update_org_unit(pm["id"], parent_id=self.group)
+        for person, role in ((self.zhang, "技术负责人"), (self.zhang, "核心成员"), (self.zhao, "客户决策人"),
+                             (self.wang, "顾问")):
+            stakeholders.link("719", person, {"role": role})
+        self.assertEqual([
+            {"unit": "东软睿驰", "depts": ["软件中心 / 平台组"], "people": ["张三", "杜莹芳"]},
+            {"unit": "星河汽车", "depts": [], "people": ["赵总"]},
+            {"unit": "", "depts": [], "people": ["李四", "王海"]}], stakeholders.units("719", "member"))
+        self.assertEqual([], stakeholders.units("719", None))
+        text = project_profile.show(db.get_user("pm"), "719")
+        self.assertIn("- 东软睿驰（软件中心 / 平台组）：张三、杜莹芳", text)
+        self.assertIn("- 还没登记单位：李四、王海", text)
+        prompt = project_profile.for_consumer("719", "agent", "pm")
+        self.assertIn("- 星河汽车：赵总", prompt)
+        self.assertNotIn("还没登记单位", prompt)
+
+    def test_moving_or_unlinking_a_person_changes_the_units(self):
+        link = stakeholders.link("719", self.zhao, {"role": "客户决策人"})
+        self.assertIn("星河汽车", [row["unit"] for row in stakeholders.units("719", "pm")])
+        db.update_org_unit(self.zhao, parent_id=self.group)
+        self.assertNotIn("星河汽车", [row["unit"] for row in stakeholders.units("719", "pm")])
+        stakeholders.change(link, {"active": False})
+        self.assertEqual([""], [row["unit"] for row in stakeholders.units("719", "pm")])
+
+
 class ProjectPageTests(unittest.TestCase):
     def setUp(self):
         setup_world(self)
