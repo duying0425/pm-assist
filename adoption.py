@@ -397,6 +397,7 @@ def ledger_draft(project: str, view: Assessment, now: datetime) -> drafting.Draf
     add("台账负责人", today.isoformat(), persons=[
         {"name": name, "role": "", "side": "", "duty": "", "quote": f"负责 {count} 条"}
         for name, count in _owners(project).most_common() if index.resolve(name).status == "exact"])
+    docs.sort(key=lambda doc: doc["date"], reverse=True)      # 台账条目分不出轻重，新的在前
     return drafting.build(project, docs, results, today, days=DRAFT_DAYS)
 
 

@@ -361,6 +361,62 @@ class PickTests(BootstrapCase):
         self.assertIsNone(bootstrap.latest("719"))
 
 
+class MergeTests(BootstrapCase):
+    """几份资料合成一份草稿：章程里的目标和角色不能被更新、更琐碎的资料挤掉（2026-12-16 真实模型验收漏掉目标）。"""
+    PLAN, NOTES = "计划/总体计划.md", "会议纪要/1210.md"
+    GOALS = ["2027 年 9 月随车型量产", "泊车成功率不低于 95%", "量产前严重缺陷清零"]
+
+    def merged(self, refs=(CHARTER, PLAN, NOTES)):
+        days = {CHARTER: "2026-11-20", self.PLAN: "2026-12-01", self.NOTES: "2026-12-10"}
+
+        def found(goals, phase, role):
+            rows = [("goals", goals), ("phase", phase)]
+            return {"profile": [{"field": key, "value": value, "quote": f"{key} 原文"} for key, value in rows],
+                    "people": [{"name": "陈立", "role": role, "side": "", "duty": "", "quote": f"陈立：{role}"}]}
+
+        results = {CHARTER: found(self.GOALS, "立项", "技术负责人"),
+                   self.PLAN: found(["完成 DV 试验", "交付 B 样"], "设计", "核心成员"),
+                   self.NOTES: found(["A 样 1 月 20 日前交付"], "开发", "核心成员")}
+        draft = bootstrap_draft.build("719", [{"ref": ref, "date": days[ref]} for ref in refs], results,
+                                      datetime(2026, 12, 15).date())
+        fields = {key: [item for item in draft.proposals if item.get("field") == key] for key in ("goals", "phase")}
+        return fields, next(item for item in draft.proposals if item["kind"] == "link_person")
+
+    def test_important_documents_fill_the_list_first(self):
+        fields, _ = self.merged()
+        goals = fields["goals"][0]
+        self.assertEqual(self.GOALS + ["完成 DV 试验", "交付 B 样"], goals["value"])
+        self.assertIn("另有 1 条没放下，如「A 样 1 月 20 日前交付」", goals["reason"])    # 放不下的要让 PM 知道
+
+    def test_fields_that_change_over_time_take_the_newest_first(self):
+        fields, _ = self.merged()
+        self.assertEqual(["开发", "设计", "立项"], [item["value"] for item in fields["phase"]])
+
+    def test_authoritative_documents_come_before_everything(self):
+        project_profile.save("719", "authoritative_docs", [self.NOTES], actor="pm")
+        fields, _ = self.merged()
+        self.assertEqual("A 样 1 月 20 日前交付", fields["goals"][0]["value"][0])
+
+    def test_a_specific_role_beats_the_catch_all_wherever_it_is_written(self):
+        for refs in ((CHARTER, self.PLAN, self.NOTES), (self.NOTES, self.PLAN, CHARTER)):
+            _, person = self.merged(refs)
+            self.assertEqual(("技术负责人", "陈立：技术负责人"), (person["role"], person["evidence"]["quote"]))
+
+    def test_a_few_documents_are_read_oldest_first(self):
+        self.materials()
+        bootstrap.tick(self.now)
+        run, _ = self.step()
+        days = [doc["date"] for doc in run["docs"]]
+        self.assertEqual(sorted(days), days)
+
+    def test_the_prompt_asks_the_templates_question(self):
+        project_profile.save("719", "template", "客户量产交付", actor="pm")
+        system = bootstrap_draft.draft_messages("719", {"ref": CHARTER, "date": ""}, "正文",
+                                                datetime(2026, 12, 15).date())[0]["content"]
+        self.assertIn("回答「客户按什么验收？写量产节点、功能和质量指标。」", system)
+        self.assertIn("中间节点是里程碑", system)
+
+
 class MeetingTests(BootstrapCase):
     def test_meetings_alone_give_people_and_series(self):
         main.workspace.command("admin", "/workspace unbind 719")

@@ -243,9 +243,10 @@ async def _rescan(project: str, now: datetime, *, max_age_hours: float) -> None:
 
 
 async def _choose(session: _Session, items: list[dict], limit: int) -> list[dict]:
-    """从这些资料里挑最多 limit 份；本来就不多时全选，不调模型。"""
+    """从这些资料里挑最多 limit 份，按重要程度排列；本来就不多时全选，不调模型，先立的在前（目标和范围多写在早期资料里）。"""
     if len(items) <= limit:
-        return [drafting.doc_row(item, "资料不多，全部读", "all") for item in drafting.listed(items)]
+        return [drafting.doc_row(item, "资料不多，全部读", "all")
+                for item in sorted(items, key=lambda item: (item["source_date"], item["ref"]))]
     shown = drafting.listed(items)
     messages = await asyncio.to_thread(drafting.pick_messages, session.project, shown, limit, session.today,
                                        session.run["results"].get("pick_hint", ""))
