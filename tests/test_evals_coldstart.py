@@ -100,6 +100,11 @@ class ColdstartEvalTests(unittest.TestCase):
         self.assertEqual([], report.failures(), report)
         self.assertEqual((1.0, 1.0), (report.metrics["milestone_recall"], report.metrics["milestone_precision"]))
         self.assertIn("查漏补缺", self.model.systems["baseline"])
+        note = {"op": "note", "id": "F3", "value": "华芯科技先确认六成，其余 12 月 20 日前答复", "importance": 5,
+                "evidence": next(row for row in CHANGES[WEEKLY] if "芯片" in row["title"])["evidence"]}
+        noted = self.replay(docs, changes={**good, WEEKLY: [*good[WEEKLY], note]}, fill=True)
+        self.assertEqual([], noted.failures(), noted)                   # 已有条目的进展不算重复
+        self.assertEqual(["芯片供货不足，可能影响 A 样：华芯科技先确认六成，其余 12 月 20 日前答复"], noted.updates)
         report = self.replay(docs, fill=True)                           # 已有的又提一遍：算没通过
         self.assertIn("客户设计评审（提成「设计评审」）", report.repeated)
         self.assertIn("台账里已有的又提了一遍", "".join(report.failures()))

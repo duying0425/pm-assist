@@ -387,17 +387,28 @@ class PathTests(AdoptionCase):
         self.ok(self.click("pick", {"paths": CHARTER}))
         run, _ = self.step(DRAFTS)
         self.ok(self.click("draft"))
-        run, model = self.step({CHARTER: {"changes": []}, WEEKLY: BASELINE_WEEKLY})
+        todo = db.list_todos(project="719")[0]["id"]
+        note = {"op": "note", "id": f"T{todo}", "value": "联调环境已就绪", "importance": 4,
+                "evidence": BASELINE_WEEKLY["changes"][2]["evidence"]}
+        with db.get_conn() as conn:
+            conn.execute("UPDATE todos SET updated_at='2026-11-20 09:00:00' WHERE id=?", (todo,))
+        before = [row[:-1] for row in self.ledger()]
+        run, model = self.step({CHARTER: {"changes": []}, WEEKLY: {"changes": [*BASELINE_WEEKLY["changes"], note]}})
         system = model.calls[-1][0]["content"]
         self.assertIn("只提台账里没有的", system)
+        self.assertIn('{"op":"note","id":"T12 或 F3","value"}', system)
         self.assertIn("完成接口联调", model.calls[-1][1]["content"])     # 现有台账跟着一起给模型
         card = bootstrap.card(run, "pm")
         self.assertIn("查漏结果", title_of(card))
         self.assertIn("对照现有台账", text_of(card))
+        self.assertIn("另有 1 条已有条目的新进展", text_of(card))
+        self.assertIn("追加进展：联调环境已就绪", text_of(card))         # 要写进去什么，点入库前看得见
+        self.assertIn("skip_update", controls(card))
         self.assertEqual(before, [row[:-1] for row in self.ledger()])  # 点入库前台账一条没动
         self.ok(self.click("baseline"))
         self.assertIn("A 样交付", [row["title"] for row in db.list_facts(project="719")])
         self.assertEqual(1, sum(row["title"] == "完成接口联调" for row in db.list_todos(project="719")))
+        self.assertIn("联调环境已就绪", db.get_todo(todo)["body"])
 
     def test_no_welcome_or_start_card_after_adoption(self):
         _, card = self.offered()

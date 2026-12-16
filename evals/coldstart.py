@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 import json
@@ -49,15 +49,18 @@ CONTENT = ("title", "body", "owner", "person_name", "duty", "value")   # 会写�
 # 指标 -> (名称, 下限)：方案「评测方法」定的门槛
 FLOORS = {"profile_recall": ("档案必填栏目召回", 0.70), "people_precision": ("干系人准确率", 0.80),
           "milestone_recall": ("基线里程碑召回", 0.60), "milestone_precision": ("基线里程碑准确率", 0.70)}
+FILL_FLOORS = {**FLOORS, "other_recall": ("风险和待办召回", 0.60)}     # 查漏就是为了找没记的事，漏多了也算没通过
 
 
 @dataclass
 class Report:
+    floors: dict = field(default_factory=lambda: FLOORS)
     metrics: dict = field(default_factory=dict)
     missed: list[str] = field(default_factory=list)       # 标准答案里有、没提出来的
     extra: list[str] = field(default_factory=list)        # 提了、标准答案里没有的人和里程碑
     leaked: list[str] = field(default_factory=list)       # 不该出现的内容
     repeated: list[str] = field(default_factory=list)     # 查漏时把台账里已有的又提成新的
+    updates: list[str] = field(default_factory=list)      # 给台账里已有的条目补的进展，只列出来给人看
     docs: list[str] = field(default_factory=list)
     calls: int = 0
     tokens: int = 0
@@ -66,7 +69,7 @@ class Report:
     error: str = ""
 
     def failures(self) -> list[str]:
-        failed = [f"{label} {self.metrics[key]:.0%}，要求不低于 {floor:.0%}" for key, (label, floor) in FLOORS.items()
+        failed = [f"{label} {self.metrics[key]:.0%}，要求不低于 {floor:.0%}" for key, (label, floor) in self.floors.items()
                   if key in self.metrics and self.metrics[key] < floor]
         if self.leaked:
             failed.append("出现了不该有的内容：" + "、".join(self.leaked))
@@ -102,7 +105,7 @@ class _Replay:
         self.known = gold["ledger"] if fill else []       # 台账里已经有的，查漏时不该再提
         self.project = gold["project"]
         self.now = datetime.combine(date.fromisoformat(gold["today"]), time(10), db.SHANGHAI)
-        self.report = Report()
+        self.report = Report(floors=FILL_FLOORS if fill else FLOORS)
 
     def clock(self, now: datetime | None = None) -> datetime:
         return (now or self.now).astimezone(timezone.utc)
@@ -131,6 +134,11 @@ class _Replay:
                 db.add_todo(item["title"], owner=item.get("owner", ""), due_date=item.get("due", ""), project=self.project)
             else:
                 db.add_fact(item["type"], item["title"], "", due_date=item.get("due", ""), project=self.project)
+        if self.known:      # 台账是更早记的，不然资料都比台账旧，新进展会被「旧不盖新」挡掉
+            stamp = f"{self.gold['ledger_updated']} 09:00:00"
+            with closing(db.get_conn()) as conn, conn:
+                for table in ("facts", "todos"):
+                    conn.execute(f"UPDATE {table} SET updated_at=? WHERE project=?", (stamp, self.project))
 
     async def until_card(self) -> dict:
         """一直执行到要人确认、做完或出错；当天调用次数用完就过到第二天。"""
@@ -180,7 +188,7 @@ class _Replay:
         for used in run["usage"].values():
             self.report.calls += used["calls"]
             self.report.tokens += used["prompt"] + used["completion"]
-        for key in FLOORS:
+        for key in self.report.floors:
             self.report.metrics.setdefault(key, 0.0)      # 没走到的阶段按 0 算
         return self.report
 
@@ -218,6 +226,8 @@ class _Replay:
     def score_baseline(self, rows: list[dict]) -> None:
         report, today = self.report, self.clock().astimezone(db.SHANGHAI).date().isoformat()
         wanted = [*self.gold["milestones"], *(self.gold.get("late_milestones", []) if self.slow else [])]
+        report.updates += [f"{row['payload']['entity_title']}：{row['payload']['value']}" for row in rows
+                           if row["op"] == "update"]
         rows = [row for row in rows if row["op"] == "add"]
         for item in self.known:
             report.repeated += [f"{item['title']}（提成「{row['payload']['title']}」）" for row in rows
@@ -273,13 +283,14 @@ async def replay(case: Path = CASE, *, model_call=None, slow: bool = False, fill
 
 
 def show(report: Report, title: str) -> str:
-    names = {**{key: f"{label}（≥{floor:.0%}）" for key, (label, floor) in FLOORS.items()},
-             "people_recall": "干系人召回", "role_accuracy": "角色准确率", "other_recall": "风险和待办召回"}
+    names = {"people_recall": "干系人召回", "role_accuracy": "角色准确率", "other_recall": "风险和待办召回",
+             **{key: f"{label}（≥{floor:.0%}）" for key, (label, floor) in report.floors.items()}}
     lines = [f"## {title}", "", "| 指标 | 结果 |", "|---|---|"]
     lines += [f"| {names[key]} | {value:.0%} |" for key, value in report.metrics.items()]
     lines += [f"| 基线条数 | {report.baseline} |", f"| 模型调用 | {report.calls} 次，{report.tokens} token |",
               f"| 按每日上限跨了几天 | {report.days} |", "", f"读的资料：{'、'.join(report.docs) or '无'}"]
-    for label, rows in (("没提出来", report.missed), ("标准答案里没有", report.extra)):
+    for label, rows in (("没提出来", report.missed), ("标准答案里没有", report.extra),
+                        ("给已有条目补的进展", report.updates)):
         lines += ["", f"{label}：", *(f"- {row}" for row in rows)] if rows else []
     failed = report.failures()
     return "\n".join([*lines, "", "结论：" + ("未通过：" + "；".join(failed) if failed else "通过")])

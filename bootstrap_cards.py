@@ -364,10 +364,12 @@ def _review(decisions: list[tuple[dict, bool, dict | None]], actor: str) -> int:
 
 # ── 基线清单 ─────────────────────────────────────────────
 
-_SECTIONS = (("milestone", "📅 里程碑"), ("risk", "⚠️ 风险和问题"), ("todo", "☐ 待办"))
+_SECTIONS = (("milestone", "📅 里程碑"), ("risk", "⚠️ 风险和问题"), ("todo", "☐ 待办"), ("update", "✏️ 已有条目的新进展"))
 
 
 def _section(row: dict) -> str:
+    if row["op"] == "update":
+        return "update"
     if row["target_type"] == "todo":
         return "todo"
     return "milestone" if row["payload"].get("type") == "milestone" else "risk"
@@ -380,6 +382,7 @@ def _baseline_card(run: dict, viewer: str) -> dict:
     def line(row: dict, detail: int) -> str:
         payload = row["payload"]
         title = payload.get("title") or payload.get("entity_title") or payload.get("headline") or ""
+        change = f"\n{_safe(feishu.change_text(payload), 130)}" if _section(row) == "update" else ""
         facts = "，".join(filter(None, [_safe(payload.get("owner"), 20), payload.get("due_date")]))
         evidence = payload.get("evidence") or {}
         note = ""
@@ -388,11 +391,13 @@ def _baseline_card(run: dict, viewer: str) -> dict:
         if detail and evidence.get("ref"):
             quote = f"：「{_safe(evidence.get('quote'), 50)}」" if detail > 1 and evidence.get("quote") else ""
             note += f"\n<font color='grey'>{_safe(evidence['ref'].rsplit('/', 1)[-1], 40)}{quote}</font>"
-        return _safe(title, 60) + (f"（{facts}）" if facts else "") + note
+        return _safe(title, 60) + (f"（{facts}）" if facts else "") + change + note
 
     def render(detail: int) -> dict:
-        found = (f"读了 {len(bootstrap.selected(run))} 份资料，对照现有台账，找出 {len(shown)} 条台账里没有的事。"
-                 if bootstrap.filling(run) else f"按确认过的档案，从资料里整理出 {len(shown)} 条现在在跑的事。")
+        updates = sum(_section(row) == "update" for row in shown)
+        new, also = len(shown) - updates, f"，另有 {updates} 条已有条目的新进展" if updates else ""
+        found = (f"读了 {len(bootstrap.selected(run))} 份资料，对照现有台账，找出 {new} 条台账里没有的事{also}。"
+                 if bootstrap.filling(run) else f"按确认过的档案，从资料里整理出 {new} 条现在在跑的事{also}。")
         rows = [{"text": found + "不用入库的在下面选出来，其余一次入库。"}]
         number = 0
         for key, title in _SECTIONS:
@@ -403,7 +408,7 @@ def _baseline_card(run: dict, viewer: str) -> dict:
             number += len(group)
             rows.append({"text": f"**{title}**\n" + "\n".join(f"{n}. {line(row, detail)}" for n, row in numbered),
                          "multi": {"name": f"skip_{key}", "placeholder": "不入库的（不选就全部入库）",
-                                   "options": [(str(row["id"]), f"{n}. {row['payload'].get('title') or '更新'}")
+                                   "options": [(str(row["id"]), f"{n}. {row['payload'].get('title') or row['payload'].get('entity_title') or '更新'}")
                                                for n, row in numbered]}})
         if more > 0:
             rows.append({"text": f"另有 {more} 条放在收件箱，发 `/inbox` 查看。"})

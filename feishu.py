@@ -821,6 +821,17 @@ _FIELD_LABELS = {"owner": "负责人", "priority": "优先级", "due_date": "截
 _STATUS_LABELS = {"open": "未完成", "done": "已完成", "cancelled": "已取消", "active": "在用", "resolved": "已解决",
                   "archived": "已归档", "high": "高", "medium": "中", "low": "低"}
 _PERSON_FIELD_LABELS = {"alias": "别名", "title": "职务", "parent": "所属"}
+
+
+def change_text(item: dict) -> str:
+    """改已有待办、事项的一条建议改什么：「追加进展：……」或「截止：原值 → 新值」。"""
+    label = _FIELD_LABELS.get(item.get("field", ""), item.get("field", ""))
+    old, new = item.get("old_value", "—"), item.get("value", "")
+    if item.get("field") == "note":
+        return f"{label}：{new}"
+    return f"{label}：{_STATUS_LABELS.get(old, old)} → {_STATUS_LABELS.get(new, new)}"
+
+
 _PRIO_ZH2 = {"high": "高", "medium": "中", "low": "低"}
 _TYPE_TAG = {
     "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
@@ -963,18 +974,8 @@ def _suggestion_row_text(item: dict) -> str:
 
     # update_fact / update_todo
     prefix = "#T" if kind == "update_todo" else "#"
-    entity_title = item.get("entity_title", "")
-    field = item.get("field", "")
-    label = _FIELD_LABELS.get(field, field)
-    new_v = item.get("value", "")
-    reason = item.get("reason", "")[:30]
-    if field == "note":
-        return f"**{prefix}{item.get('id', '')} {entity_title}**{status_tag}\n{label}：{new_v}"
-    old_v = item.get("old_value", "—")
-    return (
-        f"**{prefix}{item.get('id', '')} {entity_title}**{status_tag}\n"
-        f"{label}：{_STATUS_LABELS.get(old_v, old_v)} → {_STATUS_LABELS.get(new_v, new_v)}  {reason}"
-    )
+    reason = "" if item.get("field") == "note" else f"  {item.get('reason', '')[:30]}"
+    return f"**{prefix}{item.get('id', '')} {item.get('entity_title', '')}**{status_tag}\n{change_text(item)}{reason}"
 
 
 def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:

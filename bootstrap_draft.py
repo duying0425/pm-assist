@@ -452,6 +452,7 @@ def _link(identity: str, person: dict, index: people.NameIndex, roles: tuple[str
 # ── 基线建档的提示 ─────────────────────────────────────────
 
 BASELINE_OPS = ("new_todo", "new_fact", "confirm")
+FILL_OPS = (*BASELINE_OPS, "note")     # 查漏时台账里已有的事可能有新进展：不给这条出路，模型会把进展提成另一条新的
 BASELINE_TYPES = ("milestone", "risk", "issue", "blocker", "dependency")
 
 _BASELINE = """你是项目经理的台账助手。这个项目刚开始用台账，现在要根据一份资料建立最初的基线：把眼下还在进行、需要项目经理跟的\
@@ -485,6 +486,9 @@ _BASELINE = """你是项目经理的台账助手。这个项目刚开始用台�
 
 _FRESH, _FILLING = ("这个项目刚开始用台账，现在要根据一份资料建立最初的基线",
                     "这个项目的台账已经用了一段时间，但不一定记全了，现在要根据一份资料查漏补缺")
+_CONFIRM = '- {"op":"confirm","id":"T12 或 F3"}：记忆里已经有同一件事'
+_NOTE = ('，资料里没有新信息\n- {"op":"note","id":"T12 或 F3","value"}：记忆里已有的那件事本身有了新情况（答复、数量、日期、结论），'
+         "value 写一句进展，不超过 100 字")
 
 
 def baseline_system(floor: int, limit: int, *, filling: bool = False) -> str:
@@ -492,8 +496,12 @@ def baseline_system(floor: int, limit: int, *, filling: bool = False) -> str:
     text = _BASELINE.format(importance=absorb.IMPORTANCE_RULE.format(floor=floor), limit=limit)
     if not filling:
         return text
-    return text.replace(_FRESH, _FILLING) + (
-        "\n6. 「记忆」里已经有的（说法不同也算同一件事）不要再提成新的，用 confirm；只提台账里没有的。")
+    return text.replace(_FRESH, _FILLING).replace(_CONFIRM, _CONFIRM + _NOTE) + (
+        "\n6. 把资料里的事逐条和「记忆」对照，一条都不要略过；new_fact、new_todo 只提台账里没有的：\n"
+        "   - 资料写明谁要做什么、还没做完的，先看记忆的待办里有没有同一个动作。没有就用 new_todo，"
+        "哪怕它和已有的风险、里程碑有关，也不要写成那一条的进展。\n"
+        "   - 记忆里已经有的（说法不同、说得更细也算同一件事）不要再提成新的：没有新信息用 confirm，有新信息用 note。"
+        "已有风险或问题的后续答复、数量和日期变化，是它的进展，不是另一条风险。")
 
 
 def fill_hint(project: str, today: date) -> str:

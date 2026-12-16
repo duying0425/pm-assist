@@ -151,6 +151,15 @@ class ReconcileTests(unittest.TestCase):
     def todo(self, title, **extra):
         return {"kind": "new_todo", "title": title, **extra}
 
+    def test_the_same_progress_from_two_documents_is_kept_once(self):
+        def note(number, value, day):
+            return {"kind": "update_fact", "id": number, "field": "note", "value": value, "evidence": {"date": day}}
+
+        result = self.check(note(3, "先到货六成，其余 12-20 前答复", "2026-12-12"), note(3, "先到货六成，其余12-20前答复。", "2026-12-14"),
+                            note(3, "备选供应商已送样", "2026-12-14"), note(4, "先到货六成，其余 12-20 前答复", "2026-12-12"))
+        self.assertEqual([(3, "2026-12-14"), (3, "2026-12-14"), (4, "2026-12-12")],
+                         [(row["id"], row["evidence"]["date"]) for row in result.proposals])
+
     def test_same_item_is_confirmed_instead_of_added(self):
         number = db.add_todo("完成接口联调", project="719")
         result = self.check(self.todo("完成接口联调。"), self.todo("准备客户评审材料"))

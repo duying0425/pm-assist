@@ -103,6 +103,16 @@ def _news(proposal: dict, known: _Known) -> bool:
                                                    (str(proposal.get("due_date") or "")[:10], known.due)))
 
 
+def _repeats(one: dict, other: dict) -> bool:
+    """同一批里的两条说的是同一件事：新增的比标题；改已有条目的，要改的是同一条的同一栏，而且写法几乎一样。"""
+    if one.get("kind") != other.get("kind"):
+        return False
+    if one.get("kind") in _ADDS:
+        return alike(str(one.get("title") or ""), str(other.get("title") or ""))
+    return (one.get("kind") in _UPDATES.values() and (one.get("id"), one.get("field")) == (other.get("id"), other.get("field"))
+            and alike(str(one.get("value") or ""), str(other.get("value") or "")))
+
+
 def _within(proposals: list[dict], out: Result) -> list[dict]:
     """同一批里几份资料提到同一件事的只留一条：留资料日期最新的，它没写的负责人、日期由其他几条补上。"""
     def dated(proposal: dict) -> str:
@@ -110,16 +120,14 @@ def _within(proposals: list[dict], out: Result) -> list[dict]:
 
     kept: list[dict] = []
     for proposal in sorted(proposals, key=dated, reverse=True):   # 同日期的保持原来的先后
-        title = str(proposal.get("title") or "")
-        same = next((item for item in kept if proposal.get("kind") in _ADDS and item.get("kind") == proposal["kind"]
-                     and alike(item["title"], title)), None)
+        same = next((item for item in kept if _repeats(item, proposal)), None)
         if not same:
             kept.append(dict(proposal))
             continue
         for key in ("owner", "due_date", "priority"):
             if proposal.get(key) and not same.get(key):
                 same[key] = proposal[key]
-        out.dropped.append(f"「{title[:20]}」几份资料都提到，合成一条")
+        out.dropped.append(f"「{str(proposal.get('title') or proposal.get('value') or '')[:20]}」几份资料都提到，合成一条")
     return kept
 
 

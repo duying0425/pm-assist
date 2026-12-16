@@ -361,6 +361,7 @@ async def _baseline(session: _Session) -> None:
     run, project, today = session.run, session.project, session.today
     floor = MIN_IMPORTANCE.get()
     system = drafting.baseline_system(floor, MAX_CHANGES, filling=filling(run))
+    ops = drafting.FILL_OPS if filling(run) else drafting.BASELINE_OPS
     if selected(run) and not run["baseline_at"]:
         run["baseline_at"] = _stamp(session.now)
         await asyncio.to_thread(db.update_bootstrap_run, run["id"], baseline_at=run["baseline_at"])
@@ -371,7 +372,7 @@ async def _baseline(session: _Session) -> None:
         messages = await asyncio.to_thread(absorb.extract_messages, project, memory, pieces, today, system=system)
         data = await session.ask(messages, "changes", chars=len(text))
         changes = [row for row in data.get("changes") or [] if isinstance(row, dict)
-                   and row.get("op") in drafting.BASELINE_OPS
+                   and row.get("op") in ops
                    and (row["op"] != "new_fact" or row.get("type") in drafting.BASELINE_TYPES)]
         judged = await asyncio.to_thread(absorb.judge, project, changes, memory, {doc["ref"]: doc["date"]}, today)
         context = gates.Context({doc["ref"]: text}, floor)
