@@ -21,7 +21,7 @@ import json
 import re
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import access
@@ -260,6 +260,10 @@ define("regular_meetings", label="例会", kind="records", limit=8, line_chars=6
 define("authoritative_docs", label="权威资料", kind="lines", limit=10, line_chars=200, check=_relative_path,
        ask="哪几份是以它为准的正式资料？", placeholder="每行一个工作区相对路径",
        description="起草档案时优先读，说法冲突时以它为准。", inject=("agent", "absorb"))
+BACKGROUND_MOVED = "项目范围的预设已并入项目档案的「项目背景」栏：到 Web 后台项目页编辑，或用 /profile set 项目名 项目背景 内容。"
+define("background", label="项目背景", kind="lines", limit=30, line_chars=500, inject=("agent",),
+       placeholder="每行一条：每次对话都要知道的背景，例：客户要求所有对外文档用日文",
+       description="每次对话都会附上的背景知识。原「预设」页里的项目预设已并入这里。")
 define("layout", label="资料布局说明", kind="text", limit=300, inject=("agent", "absorb"),
        description="选填：工作区里哪个目录放什么。")
 

@@ -52,6 +52,11 @@ KNOWLEDGE_TYPES  = {"org", "process", "client", "knowledge", "team"}
 PENDING_TTL = settings.define(
     "pending_ttl", group="系统", label="追问有效期", kind="int", default=1800, minimum=60, maximum=86400,
     unit="秒", description="AI 追问（澄清问题）等多久内回答有效。待审建议（收件箱）另有有效期。")
+SESSION_IDLE = settings.define(
+    "session_idle_hours", group="对话与工具循环", label="会话空闲多久结束", kind="float", default=12,
+    minimum=1, maximum=720, unit="小时",
+    description="同一个聊天超过这么久没有新消息，下一条消息开始新会话：旧会话存档（/history 可查），"
+                "它的摘要带入新会话。/clear 也会结束当前会话，但不带摘要。")
 TODO_OPEN_LIMIT = settings.define(
     "todo_open_limit", group="AI 洗盘", label="带入的进行中待办", kind="int", default=30, minimum=0, maximum=500,
     unit="条", description="洗盘、状态汇报（以及整份台账模式的对话）带入的进行中待办最多条数。")
@@ -308,6 +313,17 @@ def init_db(conn=None):
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
             );
             CREATE INDEX IF NOT EXISTS idx_agent_schedules_due ON agent_schedules(status, next_run);
+            -- 个人记忆：本人要求记住的偏好、纠正和背景（memory.py）。project 为空表示跨项目。
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, open_id TEXT NOT NULL, project TEXT NOT NULL DEFAULT '',
+                type TEXT NOT NULL, content TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+                superseded_by INTEGER DEFAULT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                last_used_at TEXT NOT NULL DEFAULT '', use_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_owner ON memories(open_id, status);
             CREATE TABLE IF NOT EXISTS conversation_summaries (
                 chat_id TEXT PRIMARY KEY, summary TEXT NOT NULL, upto_id INTEGER NOT NULL,
                 projects TEXT NOT NULL DEFAULT '[]', uses_files INTEGER NOT NULL DEFAULT 0,
@@ -448,9 +464,10 @@ def init_db(conn=None):
         # v1.8.0: conversation history records which project data a reply used, and a short tool trace.
         conversation_columns = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)")}
         for column, ddl in (("project", "TEXT NOT NULL DEFAULT ''"), ("uses_files", "INTEGER NOT NULL DEFAULT 0"),
-                            ("trace", "TEXT NOT NULL DEFAULT ''")):
+                            ("trace", "TEXT NOT NULL DEFAULT ''"), ("session_id", "INTEGER DEFAULT NULL")):
             if column not in conversation_columns:
                 conn.execute(f"ALTER TABLE conversations ADD COLUMN {column} {ddl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id, id)")
         job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_jobs)")}
         if "notified" not in job_columns:
             conn.execute("ALTER TABLE workspace_jobs ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")
@@ -591,7 +608,119 @@ def _down_project_reports(conn):
     conn.execute("DROP TABLE project_reports")
 
 
-MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),)
+_LEGACY_IDLE_HOURS = 12  # 迁移时不读设置（init_db 的事务里），按默认值把旧消息分成进行中或已结束
+
+
+def _up_chat_sessions(conn):
+    """会话存档：消息按会话（chat_sessions）归档，窗口摘要按（会话, 项目）存（session_summaries）。
+
+    旧消息每个聊天归成一个会话：最后一条在 12 小时内的仍在进行，否则记为已结束（legacy），之后补摘要。
+    旧的整聊天摘要（conversation_summaries）只涉及一个项目或没有项目时搬进对应的项目通道，混了多个项目的
+    记为 '*'，不再带入。conversation_summaries 留着不动，撤回时清空。"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id     TEXT    NOT NULL,
+            started_at  TEXT    NOT NULL DEFAULT (datetime('now')),   -- UTC，同 conversations.created_at
+            last_at     TEXT    NOT NULL DEFAULT (datetime('now')),
+            ended_at    TEXT    NOT NULL DEFAULT '',
+            end_reason  TEXT    NOT NULL DEFAULT '',                  -- idle | clear | rebind | legacy
+            status      TEXT    NOT NULL DEFAULT 'open',              -- open | ended | summarized | failed
+            title       TEXT    NOT NULL DEFAULT '',
+            summary     TEXT    NOT NULL DEFAULT '',
+            projects    TEXT    NOT NULL DEFAULT '[]',
+            uses_files  INTEGER NOT NULL DEFAULT 0,
+            attempts    INTEGER NOT NULL DEFAULT 0
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_chat ON chat_sessions(chat_id, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_status ON chat_sessions(status, id)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS session_summaries (
+            session_id  INTEGER NOT NULL,
+            lane        TEXT    NOT NULL DEFAULT '',                  -- 项目名；'' = 不属于任何项目
+            summary     TEXT    NOT NULL,
+            upto_id     INTEGER NOT NULL,
+            projects    TEXT    NOT NULL DEFAULT '[]',
+            uses_files  INTEGER NOT NULL DEFAULT 0,
+            updated_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (session_id, lane)
+        )""")
+    legacy = conn.execute(
+        "SELECT chat_id, MIN(COALESCE(created_at, '')) AS first, MAX(COALESCE(created_at, '')) AS last,"
+        " MAX(COALESCE(created_at, '')) > datetime('now', ?) AS fresh"
+        " FROM conversations WHERE session_id IS NULL GROUP BY chat_id",
+        (f"-{_LEGACY_IDLE_HOURS} hours",)).fetchall()
+    for row in legacy:
+        first, last = row["first"] or "", row["last"] or ""
+        session_id = conn.execute(
+            "INSERT INTO chat_sessions(chat_id, started_at, last_at, ended_at, end_reason, status)"
+            " VALUES(?, COALESCE(NULLIF(?, ''), datetime('now')), COALESCE(NULLIF(?, ''), datetime('now')), ?, ?, ?)",
+            (row["chat_id"], first, last, "" if row["fresh"] else last, "" if row["fresh"] else "legacy",
+             "open" if row["fresh"] else "ended")).lastrowid
+        conn.execute("UPDATE conversations SET session_id=? WHERE chat_id=? AND session_id IS NULL",
+                     (session_id, row["chat_id"]))
+        saved = conn.execute("SELECT * FROM conversation_summaries WHERE chat_id=?", (row["chat_id"],)).fetchone()
+        if saved:
+            projects = _json.loads(saved["projects"] or "[]")
+            lane = projects[0] if len(projects) == 1 else ("" if not projects else "*")
+            conn.execute("INSERT OR REPLACE INTO session_summaries(session_id, lane, summary, upto_id, projects,"
+                         " uses_files) VALUES(?,?,?,?,?,?)",
+                         (session_id, lane, saved["summary"], saved["upto_id"], saved["projects"],
+                          saved["uses_files"]))
+
+
+def _down_chat_sessions(conn):
+    """撤回：旧版 /clear 是删除，所以用 /clear（和群换绑）结束的会话，消息照旧版语义删掉；其余消息留着、
+    去掉会话编号。整聊天摘要清空（旧版会按需重新整理），删掉两张新表。"""
+    conn.execute("DELETE FROM conversations WHERE session_id IN"
+                 " (SELECT id FROM chat_sessions WHERE end_reason IN ('clear', 'rebind'))")
+    conn.execute("UPDATE conversations SET session_id=NULL")
+    conn.execute("DELETE FROM conversation_summaries")
+    conn.execute("DROP TABLE IF EXISTS session_summaries")
+    conn.execute("DROP TABLE IF EXISTS chat_sessions")
+
+
+_BACKGROUND_KEY = "background"   # project_profile 的「项目背景」栏
+_BACKGROUND_SOURCE = "assumptions"
+
+
+def _up_project_background(conn):
+    """项目范围的预设并入项目档案「项目背景」：每条一行「标题：正文」（推测的加「（推测）」），
+    原预设停用；迁了哪些编号记在档案修改记录的 source_ref 里，撤回时据此恢复。"""
+    rows = conn.execute("SELECT id, scope_ref, title, body, confidence FROM assumptions"
+                        " WHERE active=1 AND scope='project' AND scope_ref<>'' ORDER BY scope_ref, id").fetchall()
+    by_project: dict[str, list] = {}
+    for row in rows:
+        by_project.setdefault(row["scope_ref"], []).append(row)
+    for project, items in by_project.items():
+        current = conn.execute("SELECT value FROM project_profiles WHERE project=? AND key=?",
+                               (project, _BACKGROUND_KEY)).fetchone()
+        lines = _json.loads(current["value"]) if current else []
+        for row in items:
+            body = " ".join(str(row["body"] or "").split())
+            title = " ".join(str(row["title"] or "").split())
+            line = title if not body or body == title else f"{title}：{body}"
+            lines.append(("（推测）" if row["confidence"] == "assumed" else "") + line)
+        ids = ",".join(str(row["id"]) for row in items)
+        set_profile_value(project, _BACKGROUND_KEY, list(dict.fromkeys(lines)), source=_BACKGROUND_SOURCE,
+                          source_ref=ids, conn=conn)
+        conn.execute(f"UPDATE assumptions SET active=0 WHERE id IN ({ids})")
+
+
+def _down_project_background(conn):
+    """撤回：恢复迁走的预设；「项目背景」里迁入后没人改过的，整栏删掉（改过的留着，旧版不读这一栏）。"""
+    for row in conn.execute("SELECT project, source_ref FROM project_profile_changes WHERE key=? AND source=?",
+                            (_BACKGROUND_KEY, _BACKGROUND_SOURCE)).fetchall():
+        ids = [int(i) for i in row["source_ref"].split(",") if i.strip().isdigit()]
+        if ids:
+            conn.execute(f"UPDATE assumptions SET active=1 WHERE id IN ({','.join('?' * len(ids))})", ids)
+        conn.execute("DELETE FROM project_profiles WHERE project=? AND key=? AND source=?",
+                     (row["project"], _BACKGROUND_KEY, _BACKGROUND_SOURCE))
+
+
+MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
+              ("chat_sessions", _up_chat_sessions, _down_chat_sessions),
+              ("project_background", _up_project_background, _down_project_background))
 
 
 def _migration_table(conn):
@@ -724,82 +853,303 @@ def claim_event(event_id: str) -> bool:
 
 # ── 对话历史 ───────────────────────────────────────────────
 
-def get_history(chat_id: str, limit: int) -> list[dict]:
+# 会话（chat_sessions）：同一个聊天里连续的一段对话。消息写入时归到进行中的会话；空闲超过
+# session_idle_hours，或 /clear、群换绑项目，会话结束。结束的会话存档，摘要由 sessions.py 在后台补。
+# 时间都按 UTC 存（同 conversations.created_at）。
+
+def _idle_modifier() -> str:
+    return f"-{float(SESSION_IDLE.get())} hours"
+
+
+def _open_session(conn, chat_id: str):
+    return conn.execute(
+        "SELECT id, last_at, last_at > datetime('now', ?) AS fresh FROM chat_sessions"
+        " WHERE chat_id=? AND status='open' ORDER BY id DESC LIMIT 1", (_idle_modifier(), chat_id)).fetchone()
+
+
+def _end_session(conn, session_id: int, reason: str, *, at: str | None = None) -> None:
+    conn.execute("UPDATE chat_sessions SET status='ended', end_reason=?, ended_at=COALESCE(?, datetime('now'))"
+                 " WHERE id=? AND status='open'", (reason, at, session_id))
+
+
+def _session_for_write(conn, chat_id: str) -> int:
+    row = _open_session(conn, chat_id)
+    if row and row["fresh"]:
+        conn.execute("UPDATE chat_sessions SET last_at=datetime('now') WHERE id=?", (row["id"],))
+        return row["id"]
+    if row:
+        _end_session(conn, row["id"], "idle", at=row["last_at"])
+    return conn.execute("INSERT INTO chat_sessions(chat_id) VALUES(?)", (chat_id,)).lastrowid
+
+
+def current_session(chat_id: str) -> int | None:
+    """进行中且没有空闲超时的会话；没有时返回 None（下一条消息会开新会话）。"""
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT role, content FROM conversations WHERE chat_id=? ORDER BY id DESC LIMIT ?",
-            (chat_id, limit),
-        ).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+        row = _open_session(conn, chat_id)
+    return row["id"] if row and row["fresh"] else None
 
 
 def add_message(chat_id: str, role: str, content: str, *, project: str = "",
                 uses_files: bool = False, trace: str = "", after_id: int | None = None) -> int | None:
-    """Append a message. With `after_id`, write only while that message still exists,
-    so a reply that arrives after /clear does not bring cleared material back."""
-    with get_conn() as conn:
-        if after_id is not None and not conn.execute(
-                "SELECT 1 FROM conversations WHERE id=? AND chat_id=?", (after_id, chat_id)).fetchone():
-            return None
+    """Append a message to the chat's current session (starting one when needed). With `after_id`, write into
+    that message's session and only while the session is still open, so a reply that arrives after /clear
+    does not land in the next session."""
+    with transaction(write=True) as conn:
+        if after_id is not None:
+            row = conn.execute(
+                "SELECT c.session_id FROM conversations c JOIN chat_sessions s ON s.id=c.session_id"
+                " WHERE c.id=? AND c.chat_id=? AND s.status='open'", (after_id, chat_id)).fetchone()
+            if not row:
+                return None
+            session_id = row["session_id"]
+            conn.execute("UPDATE chat_sessions SET last_at=datetime('now') WHERE id=?", (session_id,))
+        else:
+            session_id = _session_for_write(conn, chat_id)
         cur = conn.execute(
             # created_at in UTC: the deployed table defaults to CURRENT_TIMESTAMP; agent._sent_at reads UTC.
-            "INSERT INTO conversations(chat_id, role, content, project, uses_files, trace, created_at)"
-            " VALUES(?,?,?,?,?,?,datetime('now'))",
-            (chat_id, role, content, project or "", int(bool(uses_files)), trace or ""),
+            "INSERT INTO conversations(chat_id, role, content, project, uses_files, trace, session_id, created_at)"
+            " VALUES(?,?,?,?,?,?,?,datetime('now'))",
+            (chat_id, role, content, project or "", int(bool(uses_files)), trace or "", session_id),
         )
         return cur.lastrowid
 
 
-def get_history_rows(chat_id: str, limit: int) -> list[dict]:
+_ROW = "id, session_id, role, content, project, uses_files, trace, created_at"
+
+
+def session_rows(session_id: int, *, limit: int | None = None) -> list[dict]:
+    """一个会话的消息，按时间顺序；limit 取最后几条。"""
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, role, content, project, uses_files, trace, created_at FROM conversations"
-            " WHERE chat_id=? ORDER BY id DESC LIMIT ?", (chat_id, limit),
-        ).fetchall()
+        rows = conn.execute(f"SELECT {_ROW} FROM conversations WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                            (session_id, -1 if limit is None else limit)).fetchall()
     return [dict(r) for r in reversed(rows)]
 
 
-def get_messages_between(chat_id: str, after_id: int, before_id: int) -> list[dict]:
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, role, content, project, uses_files FROM conversations"
-            " WHERE chat_id=? AND id>? AND id<? ORDER BY id", (chat_id, after_id, before_id),
-        ).fetchall()
-    return [dict(r) for r in rows]
+def get_history_rows(chat_id: str, limit: int) -> list[dict]:
+    """聊天当前会话的最后 `limit` 条消息；没有进行中的会话时为空。"""
+    session = current_session(chat_id)
+    return session_rows(session, limit=limit) if session else []
 
 
-def get_conversation_summary(chat_id: str) -> dict | None:
+def get_session(session_id: int, chat_id: str | None = None) -> dict | None:
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM conversation_summaries WHERE chat_id=?", (chat_id,)).fetchone()
+        row = conn.execute(
+            "SELECT s.*, (SELECT COUNT(*) FROM conversations c WHERE c.session_id=s.id) AS messages,"
+            " s.status='open' AND s.last_at > datetime('now', ?) AS active"
+            " FROM chat_sessions s WHERE s.id=? AND (? IS NULL OR s.chat_id=?)",
+            (_idle_modifier(), session_id, chat_id, chat_id)).fetchone()
     return dict(row) if row else None
 
 
-def save_conversation_summary(chat_id: str, summary: str, upto_id: int, projects: list[str],
-                              uses_files: bool, expected_upto: int | None) -> bool:
-    """Compare-and-swap on the summarized range; /clear in between wins."""
+def list_sessions(chat_id: str, *, limit: int = 10, date_from: str = "", date_to: str = "",
+                  ids: list[int] | None = None) -> list[dict]:
+    """聊天的会话，新的在前；date_from / date_to 按开始时间（UTC 日期）过滤，ids 只取这些会话。"""
+    where, args = ["s.chat_id=?"], [_idle_modifier(), chat_id]
+    if date_from:
+        where.append("s.last_at >= ?")
+        args.append(date_from)
+    if date_to:
+        where.append("s.started_at < date(?, '+1 day')")
+        args.append(date_to)
+    if ids is not None:
+        where.append(f"s.id IN ({','.join('?' * len(ids)) or 'NULL'})")
+        args += ids
     with get_conn() as conn:
-        if not conn.execute("SELECT 1 FROM conversations WHERE id=? AND chat_id=?", (upto_id, chat_id)).fetchone():
+        rows = conn.execute(
+            "SELECT s.*, (SELECT COUNT(*) FROM conversations c WHERE c.session_id=s.id) AS messages,"
+            " (SELECT content FROM conversations c WHERE c.session_id=s.id AND c.role='user' ORDER BY c.id LIMIT 1)"
+            " AS opening, s.status='open' AND s.last_at > datetime('now', ?) AS active"
+            f" FROM chat_sessions s WHERE {' AND '.join(where)} ORDER BY s.id DESC LIMIT ?",
+            (*args, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def previous_session(chat_id: str, before_id: int) -> dict | None:
+    """当前会话之前的那一次会话。"""
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM chat_sessions WHERE chat_id=? AND id<? ORDER BY id DESC LIMIT 1",
+                           (chat_id, before_id)).fetchone()
+    return dict(row) if row else None
+
+
+def search_messages(chat_id: str, words: list[str], *, date_from: str = "", date_to: str = "",
+                    limit: int = 200) -> list[dict]:
+    """聊天里同时含全部关键词的消息（不分大小写的子串匹配），新的在前。"""
+    where, args = ["chat_id=?", "session_id IS NOT NULL"], [chat_id]
+    for word in words:
+        where.append("instr(lower(content), lower(?)) > 0")
+        args.append(word)
+    if date_from:
+        where.append("created_at >= ?")
+        args.append(date_from)
+    if date_to:
+        where.append("created_at < date(?, '+1 day')")
+        args.append(date_to)
+    with get_conn() as conn:
+        rows = conn.execute(f"SELECT {_ROW} FROM conversations WHERE {' AND '.join(where)}"
+                            " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def search_session_summaries(chat_id: str, words: list[str]) -> list[int]:
+    where, args = ["chat_id=?"], [chat_id]
+    for word in words:
+        where.append("instr(lower(title || ' ' || summary), lower(?)) > 0")
+        args.append(word)
+    with get_conn() as conn:
+        return [r[0] for r in conn.execute(
+            f"SELECT id FROM chat_sessions WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT 50", args)]
+
+
+def end_session(chat_id: str, reason: str = "clear") -> int | None:
+    """结束聊天的当前会话（/clear、群换绑项目），并清掉跟它走的临时状态：文件选择、后台文件任务、
+    未领取的“继续查”。消息留在存档里（/history），真正删除用 delete_sessions。返回结束的会话编号。"""
+    with transaction(write=True) as conn:
+        row = _open_session(conn, chat_id)
+        if row:
+            _end_session(conn, row["id"], reason if row["fresh"] else "idle", at=None if row["fresh"] else row["last_at"])
+        _drop_chat_state(conn, chat_id)
+    return row["id"] if row else None
+
+
+def _drop_chat_state(conn, chat_id: str) -> None:
+    conn.execute("DELETE FROM workspace_selections WHERE chat_id=?", (chat_id,))
+    conn.execute("DELETE FROM workspace_jobs WHERE chat_id=?", (chat_id,))
+    conn.execute("UPDATE agent_continuations SET status='expired', messages='[]', context='{}'"
+                 " WHERE chat_id=? AND status IN ('pending','running')", (chat_id,))
+
+
+def delete_sessions(chat_id: str, session_ids: list[int] | None = None, *, conn=None) -> int:
+    """删除会话和其中的消息、窗口摘要；session_ids=None 删除这个聊天的全部会话。删到进行中的会话时，
+    同 /clear 一样清掉临时状态。返回删除的会话数。"""
+    with nullcontext(conn) if conn is not None else transaction(write=True) as conn:
+        if session_ids is None:
+            ids = [r[0] for r in conn.execute("SELECT id FROM chat_sessions WHERE chat_id=?", (chat_id,))]
+        else:
+            ids = [r[0] for r in conn.execute(
+                f"SELECT id FROM chat_sessions WHERE chat_id=? AND id IN ({','.join('?' * len(session_ids)) or 'NULL'})",
+                (chat_id, *session_ids))]
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        had_open = conn.execute(f"SELECT 1 FROM chat_sessions WHERE id IN ({marks}) AND status='open'", ids).fetchone()
+        conn.execute(f"DELETE FROM conversations WHERE session_id IN ({marks})", ids)
+        conn.execute(f"DELETE FROM session_summaries WHERE session_id IN ({marks})", ids)
+        conn.execute(f"DELETE FROM chat_sessions WHERE id IN ({marks})", ids)
+        if session_ids is None:
+            conn.execute("DELETE FROM conversations WHERE chat_id=?", (chat_id,))  # 迁移前遗留、没有会话编号的
+        if had_open:
+            _drop_chat_state(conn, chat_id)
+        return len(ids)
+
+
+def end_idle_sessions() -> int:
+    """把空闲超时还标着进行中的会话记为结束（结束时间取最后一条消息的时间），好让后台补摘要。"""
+    with transaction(write=True) as conn:
+        return conn.execute(
+            "UPDATE chat_sessions SET status='ended', end_reason='idle', ended_at=last_at"
+            " WHERE status='open' AND last_at <= datetime('now', ?)", (_idle_modifier(),)).rowcount
+
+
+def sessions_to_summarize(limit: int = 5) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM chat_sessions WHERE status='ended' AND attempts < 3"
+                            " ORDER BY id LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_session_summary(session_id: int, *, title: str, summary: str, projects: list[str],
+                         uses_files: bool) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE chat_sessions SET status='summarized', title=?, summary=?, projects=?, uses_files=?"
+                     " WHERE id=? AND status='ended'",
+                     (title, summary, _json.dumps(sorted(set(projects)), ensure_ascii=False), int(uses_files),
+                      session_id))
+
+
+def summary_failed(session_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE chat_sessions SET attempts=attempts+1,"
+                     " status=CASE WHEN attempts+1 >= 3 THEN 'failed' ELSE status END"
+                     " WHERE id=? AND status='ended'", (session_id,))
+
+
+def get_window_summary(session_id: int, lane: str) -> dict | None:
+    """会话内某个项目通道（lane，'' = 不属于项目）滑出历史窗口的那部分对话的摘要。"""
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM session_summaries WHERE session_id=? AND lane=?",
+                           (session_id, lane)).fetchone()
+    return dict(row) if row else None
+
+
+def save_window_summary(session_id: int, lane: str, summary: str, upto_id: int, projects: list[str],
+                        uses_files: bool, expected_upto: int | None) -> bool:
+    """Compare-and-swap on the summarized range; a session that ended in between (/clear) wins."""
+    with transaction(write=True) as conn:
+        if not conn.execute("SELECT 1 FROM conversations c JOIN chat_sessions s ON s.id=c.session_id"
+                            " WHERE c.id=? AND s.id=? AND s.status='open'", (upto_id, session_id)).fetchone():
             return False
-        current = conn.execute("SELECT upto_id FROM conversation_summaries WHERE chat_id=?", (chat_id,)).fetchone()
+        current = conn.execute("SELECT upto_id FROM session_summaries WHERE session_id=? AND lane=?",
+                               (session_id, lane)).fetchone()
         if (current["upto_id"] if current else None) != expected_upto:
             return False
         conn.execute(
-            "INSERT INTO conversation_summaries(chat_id, summary, upto_id, projects, uses_files) VALUES(?,?,?,?,?)"
-            " ON CONFLICT(chat_id) DO UPDATE SET summary=excluded.summary, upto_id=excluded.upto_id,"
-            " projects=excluded.projects, uses_files=excluded.uses_files, updated_at=datetime('now','localtime')",
-            (chat_id, summary, upto_id, _json.dumps(sorted(set(projects)), ensure_ascii=False), int(uses_files)),
-        )
+            "INSERT INTO session_summaries(session_id, lane, summary, upto_id, projects, uses_files)"
+            " VALUES(?,?,?,?,?,?) ON CONFLICT(session_id, lane) DO UPDATE SET summary=excluded.summary,"
+            " upto_id=excluded.upto_id, projects=excluded.projects, uses_files=excluded.uses_files,"
+            " updated_at=datetime('now','localtime')",
+            (session_id, lane, summary, upto_id, _json.dumps(sorted(set(projects)), ensure_ascii=False),
+             int(uses_files)))
         return True
 
 
-def clear_history(chat_id: str):
+# ── 个人记忆（memories）──────────────────────────────────────────
+
+def list_memories(open_id: str, *, projects: list[str] | None = None, types: tuple[str, ...] | None = None,
+                  status: str = "active") -> list[dict]:
+    """本人的记忆，最近用过、最近改过的在前。projects 给出时只取跨项目的和这些项目的。"""
+    where, args = ["open_id=?", "status=?"], [open_id, status]
+    if projects is not None:
+        where.append(f"project IN ({','.join('?' * (len(projects) + 1))})")
+        args += ["", *projects]
+    if types:
+        where.append(f"type IN ({','.join('?' * len(types))})")
+        args += list(types)
     with get_conn() as conn:
-        conn.execute("DELETE FROM conversations WHERE chat_id=?", (chat_id,))
-        conn.execute("DELETE FROM conversation_summaries WHERE chat_id=?", (chat_id,))
-        conn.execute("DELETE FROM workspace_selections WHERE chat_id=?", (chat_id,))
-        conn.execute("DELETE FROM workspace_jobs WHERE chat_id=?", (chat_id,))
-        conn.execute("UPDATE agent_continuations SET status='expired', messages='[]', context='{}'"
-                     " WHERE chat_id=? AND status IN ('pending','running')", (chat_id,))
+        rows = conn.execute(f"SELECT * FROM memories WHERE {' AND '.join(where)}"
+                            " ORDER BY max(last_used_at, updated_at) DESC, id DESC", args).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_memory(memory_id: int, open_id: str, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM memories WHERE id=? AND open_id=?", (memory_id, open_id)).fetchone()
+    return dict(row) if row else None
+
+
+def add_memory(open_id: str, *, project: str, type_: str, content: str, reason: str, source: str,
+               conn) -> int:
+    return conn.execute("INSERT INTO memories(open_id, project, type, content, reason, source) VALUES(?,?,?,?,?,?)",
+                        (open_id, project, type_, content, reason, source)).lastrowid
+
+
+def retire_memories(open_id: str, ids: list[int] | None, status: str, *, superseded_by: int | None = None,
+                    conn) -> int:
+    """把记忆标为 deleted 或 superseded（不物理删除）；ids=None 表示本人全部在用的记忆。"""
+    where, args = ["open_id=?", "status='active'"], [open_id]
+    if ids is not None:
+        where.append(f"id IN ({','.join('?' * len(ids)) or 'NULL'})")
+        args += ids
+    return conn.execute(f"UPDATE memories SET status=?, superseded_by=?, updated_at=datetime('now','localtime')"
+                        f" WHERE {' AND '.join(where)}", (status, superseded_by, *args)).rowcount
+
+
+def touch_memories(ids: list[int]) -> None:
+    if not ids:
+        return
+    with get_conn() as conn:
+        conn.execute(f"UPDATE memories SET last_used_at=datetime('now','localtime'), use_count=use_count+1"
+                     f" WHERE id IN ({','.join('?' * len(ids))})", ids)
 
 
 def save_agent_continuation(*, id: str, chat_id: str, chat_type: str, open_id: str, project: str | None,
@@ -808,7 +1158,8 @@ def save_agent_continuation(*, id: str, chat_id: str, chat_type: str, open_id: s
         result = conn.execute(
             "INSERT INTO agent_continuations(id,chat_id,chat_type,open_id,project,messages,context,attempt)"
             " SELECT ?,?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS"
-            " (SELECT 1 FROM conversations WHERE id=? AND chat_id=?)",
+            " (SELECT 1 FROM conversations c JOIN chat_sessions s ON s.id=c.session_id"
+            "  WHERE c.id=? AND c.chat_id=? AND s.status='open')",
             (id, chat_id, chat_type, open_id, project, _json.dumps(messages, ensure_ascii=False),
              _json.dumps(context, ensure_ascii=False), attempt, after_id, after_id, chat_id),
         )
@@ -932,12 +1283,13 @@ def private_chat(open_id: str, *, conn=None) -> str:
     return row["chat_id"] if row else ""
 
 
-def get_chat_ids_for_user(open_id: str) -> list[str]:
+def get_chat_ids_for_user(open_id: str, *, chat_types: tuple[str, ...] | None = None) -> list[str]:
+    """本人发过消息的聊天；chat_types 只取这几种（'p2p'、'group'，旧行为 ''）。"""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT chat_id FROM user_chat_ids WHERE open_id=?", (open_id,)
+            "SELECT chat_id, chat_type FROM user_chat_ids WHERE open_id=?", (open_id,)
         ).fetchall()
-    return [r["chat_id"] for r in rows]
+    return [r["chat_id"] for r in rows if chat_types is None or r["chat_type"] in chat_types]
 
 
 # ── facts 核心 CRUD ────────────────────────────────────────
@@ -1465,19 +1817,13 @@ def query_facts(project: str | None = None, *, ids: list[int] | None = None, typ
 
 
 def get_assumptions_context(project: str | None = None) -> dict:
-    """Layer 0/1 background knowledge, still injected every turn."""
+    """部门和全局预设，每轮都注入。项目范围的背景在项目档案「项目背景」栏（project_background 迁移）。"""
     with get_conn() as conn:
         dept = conn.execute(
             "SELECT title, body, confidence FROM assumptions WHERE active=1 AND scope IN ('dept','global')"
             " ORDER BY CASE confidence WHEN 'universal' THEN 0 WHEN 'common' THEN 1 ELSE 2 END, id").fetchall()
-        proj = conn.execute(
-            "SELECT title, body, confidence FROM assumptions WHERE active=1 AND scope='project' AND scope_ref=?"
-            " ORDER BY id", (project,)).fetchall() if project else []
-
-    def fmt(rows):
-        return "\n".join(f"[{_CONFIDENCE_LABEL.get(r['confidence'], r['confidence'])}] {r['title']}：{r['body']}"
-                         for r in rows)
-    return {"dept_assumptions": fmt(dept), "project_assumptions": fmt(proj)}
+    return {"dept_assumptions": "\n".join(
+        f"[{_CONFIDENCE_LABEL.get(r['confidence'], r['confidence'])}] {r['title']}：{r['body']}" for r in dept)}
 
 
 def get_context_overview(project: str | None = None, dimensions: tuple[str, ...] | None = None) -> str:
@@ -1524,7 +1870,7 @@ def get_full_context(project: str | None = None) -> dict:
     """返回结构化上下文供 AI 使用。
     project=None 时返回全量（跨项目），适合管理员无项目绑定场景。
     Layer 0: 部门预设假设（总是注入）
-    Layer 1: 项目级假设（project=None 时跳过）
+    Layer 1: 项目背景在项目档案（project_profile「项目背景」栏），不在这里
     Layer 2+: facts 按维度分组
     """
     _PRIO = {"high": "高", "medium": "中", "low": "低"}
@@ -1542,16 +1888,6 @@ def get_full_context(project: str | None = None) -> dict:
             " WHERE active=1 AND scope IN ('dept','global')"
             " ORDER BY CASE confidence WHEN 'universal' THEN 0 WHEN 'common' THEN 1 ELSE 2 END, id"
         ).fetchall()
-
-        # Layer 1: 项目专属假设（全量模式跳过）
-        if not cross_project:
-            proj_rows = conn.execute(
-                "SELECT title, body, confidence FROM assumptions"
-                " WHERE active=1 AND scope='project' AND scope_ref=?"
-                " ORDER BY id", (project,)
-            ).fetchall()
-        else:
-            proj_rows = []
 
         # Layer 2: 风险（dimension=risk）
         if not cross_project:
@@ -1666,7 +2002,6 @@ def get_full_context(project: str | None = None) -> dict:
 
     return {
         "dept_assumptions":    fmt_assumption(dept_rows),
-        "project_assumptions": fmt_assumption(proj_rows),
         "risks":               fmt_risks(risk_rows),
         "schedule":            fmt_schedule(schedule_rows),
         "decisions":           fmt_generic(decision_rows),

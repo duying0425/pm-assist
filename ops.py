@@ -7,7 +7,7 @@
 查询操作都带显式的检索范围（`resolve_scope`）：当前项目、指定项目或我的全部项目；
 结果写明查了哪些项目（projects）、本人还有哪些项目没查（not_searched）。
 
-操作按模块登记：ops_ledger.py（待办、事项）。见 docs/架构/操作层.md。
+操作按模块登记：ops_ledger.py（待办、事项）、handover.py（交接）、sessions.py（会话存档）、memory.py（个人记忆、我的档案）。见 docs/架构/操作层.md。
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from typing import Any, Callable
 import access
 import db
 
-_MODULES = ("ops_ledger", "handover")
+_MODULES = ("ops_ledger", "handover", "sessions", "memory")
 
 
 class OpError(Exception):
@@ -256,7 +256,7 @@ def coerce(value, schema, name):
     if kind == "integer":
         if isinstance(value, bool):
             raise OpError("invalid_argument", f"参数 {name} 应为整数。")
-        if isinstance(value, str) and re.fullmatch(r"\s*#?[TtFf]?\d{1,18}\s*", value):
+        if isinstance(value, str) and re.fullmatch(r"\s*#?[TtFfSsRr]?\d{1,18}\s*", value):
             value = int(re.sub(r"\D", "", value))
         if not isinstance(value, int):
             raise OpError("invalid_argument", f"参数 {name} 应为整数，收到 {value!r}。")

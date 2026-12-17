@@ -136,7 +136,7 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
         turn = {"say": "q", "answer": "a", "calls": [], "meta": {"internal_fields": ["query_todos"]},
                 "rounds": 0, "tokens": 0, "seconds": 0, "cards": [], "writes": [0, 0], "pending": []}
         with patch.object(run, "run_turn", AsyncMock(return_value=turn)), \
-             patch.object(run.db, "clear_history"), patch.object(run.db, "clear_pending_clarify"), \
+             patch.object(run.db, "delete_sessions"), patch.object(run.db, "clear_pending_clarify"), \
              patch.object(run, "judge", AsyncMock(return_value={"pass": True, "reason": "ok"})):
             result = await run.run_case({"id": "x", "version": "v1.8.2", "turns": [{"say": "q", "expect": {}}]},
                                         1, [])
@@ -161,7 +161,7 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
              patch.object(run, "seed"), patch.object(run.main.ai_client, "_model", return_value="m"), \
              patch.object(run, "judge", AsyncMock(return_value={"pass": True, "reason": "ok"})), \
              patch.object(run.Path, "read_text", return_value=json.dumps(spec, ensure_ascii=False)), \
-             patch.object(run.db, "clear_history"), patch.object(run.db, "clear_pending_clarify"):
+             patch.object(run.db, "delete_sessions"), patch.object(run.db, "clear_pending_clarify"):
             code = await run.main_async(Namespace(case=["leak"], version="v1.8.2", repeat=3, out=out))
         self.assertEqual(1, code)
         self.assertIn("有 1 处", next(out.glob("*/summary.md")).read_text(encoding="utf-8"))

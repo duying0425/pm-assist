@@ -182,7 +182,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.script_partial()
         await self.first_turn()
         _, jobs = await self.click()
-        db.clear_history(self.chat)
+        db.end_session(self.chat)
         await jobs()
         self.assertEqual("expired", self.rows()[0]["status"])
         self.assertEqual(2, self.model.await_count)

@@ -33,7 +33,7 @@ class MigrationTests(unittest.TestCase):
                          " VALUES('morning_status','system','AI早报状态','旧状态','active','719','ai')")
             kept = db.add_fact("risk", "真正的风险", "", project="719", conn=conn)
             legacy_id = conn.execute("SELECT id FROM facts WHERE type='report'").fetchone()[0]
-            self.assertEqual(["project_reports"], db.apply_migrations(conn))
+            self.assertEqual([m[0] for m in db.MIGRATIONS], db.apply_migrations(conn))   # 撤回会连带后面的迁移
         self.assertEqual([kept], [f["id"] for f in db.list_facts(status=None, project="719")])
         review = reports.latest("719", reports.REVIEW)
         self.assertEqual(("旧报告", "legacy", "2026-12-01", legacy_id),

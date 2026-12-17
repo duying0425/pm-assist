@@ -28,6 +28,7 @@ import feishu
 import handover
 import intake
 import ledger
+import memory
 import onboarding
 import ops
 import people
@@ -337,6 +338,8 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(candidates.collect_and_push, "interval", minutes=10, id="candidates",
                        max_instances=1, coalesce=True)
     _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
+    _scheduler.add_job(ai_client.summarize_sessions, "interval", minutes=30, id="session_summaries",
+                       max_instances=1, coalesce=True)
     _scheduler.add_job(_scan_sources, "cron", hour=6, minute=30, id="source_scan")
     # 温故知新 2b：确认后的资料吸收逐个执行；确认卡在免打扰时段过后补发
     absorb.recover()
@@ -879,12 +882,12 @@ async def _handle_bot_menu(event: dict):
 
         if event_key == "clear_chat":
             # 菜单事件无 chat_id，需通过 open_id 反查用户曾发过消息的所有 chat_id
-            all_chat_ids = db.get_chat_ids_for_user(open_id)
+            # 只结束本人的私聊会话：群里的会话大家共用，不能被一个人的菜单结束
+            all_chat_ids = db.get_chat_ids_for_user(open_id, chat_types=("p2p", ""))
             all_chat_ids.append(open_id)  # 兼容旧存量 / P2P
-            for cid in all_chat_ids:
-                db.clear_history(cid)
-                db.clear_pending_clarify(cid)
-            await send("对话历史已清除。")
+            for cid in dict.fromkeys(all_chat_ids):
+                _clear_chat(cid)
+            await send(_CLEARED)
             return
 
         # 项目类菜单：未绑定的非管理员不查任何项目（否则 None 会变成全部项目）
@@ -1019,24 +1022,9 @@ def _get_or_init_user(open_id: str, name: str) -> dict:
             "project": "", "status": "unknown"}
 
 
-def _sender_info(user: dict) -> str:
-    """生成注入 AI 的说话人描述文字。"""
-    role = user.get("role", "unknown")
-    name = user.get("name", "未知用户")
-    project = user.get("project", "")
-    joined = access.projects_of(user)
-    if len(joined) > 1:
-        proj_tag = f"（{'、'.join(joined)}项目，默认 {project}）"
-    else:
-        proj_tag = f"（{project}项目）" if project else ""
-    if role == "super_admin":
-        label = f"{project}项目" if project else "未绑定项目"
-        return f"项目经理PM-{name}（{label}，也是系统管理员，管理操作用 /admin 命令或 Web 后台）"
-    if role == "pm":
-        return f"项目经理PM-{name}{proj_tag}"
-    if role == "member":
-        return f"项目成员-{name}{proj_tag}"
-    return f"{name}（未注册用户）"
+def _sender_info(user: dict, project: str | None = None, chat_type: str = "p2p") -> str:
+    """注入 AI 的说话人描述（memory.sender_line：身份一行，私聊再加「我的档案」里的别名、职务和上级）。"""
+    return memory.sender_line(user, project, chat_type)
 
 
 _CONFIRM_SAVE_TEXTS = {
@@ -1430,7 +1418,7 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
                       question_id: int | None, *, continuation: dict | None = None):
     """One user message → one agent loop → reply, history, confirmation and clarify cards."""
     user_role = user.get("role", "member")
-    history, summary = ([], "") if continuation else agent.history_messages(chat_id, user, _history_limit())
+    history, summary = ([], "") if continuation else agent.history_messages(chat_id, user, _history_limit(), project)
 
     # 先发"思考中"卡片占位，拿到 message_id 以便后续原地更新进度和答复
     msg_id = ""
@@ -1447,7 +1435,7 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
         async with _thinking_updater(msg_id) as progress:
             result = await asyncio.wait_for(ai_client.converse(
                 history=history, user=user, role=user_role, chat_id=chat_id, chat_type=chat_type,
-                project=project, sender_info=_sender_info(user), summary=summary, progress=progress,
+                project=project, sender_info=_sender_info(user, project, chat_type), summary=summary, progress=progress,
                 budget=budget, continuation=continuation, question_id=question_id, ai_text=ai_text), budget.seconds + 30)
         reply = result.text
     except agent.ContinuationUnavailable as exc:
@@ -1468,6 +1456,8 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
         suggestions = [item for item in (_extract_suggestions(clean_reply) or [])
                        if isinstance(item, dict) and "meeting_item_id" not in item]
     clean_reply = _strip_suggestions(clean_reply)
+    if result and result.memory_notes:
+        clean_reply = clean_reply.rstrip() + "\n\n" + "\n".join(result.memory_notes)
     suggestion_project = (result.proposal_project if result and result.proposals else None) or project
     staff = user_role in ("pm", "super_admin")
 
@@ -1511,7 +1501,7 @@ async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | N
         log.info("onboarding answered card sent chat_id=%s questions=%d", chat_id, len(result.answered))
 
     if result:
-        asyncio.create_task(ai_client.compact_history(chat_id, _history_limit()))
+        asyncio.create_task(ai_client.compact_history(chat_id, _history_limit(), project))
 
 
 async def _deliver_chat_reply(chat_id: str, msg_id: str, text: str, private: bool = False):
@@ -2262,6 +2252,8 @@ def _handle_admin_assumption(args: list[str]) -> str:
         if "/" in scope_token:
             scope_token, scope_ref = scope_token.split("/", 1)
         scope      = scope_token if scope_token in ("dept","project","client","global") else "dept"
+        if scope == "project":
+            return project_profile.BACKGROUND_MOVED
         confidence = args[2] if args[2] in ("universal","common","assumed") else "common"
         rest = " ".join(args[3:])
         if not rest.strip():
@@ -2287,6 +2279,11 @@ def _handle_admin_assumption(args: list[str]) -> str:
         allowed = {"title", "body", "scope", "scope_ref", "confidence"}
         if field not in allowed:
             return f"可更新字段：{', '.join(sorted(allowed))}"
+        row = db.get_assumption(aid)
+        if not row:
+            return f"找不到 #{aid}"
+        if row["scope"] == "project" or (field == "scope" and value == "project"):
+            return project_profile.BACKGROUND_MOVED
         db.update_assumption(aid, **{field: value})
         return f"✓ 已更新 #{aid}.{field}"
 
@@ -2490,8 +2487,9 @@ def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: st
         if not chat_id:
             return "无法获取当前群聊 ID，请在群聊中使用此命令"
         db.set_chat_binding(chat_id, proj_name)
-        db.clear_history(chat_id)
-        return f"✓ 当前群聊已绑定到项目「{proj_name}」\n已自动清除本群对话历史，避免旧项目上下文干扰。"
+        db.end_session(chat_id, "rebind")
+        db.clear_pending_clarify(chat_id)
+        return f"✓ 当前群聊已绑定到项目「{proj_name}」\n本群的当前会话已结束，新对话不再带入旧项目的上下文。"
 
     if sub == "unbind":
         if not chat_id:
@@ -2651,7 +2649,7 @@ _ADMIN_ASSUMPTION_HELP = (
     "- `/admin assumption list [dept|project|client|global]` 列出预设假设\n"
     "- `/admin assumption show [ID]` 查看详情\n"
     "- `/admin assumption add [范围] [置信度] [标题] [| 正文]` 新增预设。"
-    "范围可用 `dept|project|client|global`，可用 `project/项目名` 指定范围参考。"
+    "范围可用 `dept|client|global`（项目背景写在项目档案的「项目背景」栏）。"
     "置信度可用 `universal|common|assumed`\n"
     "- `/admin assumption update [ID] [字段] [值]` 更新 `title|body|scope|scope_ref|confidence`\n"
     "- `/admin assumption archive [ID]` 归档预设\n"
@@ -2744,17 +2742,97 @@ async def _cmd_project(inv: commands.Invocation):
 
 
 def _clear_chat(chat_id: str):
-    db.clear_history(chat_id)
+    db.end_session(chat_id, "clear")
     db.clear_pending_clarify(chat_id)
 
 
-@commands.command("clear", level=commands.ACTIVE, takes_args=False, summary="清除当前会话历史",
-                  help="**会话**\n\n"
-                       "- 私聊可直接发消息与 AI 对话\n"
-                       "- `/clear` 清除当前会话历史、待确认项和后台文件任务（待审建议不受影响，仍在收件箱 `/inbox` 里）")
+_CLEARED = "当前会话已结束，接下来的对话从头开始。之前的会话存档在 /history，需要删除时发 /history delete。"
+_SESSION_HELP = ("**会话**\n\n"
+                 "- 私聊可直接发消息与 AI 对话；同一个聊天连续的对话是一个会话，空闲 12 小时（可在后台调整）自动结束\n"
+                 "- `/clear` 结束当前会话，清掉待确认项和后台文件任务；消息留在存档里（待审建议不受影响，仍在 `/inbox`）\n"
+                 "- `/history [YYYY-MM-DD] [YYYY-MM-DD]` 列出本聊天的会话存档，可按日期范围\n"
+                 "- `/history search 关键词` 在存档里搜\n"
+                 "- `/history show S12` 看一个会话的原文\n"
+                 "- `/history delete S12` 删除一个会话；`/history delete all 确认` 删除本聊天全部存档（不能恢复；群里限本群 PM 和管理员）")
+
+
+@commands.command("clear", level=commands.ACTIVE, takes_args=False, summary="结束当前会话", help=_SESSION_HELP)
 async def _cmd_clear(inv: commands.Invocation):
     await asyncio.to_thread(_clear_chat, inv.chat_id)
-    return "对话历史已清除。"
+    return _CLEARED
+
+
+@commands.command("history", level=commands.ACTIVE, summary="会话存档：查看、搜索、删除", help=_SESSION_HELP,
+                  subcommands=("search", "show", "delete"), free_text=True, uses_project=True)
+async def _cmd_history(inv: commands.Invocation):
+    return await asyncio.to_thread(_handle_history, inv.args, _inv_principal(inv))
+
+
+def _handle_history(args: list[str], principal: ops.Principal) -> str:
+    sub = args[0].lower() if args else ""
+    try:
+        if sub == "search":
+            if len(args) < 2:
+                return "用法：/history search 关键词"
+            return _format_sessions(ops.call("conversation.search", {"keyword": " ".join(args[1:])}, principal),
+                                    f"含「{' '.join(args[1:])}」的会话")
+        if sub == "show":
+            if len(args) < 2:
+                return "用法：/history show S12"
+            return _format_session(ops.call("conversation.read", {"id": args[1], "limit": 60}, principal))
+        if sub == "delete":
+            if len(args) < 2:
+                return "用法：/history delete S12，或 /history delete all 确认"
+            if args[1].lower() == "all" and (len(args) < 3 or args[2] != "确认"):
+                return "这会删除本聊天的全部会话存档，不能恢复。确定的话发：/history delete all 确认"
+            result = ops.call("conversation.delete", {"id": args[1]}, principal)
+            return f"已删除 {result['deleted']} 个会话的存档。" if result["ref"] == "all" else f"已删除会话 {result['ref']}。"
+        dates = [a for a in args if re.fullmatch(r"\d{4}-\d{2}-\d{2}", a)]
+        if len(dates) != len(args):
+            return "用法：/history [开始日期] [结束日期]，日期写 YYYY-MM-DD。发 /history help 查看全部用法。"
+        query = {"limit": 20, "date_from": dates[0] if dates else "", "date_to": dates[1] if len(dates) > 1 else ""}
+        return _format_sessions(ops.call("conversation.list", query, principal), "本聊天的会话存档")
+    except ops.OpError as exc:
+        return exc.message
+
+
+@commands.command("memory", level=commands.ACTIVE, summary="个人记忆：查看、删除", help=memory.MEMORY_HELP,
+                  subcommands=("delete",), free_text=True, uses_project=True)
+async def _cmd_memory(inv: commands.Invocation):
+    return await asyncio.to_thread(memory.command, inv.args, _inv_principal(inv))
+
+
+@commands.command("me", level=commands.ACTIVE, takes_args=False, summary="我的档案", help=memory.MEMORY_HELP,
+                  uses_project=True)
+async def _cmd_me(inv: commands.Invocation):
+    return await asyncio.to_thread(memory.me_command, _inv_principal(inv))
+
+
+def _format_sessions(result: dict, heading: str) -> str:
+    if not result["items"]:
+        return f"{heading}：没有找到。"
+    lines = [f"**{heading}**（共 {result['total']} 个）"]
+    for item in result["items"]:
+        when = item["started"][:16] + ("，进行中" if item["status"] == "进行中" else "")
+        lines.append(f"- {item['ref']}｜{when}｜{item.get('title') or '（无标题）'}｜{item['messages']} 条")
+        for hit in item.get("hits", []):
+            lines.append(f"  - {hit['sent'][5:]} {'我' if hit['role'] == 'user' else 'AI'}：{hit['text']}")
+    lines.append("看原文：/history show S编号")
+    return "\n".join(lines)
+
+
+def _format_session(result: dict) -> str:
+    head = f"**会话 {result['ref']}**（{result['started']} 至 {result['ended']}，{result['status']}）"
+    lines = [head]
+    if result.get("summary"):
+        lines.append(f"摘要：{result['summary']}")
+    for item in result["items"]:
+        lines.append(f"\n**{'我' if item['role'] == 'user' else 'AI'}** {item['sent'][5:]}\n{item['text']}")
+    if result.get("hidden"):
+        lines.append(f"\n另有 {result['hidden']} 条涉及你现在无权访问的项目，未显示。")
+    if result.get("next_offset"):
+        lines.append(f"\n还有更多消息，共 {result['total_messages']} 条。")
+    return "\n".join(lines)
 
 
 @commands.command("schedule", level=commands.ACTIVE, summary="查看里程碑", help=_SCHEDULE_HELP,

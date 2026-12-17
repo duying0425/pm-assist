@@ -248,7 +248,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotEqual(retry["lease"], first["lease"])
         self.assertIn("已取消", cmd(f"cancel 719 {retry['id']}"))
         self.assertIsNone(agent_work.claim())
-        db.clear_history("chat")
+        db.end_session("chat")
         self.assertEqual(cmd("jobs 719"), "暂无任务。")
 
     def test_comparison_stops_with_gaps_or_budget(self):

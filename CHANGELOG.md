@@ -1,5 +1,18 @@
 # pm-assist 变更历史
 
+## v1.16.0 — 记忆分三层：对话存档、个人记忆、项目背景并入档案
+
+尚未上线（2026-12-17 合入 main）。评估文档「建议顺序」第 4 步；设计见 `docs/项目自动化/记忆与会话存档.md`，实现与设计的出入在其第 12 节。
+
+- **对话存档**：消息归入会话（新表 `chat_sessions`、`session_summaries`，`conversations.session_id`，迁移 `chat_sessions` 可撤回）。`/clear` 只结束当前会话，不再删除（2026-12-17 你定的）；真删除用 `/history delete S12`，或 `/history delete all 确认`。空闲超过 `session_idle_hours`（默认 12 小时）自动开新会话，带上上一会话的摘要。新命令 `/history`、`/history search|show|delete`；新工具 `search_conversations`、`read_conversation`，按当前权限过滤，成员也能用。每 30 分钟给结束的会话写摘要。
+- **按项目回放**：当前会话里换了项目问，别的项目那几轮不再回放；窗口外的折叠摘要也按项目分开。修了「问 other 时带上刚才 719 的对话」这类串项目。
+- **个人记忆**：新表 `memories`。对话里说「记住……」「忘掉……」，模型调 `remember`、`forget`（只在本人亲口说的这一轮主对话里有；定时任务、续跑、后台都没有），答复末尾写明记了什么。系统提示注入本人记忆，最多 20 条、2,000 字；群聊只带偏好和纠正；带项目的只在那个项目里。新命令 `/memory`、`/memory delete`、`/me`，Web 接口 `/api/me/profile`、`/api/me/memories`。
+- **我的档案**：「当前对话用户」一行在私聊里附上组织结构里的别名、职务、部门、上级和项目角色；群聊只写本群项目。
+- **项目背景并入项目档案**：项目范围的预设迁成档案新栏目「项目背景」（迁移 `project_background`，可撤回），原预设停用，不再单独注入。预设页和 `/admin assumption` 只管部门、全局、客户范围；PM 在项目页的档案里改项目背景。接入评估改读这一栏。
+- **群换绑项目**：结束本群当前会话（原来是删掉群聊记录）。
+- **顺手修的**：菜单里的「清空对话」原来会把 PM 所在群的记录也删掉，现在只清本人私聊；`project_profile.py` 去掉一个没用的导入；`agent_tools` 里三处构造调用方合成一个 `_principal`。
+- **验证**：先 `python migrate.py list` 看迁移；回退用 `python migrate.py down project_background`（再往前是 `chat_sessions`）。人工验收：私聊说「记住周报先写风险」后 `/memory` 能看到；`/clear` 后 `/history` 能找到刚才的会话；在 719 和 other 之间来回问，答复不串项目；项目页档案里能看到「项目背景」。
+
 ## v1.15.0 — 冷启动合并：试用期并入渐进信任，交接改为操作
 
 尚未上线（2026-12-17 合入 main）。评估文档「建议顺序」第 3 步的第二部分。

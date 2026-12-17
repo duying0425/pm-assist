@@ -49,7 +49,7 @@ class SuggestTests(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertEqual(expected, commands.suggest(word, names)[0])
         self.assertEqual([], commands.suggest("xyz", names))
-        self.assertEqual([], commands.suggest("me", names))
+        self.assertEqual([], commands.suggest("qq", names))
 
     def test_suggestions_only_cover_commands_the_user_can_use(self):
         member = {"role": "member", "status": "active"}
@@ -136,9 +136,10 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_without_arguments_do_not_run_with_extra_words(self):
         db.add_message("chat", "user", "旧消息", project="719")
         self.assertIn("后面不用带参数", await self.assert_no_ai("/clear all"))
-        self.assertTrue(db.get_history("chat", 10))
+        self.assertTrue(db.get_history_rows("chat", 10))
         self.assertIn("后面不用带参数", await self.assert_no_ai("/version 1"))
-        self.assertEqual("对话历史已清除。", await self.assert_no_ai("/clear"))
+        self.assertIn("当前会话已结束", await self.assert_no_ai("/clear"))
+        self.assertEqual([], db.get_history_rows("chat", 10))
 
     async def test_wrong_subcommands_show_usage(self):
         reply = await self.assert_no_ai("/risk lsit")
@@ -158,7 +159,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("**风险和问题**", todo)
         self.assertEqual(todo, await self.assert_no_ai("/todo help"))
         self.assertIn("`/help`", await self.assert_no_ai("/help hepl"))
-        self.assertEqual(full, await self.assert_no_ai("/help me"))
+        self.assertEqual(full, await self.assert_no_ai("/help zz"))
         self.assertIn("仅限管理员", await self.assert_no_ai("/help admin", who="member"))
 
     async def test_help_subcommand_never_reaches_handlers(self):

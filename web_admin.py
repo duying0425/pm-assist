@@ -389,6 +389,23 @@ def _listed(name: str, user: dict, **query) -> list[dict]:
     return _op(name, args, user)["items"]
 
 
+# ── API: 我的档案和个人记忆（memory.py；只看、只删自己的）─────────────────
+
+@router.get("/api/me/profile")
+def api_my_profile(user: dict = Depends(staff_user)):
+    return _op("me.profile", {}, user)
+
+
+@router.get("/api/me/memories")
+def api_my_memories(user: dict = Depends(staff_user)):
+    return _op("memory.list", {}, user)
+
+
+@router.delete("/api/me/memories/{memory_id}")
+def api_forget_memory(memory_id: str, user: dict = Depends(staff_user)):
+    return _op("memory.forget", {"id": memory_id}, user)
+
+
 @router.get("/api/facts")
 def api_list_facts(
     fact_type: str = Query(default="", alias="type"),
@@ -505,13 +522,9 @@ def _assumption_writable(user: dict, scope: str, scope_ref: str):
     if scope not in _SCOPES:
         raise HTTPException(status_code=400, detail=f"范围只能是：{'、'.join(_SCOPES)}。")
     if scope == "project":
-        if access.is_active_admin(user):
-            if not str(scope_ref or "").strip():
-                raise HTTPException(status_code=400, detail="项目范围的预设要写项目名。")
-        else:
-            _project_to_write(user, scope_ref)
-    elif not access.is_active_admin(user):
-        raise HTTPException(status_code=403, detail="部门、全局和客户范围的预设只有管理员能改；你可以加自己项目范围的预设。")
+        raise HTTPException(status_code=400, detail=project_profile.BACKGROUND_MOVED)
+    if not access.is_active_admin(user):
+        raise HTTPException(status_code=403, detail="预设只有管理员能改；项目背景请到项目页的档案里改。")
 
 
 def _assumption(user: dict, assumption_id: int) -> dict:
@@ -583,10 +596,8 @@ def _managed_project(user: dict, name: str) -> str:
 @router.get("/api/projects/{name}/profile")
 def api_project_profile(name: str, user: dict = Depends(staff_user)):
     name = _managed_project(user, name)
-    assumptions = [{"id": r["id"], "title": r["title"], "body": r["body"]}
-                   for r in db.list_assumptions(scope="project", scope_ref=name)]
     return {"project": name, "fields": project_profile.describe(name, "pm"),
-            "history": project_profile.history(name, 30), "assumptions": assumptions}
+            "history": project_profile.history(name, 30)}
 
 
 @router.put("/api/projects/{name}/profile")

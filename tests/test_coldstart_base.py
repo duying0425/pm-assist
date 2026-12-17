@@ -344,11 +344,11 @@ class AgentProfileTests(unittest.TestCase):
         db.add_user_project("pm", "719")
         self.assertNotIn("## 项目档案", self.system_prompt())
 
-    def test_build_system_places_profile_after_project_background(self):
+    def test_build_system_places_profile_after_dept_assumptions(self):
         ctx = agent.Ctx(user=db.get_user("pm"), role="pm", chat_id="c", chat_type="p2p")
-        text = agent.build_system(ctx, role_text="角色", sender_info="", assumptions={"project_assumptions": "背景"},
+        text = agent.build_system(ctx, role_text="角色", sender_info="", assumptions={"dept_assumptions": "背景"},
                                   overview="概况", projects=["719"], profile="- 当前阶段：开发")
-        self.assertLess(text.index("## 当前项目背景"), text.index("## 项目档案"))
+        self.assertLess(text.index("## 部门预设"), text.index("## 项目档案"))
         self.assertLess(text.index("## 项目档案"), text.index("## 台账概况"))
 
 

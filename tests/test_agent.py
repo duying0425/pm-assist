@@ -178,7 +178,8 @@ class AgentHarnessTests(unittest.TestCase):
         milestone = db.add_fact("milestone", "样品交付", "12 月", project="719", due_date="2026-12-12")
         _, api = self.ask([reply(calls=[("query_facts", {"type": "risk"}), ("query_facts", {"dimension": "schedule"})]),
                            reply("只能看里程碑")], who="member")
-        self.assertEqual(self.tools_offered(api), {"query_facts", "query_people"})
+        self.assertEqual(self.tools_offered(api), {"query_facts", "query_people", "search_conversations",
+                                                   "read_conversation"})
         risk, schedule = tool_messages(api.await_args_list[1].kwargs["messages"]).values()
         self.assertEqual(risk["error"], "no_permission")
         self.assertEqual([i["id"] for i in schedule["items"]], [milestone])
@@ -484,7 +485,7 @@ class ConversationFlowTests(unittest.TestCase):
     def test_admin_history_replays_only_own_project(self):
         db.update_user("admin", project="719")
         other_id = db.add_message("chat", "assistant", "他项目旧答复", project="other", trace="他项目工具轨迹")
-        db.save_conversation_summary("chat", "他项目旧摘要", other_id, ["other"], False, None)
+        db.save_window_summary(db.current_session("chat"), "719", "他项目旧摘要", other_id, ["other"], False, None)
         db.add_message("chat", "assistant", "旧全量答复")
         db.add_message("chat", "assistant", "本人项目旧答复", project="719")
         db.set_setting("max_history", "3")
@@ -505,7 +506,7 @@ class ConversationFlowTests(unittest.TestCase):
 
     def test_late_reply_after_clear_is_not_written(self):
         def clear_then_answer(**kwargs):
-            db.clear_history("chat")
+            db.end_session("chat")
             return reply("迟到的答复")
         self.turn("问题", clear_then_answer)
         self.assertEqual(db.get_history_rows("chat", 10), [])
@@ -675,8 +676,8 @@ class BackgroundAndHistoryTests(unittest.TestCase):
         self.assertIn("消息0", api.await_args.kwargs["messages"][1]["content"])
         db.update_user("pm", project="other")
         self.assertEqual(agent.history_messages("chat", db.get_user("pm"), 20)[1], "")
-        db.clear_history("chat")
-        self.assertIsNone(db.get_conversation_summary("chat"))
+        db.end_session("chat")
+        self.assertEqual(agent.history_messages("chat", db.get_user("pm"), 20), ([], ""))
 
     def test_v17_model_access_is_migrated_once(self):
         config = workspace.CATALOG.with_name("name-search.json")
