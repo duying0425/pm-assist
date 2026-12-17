@@ -1,8 +1,18 @@
 # pm-assist 变更历史
 
+## v1.24.0 — 用个人密钥调 MCP
+
+尚未上线（分支 `claude/key-mcp`，未合入 main）。设计见《个人密钥》第 6 节。
+
+- **新用途** `mcp.read`（MCP 只读）、`mcp.write`（MCP 读写），登记在 `mcp_server.py`；启用的账号都能开，服务没配 `MCP_PUBLIC_URL` 时不显示。给只能填固定请求头、走不了 OAuth 的客户端用。
+- **`/mcp` 认个人密钥**：`Authorization: Bearer pk_…` 交给 `user_keys.authenticate`，用途换成 `pm.read` / `pm.write`，之后的工具清单、权限、项目范围和审计与 OAuth 一样。Hub 令牌照旧。
+- **使用记录**带来源地址：MCP 应用外层加了中间件记请求来源。
+- `user_keys.authenticate` 可接受几个用途（开通其中任一即可），返回实际通过的用途。
+- 不需要迁移。
+
 ## v1.23.0 — 个人密钥
 
-尚未上线（分支 `claude/ingest-keys`，未合入 main）。设计见《个人密钥》（`docs/架构/个人密钥.md`）。
+尚未上线（2026-12-18 合入 main）。设计见《个人密钥》（`docs/架构/个人密钥.md`）。
 
 - **个人密钥**（`user_keys.py`）：一人可有多把，每把按用途授权，库里只存 SHA-256 哈希和前缀，明文只在生成时显示一次。用途由使用它的模块登记（`user_keys.scope`），现在只有 `ingest`（会议投递）。
 - **自助管理**：网页端右上角「个人密钥」生成、重新生成（旧的默认再用 24 小时）、吊销，看最后使用时间、来源和次数；飞书私聊 `/key` 查看、`/key revoke` 吊销。

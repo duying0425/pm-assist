@@ -148,7 +148,7 @@ pm-assist/
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘和状态汇报的模型调用 + 分解(decompose_risk)
 ├── reports.py       # 洗盘和状态汇报：输入、运行记录 project_reports、改动进待审建议（docs/项目自动化/洗盘.md）
 ├── migrate.py       # 表结构迁移的列表和回退（python migrate.py list | down <名字>）
-├── mcp_server.py    # MCP 入口：操作登记表自动变成工具，Hub 令牌鉴权，挂在业务进程的 /mcp（MCP_PUBLIC_URL 不配不开）
+├── mcp_server.py    # MCP 入口：操作登记表自动变成工具，Hub 令牌或个人密钥（用途 mcp.read / mcp.write）鉴权，挂在业务进程的 /mcp（MCP_PUBLIC_URL 不配不开）
 ├── notify.py        # 发件箱：所有主动推送先记 outbox 再按渠道发，失败退避重试；网页通知列表（notice.list/read）
 ├── accounts.py      # 账号：编号和登录方式分开；飞书是一种绑定（user_identities），中性账号 u_…、登录名+口令、一次性设置链接
 ├── web_auth.py      # 网页登录和会话（/admin 与 /app 共用）：飞书授权、登录名口令、设置口令链接、绑定飞书

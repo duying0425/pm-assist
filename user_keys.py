@@ -35,7 +35,7 @@ PREFIX = "pk_"
 SHOWN = 11                      # 对外显示的前缀长度：pk_ + 8 位
 CHANNEL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 URL_PARAM = "key"
-_MODULES = ("intake",)          # 登记了用途的模块；列用途前先导入
+_MODULES = ("intake", "mcp_server")   # 登记了用途的模块；列用途前先导入
 
 MAX_PER_USER = settings.define(
     "user_key_max_per_user", group="系统", label="每人最多几把个人密钥", kind="int", default=10,
@@ -168,19 +168,27 @@ class Credential:
     key_id: int
     user: dict
     channel: str          # 生成工具，没设为空串
-    scope: str
+    scope: str            # 通过的第一个用途
+    granted: tuple[str, ...] = ()   # 这次请求接受的用途里，这把密钥开通且账号够格的全部用途
 
 
-def authenticate(token: str, scope_name: str, *, in_url: bool = False, source: str = "") -> Credential:
-    """核对一把密钥能不能用于 scope_name，能用就记一次使用。失败抛 KeyRefused，消息里不带密钥。"""
-    wanted = scopes().get(scope_name)
-    if wanted is None:
-        raise ValueError(f"unknown scope {scope_name}")
+def authenticate(token: str, scope_name: str | tuple[str, ...], *, in_url: bool = False,
+                 source: str = "") -> Credential:
+    """核对一把密钥能不能用于 scope_name（可给几个，开通其中任一即可），能用就记一次使用。
+
+    失败抛 KeyRefused，消息里不带密钥。"""
+    names = (scope_name,) if isinstance(scope_name, str) else tuple(scope_name)
+    known = scopes()
+    for name in names:
+        if name not in known:
+            raise ValueError(f"unknown scope {name}")
+    wanted = [known[name] for name in names]
+    labels = "、".join(f"「{w.label}」" for w in wanted)
     token = (token or "").strip()
     if not token:
         raise KeyRefused("缺少密钥")
-    if in_url and not wanted.in_url:
-        raise KeyRefused(f"{wanted.label}的密钥只能放在 Authorization 请求头里，不能放在链接里", 400)
+    if in_url and not all(w.in_url for w in wanted):
+        raise KeyRefused(f"{labels}的密钥只能放在 Authorization 请求头里，不能放在链接里", 400)
     hashed = digest(token)
     row = db.get_user_key(hashed)
     if row is None and _in_config(hashed):
@@ -193,18 +201,21 @@ def authenticate(token: str, scope_name: str, *, in_url: bool = False, source: s
     current = state(row, now)
     if current in ("revoked", "expired"):
         raise KeyRefused("密钥已吊销" if current == "revoked" else "密钥已过期")
-    if scope_name not in _scope_list(row):
-        raise KeyRefused(f"这把密钥没有开通「{wanted.label}」用途", 403)
+    opened = [w for w in wanted if w.name in _scope_list(row)]
+    if not opened:
+        raise KeyRefused(f"这把密钥没有开通{labels}用途", 403)
     user = db.get_user(row["owner"])
     if not user:
         raise KeyRefused("密钥登记的账号尚未注册", 403)
     if user.get("status") != "active":
         raise KeyRefused(f"密钥登记的账号状态为 {user.get('status') or '未知'}，必须为 active", 403)
-    if not wanted.allow(user):
-        raise KeyRefused(f"密钥登记的账号{wanted.deny_message}", 403)
-    db.touch_user_key(row["id"], now, scope_name, source[:64])
-    log.info("user key used id=%s prefix=%s scope=%s owner=%s", row["id"], row["prefix"], scope_name, row["owner"])
-    return Credential(row["id"], user, row["channel"] or "", scope_name)
+    granted = tuple(w.name for w in opened if w.allow(user))
+    if not granted:
+        raise KeyRefused(f"密钥登记的账号{opened[0].deny_message}", 403)
+    db.touch_user_key(row["id"], now, ",".join(granted), source[:64])
+    log.info("user key used id=%s prefix=%s scope=%s owner=%s", row["id"], row["prefix"], ",".join(granted),
+             row["owner"])
+    return Credential(row["id"], user, row["channel"] or "", granted[0], granted)
 
 
 def from_request(request, scope_name: str) -> Credential:

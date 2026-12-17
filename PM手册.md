@@ -443,6 +443,7 @@ PM 助理可以接到 claude.ai、Claude Code、Codex 这类支持 MCP 的 AI �
 - 能看到的和在飞书里私聊助手一样：只有你负责或加入的项目，成员看不到风险和决策。
 - 同意页上能看到申请了哪些权限：只给「查询」就只能查；给了「修改」，改动会以你的名义记录，和你在飞书里改一样。
 - 登录一小时后自动续期；三十天不用要重新登录。
+- 客户端不支持飞书登录（只能填一个固定的请求头）时，改用个人密钥（v1.24.0）：网页端右上角「个人密钥」生成一把，用途勾「MCP 只读」或「MCP 读写」，然后在客户端里把地址填 `https://pm.tmhcorps.cn/mcp`，请求头填 `Authorization: Bearer <密钥>`。例如 Claude Code：`claude mcp add --transport http pm https://pm.tmhcorps.cn/mcp --header "Authorization: Bearer <密钥>"`。能看到的、能改的和飞书登录一样；只读的密钥看不到修改类工具。一个客户端一把，不用了就吊销。
 
 ## 五、和AI对话的几个技巧
 
