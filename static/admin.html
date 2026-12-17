@@ -670,7 +670,7 @@ async function loadKeys(){
     <td>${bdg(k.state_name,bg,fg)}${k.expires_at?`<div class="body-preview">${esc(k.expires_at.slice(0,16))}</div>`:''}${k.revoke_reason?`<div class="body-preview">${esc(k.revoke_reason)}</div>`:''}</td>
     <td><div class="actions">${live?`<button class="btn btn-sm" onclick="rotateKey(${k.id})">重新生成</button><button class="btn btn-sm btn-danger-ghost" onclick="revokeKey(${k.id})">吊销</button>`:''}</div></td></tr>`;}).join('')||'<tr><td colspan="7" class="body-preview">还没有密钥。</td></tr>';
 }
-function showKey(r){setTimeout(()=>openModal('密钥只显示这一次',`<p>${esc(r.message)}</p><div class="fg"><input readonly value="${escA(r.key)}" onclick="this.select()" style="font-family:monospace"></div>`,null),0);}
+function showKey(r){setTimeout(()=>openModal('密钥只显示这一次',`<p>${esc(r.message)}</p><div class="fg"><input readonly value="${escA(r.key)}" onclick="this.select()" style="font-family:monospace"></div>${(r.links||[]).map(l=>`<div class="fg"><label>${esc(l.label)}链接</label><input readonly value="${escA(l.url)}" onclick="this.select()" style="font-family:monospace"></div>`).join('')}`,null),0);}
 async function openAddKey(){
   if(isAdmin()&&!lastUsers.length) lastUsers=await api('GET','/users');
   const owners=isAdmin()?lastUsers.filter(u=>u.status==='active'):[];

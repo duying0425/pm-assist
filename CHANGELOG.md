@@ -1,8 +1,16 @@
 # pm-assist 变更历史
 
-## v1.24.0 — 用个人密钥调 MCP
+## v1.24.0 — 用个人密钥调 MCP；日程订阅和只读看板
 
-尚未上线（分支 `claude/key-mcp`，未合入 main）。设计见《个人密钥》第 6 节。
+尚未上线（2026-12-18 合入 main）。设计见《个人密钥》第 6、7 节。
+
+**日程订阅和只读看板**（`feeds.py`）
+- **新用途** `calendar`（日程订阅）、`board`（只读看板），都可以把密钥放进链接；启用的账号都能开。生成密钥时直接返回带密钥的链接（`links`，只显示一次），网页端和后台都显示。
+- **`/feed/calendar.ics`**：iCalendar 全天事件，本人项目的里程碑，PM 另有待办截止日。**`/feed/board`**：每个项目的逾期和快到期待办、近期里程碑、高优先级风险、最近两周的决策；成员只看里程碑。
+- **操作** `feed.calendar` / `feed.board`（入口 `via=link`），内部调 `todo.query`、`fact.query`，权限与其他入口一致；只查本人负责或加入的项目。
+- 链接响应不缓存、不带 Referer、不收录；看板禁止脚本和外链。仓库里的 nginx 配置给 `/feed/` 关掉了访问日志。
+
+**用个人密钥调 MCP**
 
 - **新用途** `mcp.read`（MCP 只读）、`mcp.write`（MCP 读写），登记在 `mcp_server.py`；启用的账号都能开，服务没配 `MCP_PUBLIC_URL` 时不显示。给只能填固定请求头、走不了 OAuth 的客户端用。
 - **`/mcp` 认个人密钥**：`Authorization: Bearer pk_…` 交给 `user_keys.authenticate`，用途换成 `pm.read` / `pm.write`，之后的工具清单、权限、项目范围和审计与 OAuth 一样。Hub 令牌照旧。

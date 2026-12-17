@@ -35,7 +35,7 @@ PREFIX = "pk_"
 SHOWN = 11                      # 对外显示的前缀长度：pk_ + 8 位
 CHANNEL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 URL_PARAM = "key"
-_MODULES = ("intake", "mcp_server")   # 登记了用途的模块；列用途前先导入
+_MODULES = ("intake", "mcp_server", "feeds")   # 登记了用途的模块；列用途前先导入
 
 MAX_PER_USER = settings.define(
     "user_key_max_per_user", group="系统", label="每人最多几把个人密钥", kind="int", default=10,
@@ -67,18 +67,22 @@ class Scope:
     allow: Callable[[dict], bool]
     deny_message: str
     in_url: bool = False
+    path: str = ""          # in_url 用途的地址（如 /feed/calendar.ics）：生成密钥时直接给出带密钥的链接
 
 
 _SCOPES: dict[str, Scope] = {}
 
 
 def scope(name: str, *, label: str, description: str, allow: Callable[[dict], bool] = access.is_active_user,
-          deny_message: str = "账号没有这个用途的权限", in_url: bool = False) -> Scope:
-    """登记一个用途并返回它。in_url=True 的用途才接受放在链接参数里的密钥，只给只读用途。"""
+          deny_message: str = "账号没有这个用途的权限", in_url: bool = False, path: str = "") -> Scope:
+    """登记一个用途并返回它。in_url=True 的用途才接受放在链接参数里的密钥，只给只读用途；
+    这类用途给了 path，生成密钥时直接返回带密钥的链接。"""
     if not re.fullmatch(r"[a-z][a-z0-9_.]{1,31}", name):
         raise ValueError(f"bad scope name {name!r}")
+    if path and not (in_url and path.startswith("/")):
+        raise ValueError(f"scope {name}: path is only for in_url scopes")
     found = _SCOPES.get(name)
-    made = Scope(name, label, description, allow, deny_message, in_url)
+    made = Scope(name, label, description, allow, deny_message, in_url, path)
     if found and (found.label, found.in_url) != (label, in_url):
         raise ValueError(f"scope {name} declared twice with different meaning")
     _SCOPES[name] = found or made
@@ -375,7 +379,7 @@ def create(args, principal):
         raise ops.OpError("conflict", f"每人最多 {MAX_PER_USER.get()} 把有效密钥，请先吊销不用的。")
     token, row = _issue(owner, scope_names, label=label, channel=channel, by=principal.open_id)
     _tell_owner(owner_id, principal, f"管理员给你生成了个人密钥 {row['prefix']}（用途：{_labels(scope_names)}）。")
-    return {**_public(row), "key": token, "project": "", "ref": f"K{row['id']}",
+    return {**_public(row), "key": token, "links": links(token, scope_names), "project": "", "ref": f"K{row['id']}",
             "message": "密钥只显示这一次，请马上复制保存；丢了只能重新生成。"}
 
 
@@ -403,7 +407,8 @@ def rotate(args, principal):
             db.retire_user_key(row["id"], replaced_by=new["id"], expires_at=row["expires_at"], conn=conn)
     _tell_owner(row["owner"], principal, f"管理员重新生成了你的个人密钥 {row['prefix']}，新密钥 {new['prefix']}。")
     old_until = f"旧密钥 {row['prefix']} 到 {ends} 失效" if grace > 0 else f"旧密钥 {row['prefix']} 已失效"
-    return {**_public(new), "key": token, "project": "", "ref": f"K{new['id']}", "replaces": f"K{row['id']}",
+    return {**_public(new), "key": token, "links": links(token, _scope_list(new)), "project": "",
+            "ref": f"K{new['id']}", "replaces": f"K{row['id']}",
             "message": f"新密钥只显示这一次，请马上复制并换到工作流里；{old_until}。"}
 
 
@@ -421,6 +426,14 @@ def revoke(args, principal):
     _tell_owner(row["owner"], principal, f"管理员吊销了你的个人密钥 {row['prefix']}" + (f"：{reason}" if reason else "。"))
     return {"id": row["id"], "ref": f"K{row['id']}", "prefix": row["prefix"], "changed": True,
             "message": f"已吊销 K{row['id']}（{row['prefix']}…），用它的工作流会收到 401。"}
+
+
+def links(token: str, scope_names) -> list[dict]:
+    """带密钥的订阅链接（只有 in_url 且登记了 path 的用途），生成时和明文一起显示一次。"""
+    import config
+    known = scopes()
+    return [{"scope": name, "label": known[name].label, "url": f"{config.WEB_PUBLIC_URL}{known[name].path}?{URL_PARAM}={token}"}
+            for name in scope_names if name in known and known[name].in_url and known[name].path]
 
 
 def _labels(names) -> str:

@@ -15,7 +15,7 @@
 业务运行在 NAS（Synology DS220+）的 Docker 中，2026-11-28 从阿里云迁入。
 - SSH：`ssh nas-cf`（经 Cloudflare Access，本地 `~/.ssh/config` 已配置；局域网的 `nas` 会在握手时被断开），用户 `duyingfang`，可直接用 `/usr/local/bin/docker`、`docker-compose`，无需 sudo
 - 部署目录：`/volume2/docker/pm-assist`
-  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business，包括 v1.17.0 起业务自己的 `/mcp`）。容器只读、非 root（`1027:100`）
+  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business，包括 v1.17.0 起业务自己的 `/mcp`；v1.24.0 起 `/feed/` 要单独一段 `access_log off`，链接里带个人密钥，写法见仓库 `deploy/nginx.conf`）。容器只读、非 root（`1027:100`）
   - Hub 单独发布：镜像 `pm-assist:hub-d354eea`，代码由 `./app` 只读挂载（business 只用其中的 `.env`），状态在 `hub/`。部署与回退见 `HUB_API.md`「线上部署」
   - chatlog-mcp（chatlogger 归档的只读 MCP 服务）：目录 `/volume2/docker/chatlog-mcp`，代码和说明在 chatlogger 仓库 `AGENTS.md`；它接在 `pm-assist-local` 网络上，删这个网络前要先停它
   - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、ADMIN_REDIRECT_URI 等
@@ -111,6 +111,7 @@ pm-assist/
 ├── main.py          # FastAPI 主入口，Webhook 处理，命令表（各斜杠命令的 handler），卡片回调，_agent_turn 对话入口
 ├── commands.py      # 斜杠命令注册表：命令判定、权限与私聊检查、/help 生成、打错命令和子命令时的建议
 ├── access.py         # 启用用户与项目权限、资料可见范围
+├── feeds.py          # 只读订阅：日程订阅（/feed/calendar.ics）和只读看板（/feed/board），个人密钥可放链接，数据经 feed.calendar / feed.board 操作
 ├── user_keys.py      # 个人密钥：用途登记表、只存哈希、认证与使用记录、key.* 操作、/key 命令、INGEST_KEYS 导入（docs/架构/个人密钥.md）
 ├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口

@@ -33,6 +33,7 @@ import views
 import handover
 import intake
 import ledger
+import feeds
 import mcp_server
 import memory
 import notify
@@ -341,6 +342,7 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(admin_router)
 app.include_router(web_auth.router)
 app.include_router(web_app.router)
+app.include_router(feeds.router)
 MCP_APP = mcp_server.install(app)     # 外部 AI 的 MCP 入口；没配置 MCP_PUBLIC_URL 时为 None
 
 

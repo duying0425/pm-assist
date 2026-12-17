@@ -194,8 +194,13 @@ async function loadNotices() {
 function showSecret(r) {
   const box = $("#keysSecret");
   box.innerHTML = "<div class='secret'><b>" + esc(r.message) + "</b><br><code id='keyPlain'>" + esc(r.key)
-    + "</code><br><button class='btn' id='keyCopy'>复制</button></div>";
+    + "</code><br><button class='btn' id='keyCopy'>复制</button>"
+    + (r.links || []).map((l, i) => "<div style='margin-top:8px'>" + esc(l.label) + "：<code>" + esc(l.url)
+      + "</code> <button class='btn' data-link='" + i + "'>复制链接</button></div>").join("")
+    + ((r.links || []).length ? "<div class='m'>链接里带着密钥，只发给自己用的程序；不用了就吊销。</div>" : "") + "</div>";
   $("#keyCopy").onclick = () => navigator.clipboard.writeText(r.key).then(() => toast("已复制"), () => toast("复制失败，请手动选中"));
+  box.querySelectorAll("[data-link]").forEach(b => b.onclick = () =>
+    navigator.clipboard.writeText(r.links[+b.dataset.link].url).then(() => toast("已复制"), () => toast("复制失败，请手动选中")));
 }
 async function loadKeys() {
   const r = await api("/app/api/keys");
