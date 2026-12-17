@@ -783,11 +783,43 @@ def _down_user_identities(conn):
     conn.execute("DROP TABLE IF EXISTS user_identities")
 
 
+def _columns(conn, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _up_meeting_intake(conn):
+    """会议投递：送达方式和生成工具分开，分拣和 AI 建议记进度。
+
+    meeting_sources.transport：怎么送来的（api、feishu_dm、mcp、web）；channel 从此只表示哪个工具生成。
+    旧数据飞书私聊固定记成 manual，所以 manual 回填为 feishu_dm，其余为 api。
+    meetings.sorting_notified_at：待分拣卡发出的时间，启动时据此补跑没发出卡的分拣。
+    meetings.suggested_at：会议已经跑过 AI 建议的时间。旧会议都回填，上线后不补跑历史会议。
+    加列前先看有没有，撤回后再执行也不会重复加。"""
+    if "transport" not in _columns(conn, "meeting_sources"):
+        conn.execute("ALTER TABLE meeting_sources ADD COLUMN transport TEXT NOT NULL DEFAULT ''")
+    conn.execute("UPDATE meeting_sources SET transport=CASE WHEN channel='manual' THEN 'feishu_dm' ELSE 'api' END"
+                 " WHERE transport=''")
+    existing = _columns(conn, "meetings")
+    for column in ("sorting_notified_at", "suggested_at"):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE meetings ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("UPDATE meetings SET sorting_notified_at=? WHERE sorting_notified_at=''", (stamp,))
+    conn.execute("UPDATE meetings SET suggested_at=? WHERE suggested_at=''", (stamp,))
+
+
+def _down_meeting_intake(conn):
+    """撤回：三列留着（旧版不读它们，SQLite 旧版本删不了列），清空后重做迁移时按旧数据重新回填。"""
+    conn.execute("UPDATE meeting_sources SET transport=''")
+    conn.execute("UPDATE meetings SET sorting_notified_at='', suggested_at=''")
+
+
 MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
               ("chat_sessions", _up_chat_sessions, _down_chat_sessions),
               ("project_background", _up_project_background, _down_project_background),
               ("outbox", _up_outbox, _down_outbox),
-              ("user_identities", _up_user_identities, _down_user_identities))
+              ("user_identities", _up_user_identities, _down_user_identities),
+              ("meeting_intake", _up_meeting_intake, _down_meeting_intake))
 
 
 def _migration_table(conn):
@@ -2266,6 +2298,13 @@ def update_outbox(outbox_id: int, **fields) -> None:
                          (*fields.values(), outbox_id))
 
 
+def replace_outbox_content(outbox_id: int, content: dict, preview: str) -> None:
+    """换掉一条推送的内容（原地更新的卡片），网页通知列表随之显示新内容。"""
+    with closing(get_conn()) as conn, conn:
+        conn.execute("UPDATE outbox SET content=?, preview=? WHERE id=?",
+                     (_json.dumps(content, ensure_ascii=False), preview, outbox_id))
+
+
 def get_outbox(outbox_id: int) -> dict | None:
     with closing(get_conn()) as conn:
         return _outbox_row(conn.execute("SELECT * FROM outbox WHERE id=?", (outbox_id,)).fetchone())
@@ -2924,6 +2963,51 @@ def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "
         return _meeting_row(_select_meeting(conn, meeting_id, None))
 
 
+def mark_meeting(meeting_id: int, *, conn=None, **fields) -> None:
+    """记会议的后台进度（sorting_notified_at、suggested_at）。值给 None 表示记成现在。"""
+    allowed = ("sorting_notified_at", "suggested_at")
+    unknown = set(fields) - set(allowed)
+    if unknown or not fields:
+        raise ValueError(f"meetings 进度字段：{'、'.join(sorted(unknown)) or '未给'}")
+    stamp = datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    values = [stamp if v is None else v for v in fields.values()]
+    sql = f"UPDATE meetings SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?"
+    if conn is not None:          # 调用方的事务里，不在这里提交
+        conn.execute(sql, (*values, meeting_id))
+        return
+    with closing(get_conn()) as conn, conn:
+        conn.execute(sql, (*values, meeting_id))
+
+
+def meetings_awaiting_sorting_notice(since: str, *, limit: int = 50) -> list[int]:
+    """待分拣、卡还没发出的会议（since 之后建的），旧的在前。重启时补跑分拣用。"""
+    with closing(get_conn()) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT id FROM meetings WHERE status='unassigned' AND visibility!='personal'"
+            " AND sorting_notified_at='' AND created_at>=? ORDER BY id LIMIT ?", (since, limit))]
+
+
+def claim_meeting_for_suggestions() -> dict | None:
+    """取一场还没跑 AI 建议的项目会议，同时记上 suggested_at（先占住，失败也不反复重跑）。"""
+    stamp = datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    with closing(get_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, project FROM meetings WHERE status='active' AND visibility='project' AND project!=''"
+            " AND suggested_at='' ORDER BY id LIMIT 1").fetchone()
+        if not row:
+            return None
+        conn.execute("UPDATE meetings SET suggested_at=? WHERE id=?", (stamp, row["id"]))
+        return dict(row)
+
+
+def pending_candidates_from(conn, origin: str, origin_ref: str) -> list[dict]:
+    """某个来源（如会议 M12）还没人审的建议。"""
+    return [dict(row) for row in conn.execute(
+        "SELECT id, project FROM candidates WHERE origin=? AND origin_ref=? AND status='pending'",
+        (origin, origin_ref))]
+
+
 def project_meeting_people(conn, projects: list[str], since: str, until: str, limit: int = 500) -> list[dict]:
     """Recent meetings filed under these projects, newest first, with the names in them.
 
@@ -2963,14 +3047,14 @@ def project_owner_names(conn, projects: list[str]) -> list[dict]:
             [*projects, *projects])]
 
 
-def find_duplicate_meeting_source(conn, *, channel: str, content_hash: str,
-                                  uploader: str, visibility: str) -> dict | None:
+def find_duplicate_meeting_source(conn, *, content_hash: str, uploader: str, visibility: str) -> dict | None:
+    """同样内容已登记过（不论哪个工具生成、从哪里送来）。私人资料只和本人的比。"""
     row = conn.execute(
         "SELECT s.id source_id, s.meeting_id, m.project, m.visibility, m.status meeting_status,"
         " 0 blocked FROM meeting_sources s JOIN meetings m ON m.id=s.meeting_id"
-        " WHERE s.channel=? AND s.content_sha256=?"
+        " WHERE s.content_sha256=?"
         " AND (m.uploader=? OR (m.visibility!='personal' AND ?!='personal'))"
-        " ORDER BY s.id LIMIT 1", (channel, content_hash, uploader, visibility),
+        " ORDER BY s.id LIMIT 1", (content_hash, uploader, visibility),
     ).fetchone()
     return dict(row) if row else None
 
@@ -3011,7 +3095,7 @@ def create_meeting(conn, uploader: str) -> int:
 
 def insert_meeting_source(conn, *, source_id: int, meeting_id: int, channel: str, token: str,
                           content_hash: str, location: str, path: str, uploader: str,
-                          received_at: str, report: dict) -> int | None:
+                          received_at: str, report: dict, transport: str = "") -> int | None:
     previous = conn.execute(
         "SELECT id, version FROM meeting_sources WHERE meeting_id=? AND channel=?"
         " AND minute_token=? AND superseded_by IS NULL ORDER BY id DESC LIMIT 1",
@@ -3020,9 +3104,9 @@ def insert_meeting_source(conn, *, source_id: int, meeting_id: int, channel: str
     version = int(previous["version"] or 1) + 1 if previous else 1
     conn.execute(
         "INSERT INTO meeting_sources(id,meeting_id,channel,minute_token,content_sha256,location,path,"
-        " uploader,version,received_at,report) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        " uploader,version,received_at,report,transport) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (source_id, meeting_id, channel, token, content_hash, location, path, uploader, version,
-         received_at, _json.dumps(report, ensure_ascii=False)),
+         received_at, _json.dumps(report, ensure_ascii=False), transport),
     )
     if previous:
         conn.execute("UPDATE meeting_sources SET superseded_by=? WHERE id=?", (source_id, previous["id"]))

@@ -919,6 +919,74 @@ def save_absorbed(project: str, material: Material, now: datetime) -> None:
     material.item["absorbed_segments"] = kept
 
 
+@dataclass
+class BatchResult:
+    """读一批资料的结果。error 不空时这批没读成；retry 表示输出被截断或格式不对，拆小了可以再试。"""
+    ids: list[int] = field(default_factory=list)
+    dropped: int = 0
+    confirmed: int = 0
+    conflicts: list[dict] = field(default_factory=list)
+    error: str = ""
+    retry: bool = False
+
+
+async def read_batch(project: str, batch: list[Piece], *, origin: str, author: str, today: date, now: datetime,
+                     model_call: ModelCall, record_call: Callable[[dict, int], None], origin_ref: str = "",
+                     keep: Callable[[dict], bool] | None = None, run_label: str = "") -> BatchResult:
+    """带着台账读一批资料，变更进待审队列：一次模型调用 → 判断 → 重要度门槛 → 入队 → 印证的记上核对时间。
+
+    资料吸收和会议 AI 建议共用。record_call(用量, 字符数) 每次调用后立即记账；keep 可再筛一遍
+    （比如会议的新增待办已由行动项收集，不重复建议）。冲突回源不在这里做，调用方拿 conflicts 去办。"""
+    material_text = "\n".join(piece.text for piece in batch)
+    memory = await asyncio.to_thread(memory_context, project, material_text, today=today)
+    memory.author = author
+    messages = extract_messages(project, memory, batch, today)
+    chars = sum(piece.chars for piece in batch)
+    try:
+        try:
+            content, usage = await model_call(messages, MAX_TOKENS.get())
+        except AbsorbModelError as exc:
+            await asyncio.to_thread(record_call, exc.usage, chars)
+            # 输出太长被截断：已经完整输出的变更照用，这一批算读过，不再花两次调用拆半重读
+            changes = salvage(exc.content)
+            if not changes:
+                raise
+            log.warning("absorb output truncated project=%s %s, kept %d complete changes",
+                        project, run_label, len(changes))
+        else:
+            await asyncio.to_thread(record_call, usage, chars)
+            changes = parse_json(content).get("changes")
+    except AbsorbModelError as exc:
+        return BatchResult(error=str(exc), retry=True)
+    except Exception as exc:
+        log.exception("absorb call failed project=%s %s", project, run_label)
+        await asyncio.to_thread(record_call, {}, chars)
+        return BatchResult(error=f"模型调用失败（{type(exc).__name__}）")
+    result = BatchResult()
+    changes, over = _cap(changes, MAX_CHANGES.get())
+    result.dropped += over
+    dates = {piece.ref: piece.date for piece in batch}
+    judged = await asyncio.to_thread(judge, project, changes, memory, dates, today)
+    floor = gates.Context(min_importance=MIN_IMPORTANCE.get(project=project))
+    proposals = judged.proposals
+    if floor.min_importance:
+        proposals = [item for item in proposals if not gates.run(item, floor, names=("importance",))]
+    if keep:
+        proposals = [item for item in proposals if keep(item)]
+    result.dropped += len(judged.proposals) - len(proposals)
+    ids, rejected = await asyncio.to_thread(candidates.queue, project, origin, proposals, origin_ref=origin_ref)
+    result.ids = ids
+    result.dropped += len(judged.dropped) + len(rejected)
+    if rejected:
+        log.info("absorb proposals rejected project=%s: %s", project, rejected[:5])
+    for table, ids_verified in judged.verified.items():
+        if ids_verified:
+            await asyncio.to_thread(db.mark_verified, table, sorted(set(ids_verified)), _stamp(now))
+            result.confirmed += len(set(ids_verified))
+    result.conflicts = judged.conflicts
+    return result
+
+
 async def execute(run: dict, *, model_call: ModelCall | None = None, now: datetime | None = None) -> dict:
     """Read a claimed run's materials with the ledger at hand and queue what changed. Returns the summary
     (also saved on the run): counts and the ids of the new review-queue entries."""
@@ -949,62 +1017,26 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
     author = ((await asyncio.to_thread(db.get_user, owner)) or {}).get("name", "") if owner else ""
     by_ref = {material.item["ref"]: material for material in materials}
     conflicts: list[dict] = []
-    floor = gates.Context(min_importance=MIN_IMPORTANCE.get(project=project))
     calls_left = left["calls"]
     queue = list(batches)
     while queue and calls_left > 0:
         batch = queue.pop(0)
-        material_text = "\n".join(piece.text for piece in batch)
-        memory = await asyncio.to_thread(memory_context, project, material_text, today=today)
-        memory.author = author
-        messages = extract_messages(project, memory, batch, today)
-        chars = sum(piece.chars for piece in batch)
         calls_left -= 1
-        try:
-            try:
-                content, usage = await model_call(messages, MAX_TOKENS.get())
-            except AbsorbModelError as exc:
-                await asyncio.to_thread(record_call, exc.usage, chars)
-                # 输出太长被截断：已经完整输出的变更照用，这一批算读过，不再花两次调用拆半重读
-                changes = salvage(exc.content)
-                if not changes:
-                    raise
-                log.warning("absorb output truncated project=%s run=%s, kept %d complete changes",
-                            project, run["id"], len(changes))
-            else:
-                await asyncio.to_thread(record_call, usage, chars)
-                changes = parse_json(content).get("changes")
-        except AbsorbModelError as exc:
-            if len(batch) > 1 and calls_left >= 2:
+        result = await read_batch(project, batch, origin=ORIGIN, author=author, today=today, now=now,
+                                  model_call=model_call, record_call=record_call,
+                                  run_label=f"run={run['id']}")
+        if result.error:
+            if result.retry and len(batch) > 1 and calls_left >= 2:
                 middle = len(batch) // 2  # 输出被截断或格式不对：拆成两半再试
                 queue[:0] = [batch[:middle], batch[middle:]]
             else:
-                errors.append(str(exc))
+                errors.append(result.error)
             continue
-        except Exception as exc:
-            log.exception("absorb call failed project=%s run=%s", project, run["id"])
-            await asyncio.to_thread(record_call, {}, chars)
-            errors.append(f"模型调用失败（{type(exc).__name__}）")
-            continue
-        changes, over = _cap(changes, MAX_CHANGES.get())
-        stats["dropped"] += over
-        dates = {piece.ref: piece.date for piece in batch}
-        judged = await asyncio.to_thread(judge, project, changes, memory, dates, today)
-        if floor.min_importance:
-            passed = [item for item in judged.proposals if not gates.run(item, floor, names=("importance",))]
-            stats["dropped"] += len(judged.proposals) - len(passed)
-            judged.proposals = passed
-        ids, rejected = await asyncio.to_thread(candidates.queue, project, ORIGIN, judged.proposals)
-        new_ids += ids
-        stats["proposed"] += len(ids)
-        stats["dropped"] += len(judged.dropped) + len(rejected)
-        if rejected:
-            log.info("absorb proposals rejected project=%s: %s", project, rejected[:5])
-        for table, ids_verified in judged.verified.items():
-            if ids_verified:
-                await asyncio.to_thread(db.mark_verified, table, sorted(set(ids_verified)), _stamp(now))
-                stats["confirmed"] += len(set(ids_verified))
-        conflicts += judged.conflicts
+        new_ids += result.ids
+        stats["proposed"] += len(result.ids)
+        stats["dropped"] += result.dropped
+        stats["confirmed"] += result.confirmed
+        conflicts += result.conflicts
         for piece in batch:
             by_ref[piece.ref].done.add(piece.sha)
         for ref in {piece.ref for piece in batch}:

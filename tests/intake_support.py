@@ -7,7 +7,9 @@ from fastapi.testclient import TestClient
 
 from support import db, main, setup_world
 import config
+import feishu
 import intake
+import views
 
 
 def meeting_doc(*, channel="doubao", token="tok-1", title="719 项目周会",
@@ -67,18 +69,40 @@ class IntakeTestCase(unittest.IsolatedAsyncioTestCase):
             {"channel": "feishu_minutes", "uploader_open_id": "pm", "key": "minutes-secret"},
             {"channel": "bad-role", "uploader_open_id": "member", "key": "member-key"},
         ]))
-        # Receipts are sent with their message id and later updated in place; sorting cards are DMs.
-        self.receipt_send = self.enterContext(
-            patch.object(main.feishu, "send_card_return_id", AsyncMock(return_value="om_receipt"))
+        # Receipts and sorting cards go through the outbox as Feishu DMs; a receipt is later updated in place.
+        self.dm_send = self.enterContext(
+            patch.object(main.feishu, "send_reply_to_user", AsyncMock(return_value="om_receipt"))
         )
         self.receipt_update = self.enterContext(
             patch.object(main.feishu, "update_message_card", AsyncMock(return_value=True))
         )
-        self.dm_send = self.enterContext(
-            patch.object(main.feishu, "send_reply_to_user", AsyncMock())
-        )
         self.client = TestClient(main.app)
         self.addCleanup(self.client.close)
+
+    @staticmethod
+    def shown(content):
+        """What Feishu shows for an outbox content: a view is rendered, a card or text passes through."""
+        return feishu.render(content) if views.is_view(content) else content
+
+    @staticmethod
+    def title(card):
+        return card["header"]["title"]["content"] if isinstance(card, dict) and "header" in card else ""
+
+    def sent(self, marker=""):
+        """(recipient, shown card) for every DM whose title contains marker."""
+        out = [(call.args[0], self.shown(call.args[1])) for call in self.dm_send.await_args_list]
+        return [(who, card) for who, card in out if marker in self.title(card)]
+
+    def receipts(self):
+        return [card for _, card in self.sent("登记回执")]
+
+    def sorting_cards(self):
+        return [card for _, card in self.sent("待分拣")]
+
+    def updated(self):
+        """(message id, shown card) of the last in-place update."""
+        message_id, content = self.receipt_update.await_args.args[:2]
+        return message_id, self.shown(content)
 
     def receive(self, text=None, **kwargs):
         return intake.receive(

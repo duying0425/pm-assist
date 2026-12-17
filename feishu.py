@@ -3,12 +3,10 @@ from __future__ import annotations
 import json
 import time
 import logging
-from collections.abc import Iterable
 
 import httpx
 
 import access
-import routing
 import views
 from wording import PRIO_ICON as _PRIO_ICON, PRIO_ZH as _PRIO_ZH2, TYPE_TAG as _TYPE_TAG
 
@@ -395,88 +393,6 @@ def card_operator(payload: dict) -> str:
     if isinstance(nested, dict) and nested.get("open_id"):
         return str(nested["open_id"])
     return str(payload.get("user_id", ""))
-
-
-def build_intake_receipt_card(item: dict, kind: str, evidence: dict, next_step: str = "") -> dict:
-    """登记回执。分拣完成后用同一 builder 原地更新：项目和依据取最新卡片数据，next_step 说明后续动作。"""
-    label = item.get("label") or kind
-    routed_by = evidence.get("routed_by", "")
-    missing = item.get("missing") or []
-    warnings = item.get("warnings") or []
-    reason_suffix = f"：{evidence['reason']}" if evidence.get("reason") else ""
-    lines = [
-        f"**{label}编号**  {item.get('item_id') or '（试运行）'}",
-        f"**标题**  {item.get('title') or '（未填写）'}",
-        f"**日期**  {(item.get('start') or '（未填写）')[:10]}",
-        f"**项目**  {routing.project_label(item)}",
-        f"**分拣依据**  {routing.method_label(routed_by, label, '待模型分拣')}"
-        f"{reason_suffix}",
-        f"**缺失项**  {'、'.join(missing) if missing else '无'}",
-    ]
-    if item.get("count_text"):
-        lines.insert(-1, f"**内容计数**  {item['count_text']}")
-    if next_step:
-        lines.append(f"**下一步**  {next_step}")
-    if warnings:
-        lines.append("**告警**\n" + "\n".join(f"- {item}" for item in warnings[:10]))
-        if len(warnings) > 10:
-            lines.append(f"另有 {len(warnings) - 10} 条告警{item.get('warning_hint', '')}。")
-    color = "yellow" if routing.is_pending(item) else "green"
-    return _card(
-        [_md("\n\n".join(lines))],
-        header=_header(f"{label}登记回执 · {item.get('item_id') or ''}", color),
-        forward=False,
-    )
-
-
-def build_intake_sorting_card(item: dict, kind: str, projects: list[dict], reason: str = "", *,
-                              people: Iterable[dict] = (), total: int = 0, clues: str = "") -> dict:
-    """待分拣卡。people / total / clues 来自 routing.people_view：资料里的人（未登记的注明，列不下时写总人数），
-    以及参会人指向哪些项目（只在按参会人分拣为「只给模型线索」或「可直接归入」时有）。"""
-    label = item.get("label") or kind
-    orgs = item.get("participant_orgs") or []
-    summary = (item.get("summary") or "（无摘要）").strip()
-    if len(summary) > 300:
-        summary = summary[:300] + "…"
-    people = list(people)
-    names = "、".join(person["name"] + ("（未登记）" if person.get("known") == "未登记" else "") for person in people)
-    details = [
-        f"**{label}编号**  {item['item_id']}",
-        f"**标题**  {item.get('title') or '（未填写）'}",
-        f"**日期**  {(item.get('start') or '（未填写）')[:10]}",
-        *([f"**参会人**  {names}" + (f" 等 {total} 人" if total > len(people) else "")] if names else []),
-        *([f"**参与方单位**  {'、'.join(orgs)}"] if orgs else []),
-        *([f"**参会人线索**  {clues}"] if clues else []),
-        f"**摘要片段**\n{summary}",
-        f"**分拣理由**\n{reason or item['routing'].get('reason') or '规则和模型均未能确定项目'}",
-        "「忽略」：与工作无关的资料直接丢弃，不出现在列表和检索中，原件仍保留。",
-    ]
-    elements: list[dict] = [_md("\n\n".join(details)), {"tag": "hr"}]
-    choices = [(project["name"], "primary") for project in projects] + [("忽略", "danger")]
-    buttons = [{
-        "tag": "button", "text": {"tag": "plain_text", "content": target},
-        "value": {"action": "intake_assign", "kind": kind, "id": item["id"], "target": target},
-        **({"type": style} if style else {}),
-    } for target, style in choices]
-    for index in range(0, len(buttons), 2):
-        elements.append(_button_row(buttons[index:index + 2]))
-    return _card(elements, header=_header(f"{label}待分拣", "yellow"), forward=False)
-
-
-def card_intake_assignment_response(item: dict | None, message: str,
-                                    *, toast_type: str = "success") -> dict:
-    if item is None:
-        return {"toast": {"type": "error", "content": message}}
-    label = item["label"]
-    return _resp(
-        toast_type,
-        message,
-        [_md(
-            f"**{item['item_id']} {item['title'] or f'未命名{label}'}**\n\n"
-            f"处理结果：{routing.project_label(item)}\n\n{message}"
-        )],
-        header=_header(f"{label}分拣结果", "green" if toast_type == "success" else "yellow"),
-    )
 
 
 # ── 注册审批卡片 ───────────────────────────────────────────────

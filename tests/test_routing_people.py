@@ -290,21 +290,22 @@ class ModelHintTests(PeopleCase):
         report = self.receive(doc("刘一", "陈二", token="receipt"))
         meeting_id = report.card["id"]
         await intake.after_receive(report)
-        text = _text(self.receipt_send.await_args.args[1])
+        [receipt] = self.receipts()
+        text = _text(receipt)
         self.assertIn("参会人匹配：刘一（项目成员）、陈二（项目成员）指向 719", text)
-        self.assertIn(f"如需调整请用 /meeting move M{meeting_id} 项目名", text)
+        self.assertIn(f"如需调整请点「改到其他项目」或用 /meeting move M{meeting_id} 项目名", text)
         self.receipt_update.assert_not_called()
-        self.dm_send.assert_not_called()
+        self.assertEqual([], self.sorting_cards())
         named = self.receive(doc("刘一", "陈二", title="719 周会", token="by-name"))
         await intake.after_receive(named)
-        self.assertNotIn("如需调整", _text(self.receipt_send.await_args.args[1]))
+        self.assertNotIn("如需调整", _text(self.receipts()[-1]))
 
     async def test_sorting_card_lists_people_and_clues(self):
         db.set_setting("routing_people_mode", "hint")
         report = self.receive(doc("钱总监", "刘一", "外部甲", token="card"))
         with patch.object(routing, "_call_routing_model", AsyncMock(return_value=LOW)):
             await intake.after_receive(report)
-        text = _text(self.dm_send.await_args.args[1])
+        text = _text(self.shown(self.dm_send.await_args.args[1]))
         self.assertIn("**参会人**  钱总监、刘一、外部甲（未登记）", text)
         self.assertIn("**参会人线索**  719：2 人；", text)
         self.assertNotIn("参与方单位", text)  # no org given: the line is left out instead of 「未填写」
@@ -312,7 +313,7 @@ class ModelHintTests(PeopleCase):
         report = self.receive(doc("钱总监", "刘一", token="card-shadow"))
         with patch.object(routing, "_call_routing_model", AsyncMock(return_value=LOW)):
             await intake.after_receive(report)
-        text = _text(self.dm_send.await_args.args[1])
+        text = _text(self.shown(self.dm_send.await_args.args[1]))
         self.assertIn("**参会人**  钱总监、刘一", text)
         self.assertNotIn("参会人线索", text)
 
@@ -322,7 +323,7 @@ class ModelHintTests(PeopleCase):
         db.update_user("pm", status="inactive")
         await intake.finish_sorting("meeting", report.card["id"])
         self.assertEqual({"admin"}, {call.args[0] for call in self.dm_send.await_args_list})
-        text = _text(self.dm_send.await_args.args[1])
+        text = _text(self.shown(self.dm_send.await_args.args[1]))
         self.assertIn("**参会人**  钱总监、刘一", text)
         self.assertNotIn("参会人线索", text)
 

@@ -18,6 +18,7 @@ import access
 import accounts
 import agent
 import ai_client
+import background
 import absorb
 import actions
 import adoption
@@ -275,6 +276,7 @@ async def lifespan(app: FastAPI):
     global BOT_OPEN_ID
     db.init_db()
     log.info("DB initialized")
+    background.install()
     BOT_OPEN_ID = await feishu.get_bot_open_id(FEISHU_APP_ID, FEISHU_APP_SECRET)
     log.info("Bot open_id fetched: %s", BOT_OPEN_ID)
     _scheduler.add_job(_morning_review_and_report, "cron", hour=9, minute=0, id="morning_report")
@@ -306,6 +308,10 @@ async def lifespan(app: FastAPI):
     bootstrap.NOTIFY = adoption.NOTIFY = _pusher("onboarding")
     _scheduler.add_job(bootstrap.run_next, "interval", seconds=20, id="bootstrap_runs", max_instances=1, coalesce=True)
     _scheduler.add_job(bootstrap.tick, "interval", minutes=5, id="bootstrap_tick", max_instances=1, coalesce=True)
+    # 会议投递：重启打断的分拣补跑；登记进项目的会议跑 AI 建议（决议、风险、里程碑等）
+    background.spawn(intake.resume_sorting(), name="resume sorting")
+    _scheduler.add_job(meetings.suggest_pending, "interval", minutes=5, id="meeting_suggestions",
+                       max_instances=1, coalesce=True)
     _scheduler.start()
     log.info("Scheduler started: morning_review@09:00, db_backup@03:00 (Asia/Shanghai)")
     startup_notice = None
@@ -336,7 +342,7 @@ MCP_APP = mcp_server.install(app)     # 外部 AI 的 MCP 入口；没配置 MCP
 # ── 统一收件 ──────────────────────────────────────────────
 
 @app.post("/api/ingest")
-async def api_ingest(request: Request, background_tasks: BackgroundTasks):
+async def api_ingest(request: Request):
     length = request.headers.get("content-length", "")
     try:
         if length and int(length) > intake.MAX_BYTES:
@@ -379,23 +385,21 @@ async def api_ingest(request: Request, background_tasks: BackgroundTasks):
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
     query_dry_run = request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes", "on")
-    dry_run = query_dry_run or json_dry_run
     try:
-        report = await asyncio.to_thread(
-            intake.receive, markdown, channel=credential.channel,
-            uploader=credential.uploader, project=project, dry_run=dry_run,
+        result = await asyncio.to_thread(
+            intake.submit, markdown, uploader=credential.uploader, transport="api",
+            channel=credential.channel, project=project, dry_run=query_dry_run or json_dry_run,
         )
     except intake.IntakeError as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
     except Exception:
         log.exception("intake failed channel=%s bytes=%d", credential.channel, len(raw))
         return JSONResponse(status_code=500, content={"detail": "登记失败，请联系管理员查看服务日志"})
-    if report.errors:
-        return JSONResponse(status_code=422, content=report.error_response())
-    intake.log_received(report, credential.channel, len(raw))
-    if not dry_run and report.status != "duplicate":
-        background_tasks.add_task(intake.after_receive, report)
-    return report.to_dict()
+    if result.report.errors:
+        return JSONResponse(status_code=422, content=result.report.error_response())
+    if result.status_code != 200:
+        return JSONResponse(status_code=result.status_code, content={"detail": result.report.detail})
+    return result.report.to_dict()
 
 
 # ── Webhook 入口 ──────────────────────────────────────────

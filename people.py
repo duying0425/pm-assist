@@ -60,20 +60,20 @@ _SEPARATORS = re.compile(r"[\s·・•‧.]+")
 class PersonMention:
     """A person named in some material, as written there. Handlers fill these; nothing here knows the material type."""
     name: str
-    role: str = "attendee"  # one of ROLES
+    presence: str = "attendee"  # one of PRESENCE：怎么出现在资料里（和参会人的职务 participants[].role 无关）
     side: str = ""          # 我方 / 客户 / 供应商 / 其他
     org: str = ""
 
 
-ROLES = ("attendee", "speaker", "owner")  # 参会、发言、负责人；strongest first
+PRESENCE = ("attendee", "speaker", "owner")  # 参会、发言、负责人；strongest first
 
 
-def _role_rank(role: str) -> int:
-    return ROLES.index(role) if role in ROLES else len(ROLES)
+def _presence_rank(presence: str) -> int:
+    return PRESENCE.index(presence) if presence in PRESENCE else len(PRESENCE)
 
 
 def merge_mentions(mentions: Iterable[PersonMention]) -> list[PersonMention]:
-    """One mention per person, in order of first appearance, keeping the strongest role; labels and blanks dropped."""
+    """One mention per person, in order of first appearance, keeping the strongest presence; labels and blanks dropped."""
     merged: dict[str, PersonMention] = {}
     for mention in mentions:
         key = normalize_name(mention.name, ()).text
@@ -83,8 +83,9 @@ def merge_mentions(mentions: Iterable[PersonMention]) -> list[PersonMention]:
         if seen is None:
             merged[key] = mention
             continue
-        stronger = mention if _role_rank(mention.role) < _role_rank(seen.role) else seen
-        merged[key] = PersonMention(stronger.name, stronger.role, seen.side or mention.side, seen.org or mention.org)
+        stronger = mention if _presence_rank(mention.presence) < _presence_rank(seen.presence) else seen
+        merged[key] = PersonMention(stronger.name, stronger.presence, seen.side or mention.side,
+                                    seen.org or mention.org)
     return list(merged.values())
 
 
@@ -336,6 +337,36 @@ class Org:
 def _title(row: dict) -> str:
     value = db.org_attributes(row).get("role")
     return value.strip() if isinstance(value, str) else ""
+
+
+class RoleBook:
+    """资料里的人是什么角色：资料自己没写时，按名字从项目干系人表（该项目的角色）和人员库（职务）补。
+
+    只补名字唯一对上人员库某人的；同一次查询里多场资料共用一本，不重复读库。"""
+
+    def __init__(self, index: NameIndex | None = None, *, conn=None):
+        self.index = index or NameIndex.build(conn=conn)
+        self._conn = conn
+        self._titles = {row["id"]: _title(row) for row in db.list_org_units("person", conn=conn)}
+        self._projects: dict[str, dict[int, str]] = {}
+
+    def _person(self, name: str) -> int | None:
+        found = self.index.resolve(name)
+        if found.status != "exact" or len(found.identities) != 1 or not found.identities[0].startswith("p:"):
+            return None
+        return int(found.identities[0][2:])
+
+    def role(self, name: str, project: str = "") -> str:
+        person = self._person(name)
+        if person is None:
+            return ""
+        if project:
+            if project not in self._projects:
+                self._projects[project] = {row["person_id"]: row["role"] for row in db.list_project_people(
+                    project, conn=self._conn) if row["person_active"] and row["role"]}
+            if person in self._projects[project]:
+                return self._projects[project][person]
+        return self._titles.get(person, "")
 
 
 def lookup(user: dict, name: str | None = None, team: str | None = None, project: str | None = None,

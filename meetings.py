@@ -1,6 +1,7 @@
 """Parse, merge, rebuild and display meeting records from pm-meeting/1 originals."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -21,16 +22,20 @@ import intake
 import people
 import roster
 import routing
+import settings
 from intake import validation_error as _error
 
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 log = logging.getLogger(__name__)
 SECTIONS = ("摘要", "决议", "行动项", "逐字稿")
-HEADER_FIELDS = (
-    "artifact", "title", "start", "end", "project_hint", "category", "visibility", "participants"
-)
 SOURCE_FIELDS = ("channel", "producer", "minute_url", "minute_token", "audio_sha256")
+# 缺失项只报必填的：其余字段（end、category、参会人的 side/org/role/speaker、source 的链接和指纹）有了更好，
+# 没有也不算缺，免得回执里一长串「缺失」让人分不清哪些真要补。
+REQUIRED_HEADER = ("artifact", "title", "start", "participants")
+REQUIRED_SOURCE = ("channel",)
+REQUIRED_PARTICIPANT = ("name",)
+SECTIONS_BY_ARTIFACT = {"summary": ("摘要", "决议", "行动项"), "transcript": ("逐字稿",), "full": SECTIONS}
 ARTIFACTS = {"summary", "transcript", "full"}
 VISIBILITIES = {"project", "personal"}
 CATEGORIES = {"周会", "评审", "客户沟通", "内部讨论", "其他"}
@@ -48,6 +53,11 @@ schema_prefix = "pm-meeting"
 label = "会议"
 id_alias = "meeting_id"
 MOVE_COMMAND = "/meeting move"
+ORIGIN = "meeting"      # 会议产生的待审建议（行动项、AI 建议）在待审队列里的来源
+SUGGEST = settings.define(
+    "meeting_suggest", group="资料与收件", label="会议 AI 建议", kind="bool", default=True,
+    description="会议登记进项目后，让模型对照台账读摘要、决议和行动项，提出决议、风险、问题、里程碑等台账变更，"
+                "进待审建议（行动项本身另由收集器提为待办）。用资料吸收的每日额度。")
 CONFIRMED_ROUTES = frozenset({"explicit", "name", "manual", MOVE_COMMAND})   # 归属靠得住的分拣方式，用来对照别的规则
 
 
@@ -402,22 +412,9 @@ def parse(document: intake.Document | str, *, received_at: datetime | None = Non
                 source["minute_token"] = extracted
                 inferred.append("source.minute_token")
 
-        for field in SOURCE_FIELDS:
-            if _is_blank(source.get(field)):
-                missing.append(f"source.{field}")
-        for field in HEADER_FIELDS:
-            original = header.get(field)
-            if field == "participants":
-                original = normalized_participants
-            if _is_blank(original) or original == []:
-                missing.append(field)
-        for index, participant in enumerate(normalized_participants):
-            for field in ("name", "side", "org", "role", "speaker"):
-                if _is_blank(participant.get(field)):
-                    missing.append(f"participants[{index}].{field}")
-        for name in SECTIONS:
-            if name not in sections:
-                missing.append(name)
+        missing.extend(f"source.{field}" for field in REQUIRED_SOURCE if _is_blank(source.get(field)))
+        missing.extend(_missing_fields({**header, "participants": normalized_participants},
+                                       normalized_participants, set(sections), [artifact]))
 
         header = {str(k): _json_value(v) for k, v in header.items()}
         header.update({
@@ -469,12 +466,16 @@ def _transcript_rank(channel: str) -> int:
     }.get(channel, 50)
 
 
-def _set_channel(parsed: ParsedMeeting, channel: str) -> None:
+def _set_channel(parsed: ParsedMeeting, channel: str | None) -> str:
+    """登记用的产出渠道：接入密钥定了渠道就用它（和文件头不一致时提示），否则用文件头的，都没有记 manual。"""
     source = parsed.header.setdefault("source", {})
     declared = source.get("channel")
-    if declared and declared != channel:
+    if not channel:
+        channel = declared if isinstance(declared, str) and declared else "manual"
+    elif declared and declared != channel:
         parsed.warnings.append(f"文件头 source.channel 为「{declared}」，已按接入密钥登记为「{channel}」")
     source["channel"] = channel
+    return channel
 
 
 def _source_report(parsed: ParsedMeeting, evidence: dict | None, routing_warnings: list[str]) -> dict:
@@ -551,6 +552,17 @@ def _first(records: list[MeetingSource], getter: Callable[[ParsedMeeting], Any],
     return value, record
 
 
+def _missing_fields(values: dict, participants: list[dict], sections: set[str], artifacts: list) -> list[str]:
+    """必填但没给的字段。要哪些章节看资料类型：纪要要摘要、决议、行动项，逐字稿要逐字稿；类型不明按全部。"""
+    missing = [field for field in REQUIRED_HEADER if _is_blank(values.get(field)) or values.get(field) == []]
+    for index, participant in enumerate(participants):
+        missing.extend(f"participants[{index}].{field}" for field in REQUIRED_PARTICIPANT
+                       if _is_blank(participant.get(field)))
+    wanted = [name for artifact in artifacts or [""] for name in SECTIONS_BY_ARTIFACT.get(artifact or "", SECTIONS)]
+    missing.extend(name for name in dict.fromkeys(wanted) if name not in sections)
+    return missing
+
+
 def _index_fields(records: list[MeetingSource]) -> dict:
     fields = {}
     for field in ("title", "start", "end", "category", "participants"):
@@ -558,16 +570,14 @@ def _index_fields(records: list[MeetingSource]) -> dict:
         fields[field] = value
         if field == "start" and record and "start" in record.parsed.inferred:
             fields["inferred_start"] = True
-    missing = [field for field, value in fields.items() if not value]
     inferred = []
+    present = {name for record in records for name in record.parsed.sections}
+    artifacts = [record.parsed.header.get("artifact") for record in records]
+    values = {**fields, "artifact": next((a for a in artifacts if a), "")}
     if fields.pop("inferred_start", False):
-        missing.append("start")
+        values["start"] = ""
         inferred.append("start")
-    for index, participant in enumerate(fields["participants"]):
-        for field in ("name", "side", "org", "role", "speaker"):
-            if _is_blank(participant.get(field)):
-                missing.append(f"participants[{index}].{field}")
-    missing.extend(name for name in SECTIONS if not any(name in record.parsed.sections for record in records))
+    missing = _missing_fields(values, fields["participants"] or [], present, artifacts)
     fields.update(
         day=fields["start"][:10], participants=fields["participants"] or [],
         missing=list(dict.fromkeys(missing)),
@@ -716,7 +726,7 @@ def _active_sources(meeting: dict) -> list[dict]:
 
 
 def card(meeting_id: int, *, visible_to: dict | None = None, conn=None, indexed: bool = False,
-         compact: bool = False, owners: set[str] | None = None) -> dict | None:
+         compact: bool = False, owners: set[str] | None = None, roles: people.RoleBook | None = None) -> dict | None:
     detail = db.get_meeting_details(meeting_id, visible_to=visible_to, indexed=indexed, conn=conn)
     if not detail:
         return None
@@ -740,9 +750,12 @@ def card(meeting_id: int, *, visible_to: dict | None = None, conn=None, indexed:
                and (not owner_keys or item["owner"].casefold() in owner_keys)]
     participants = []
     for person in detail["participants"]:
-        qualifiers = [person.get("side"), "对应关系为推断" if person.get("mapping") == "inferred" else ""]
-        qualifiers = "，".join(filter(None, qualifiers))
         name = person.get("name") or person.get("speaker") or "未明"
+        role = person.get("role") or ""
+        if not role and person.get("name") and roles is not None:     # 文件里没写角色：按人员库、干系人表补
+            role = roles.role(person["name"], detail["project"] if detail["visibility"] == "project" else "")
+        tag = "·".join(filter(None, [person.get("side"), role]))
+        qualifiers = "，".join(filter(None, [tag, "对应关系为推断" if person.get("mapping") == "inferred" else ""]))
         participants.append(f"{name}（{qualifiers}）" if qualifiers else name)
     result = {key: detail[key] for key in ("title", "start", "day", "project", "category", "missing", "inferred")}
     summary = detail["summary"]
@@ -805,8 +818,9 @@ def find(user: dict, *, date_from: str = "", date_to: str = "", keyword: str = "
                                  category=category.strip(), terms=terms, in_transcript=in_transcript,
                                  owners=owners, participants=participants)
         result = {"items": [], "total": len(rows), "hint": ""}
+        roles = people.RoleBook(conn=conn) if rows else None
         for row in rows[:limit]:
-            current = card(row["id"], conn=conn, compact=True, owners=owners)
+            current = card(row["id"], conn=conn, compact=True, owners=owners, roles=roles)
             for action in current["actions"]:
                 # Name the person behind an alias so the model need not look it up.
                 who = known.canonical(action["owner"])
@@ -1062,12 +1076,139 @@ def _save_route(meeting_id: int, decision: routing.Route, actor: str, *, conn,
     )
 
 
+def _settle_route(conn, updated: dict) -> None:
+    """归属变了以后：别处还没人审的会议建议收回；落到项目里的会议（重新）跑 AI 建议。"""
+    keep = updated["project"] if updated["status"] == "active" and updated["visibility"] == "project" else ""
+    candidates.withdraw_from(ORIGIN, f"M{updated['id']}", keep_project=keep, conn=conn)
+    if keep:
+        db.mark_meeting(updated["id"], conn=conn, suggested_at="")
+
+
 def apply_route(meeting_id: int, *, decision: routing.Route, actor: str,
                 only_unassigned: bool) -> dict | None:
     with db.meeting_transaction(write=True) as conn:
-        if _save_route(meeting_id, decision, actor, conn=conn, only_unassigned=only_unassigned):
+        updated = _save_route(meeting_id, decision, actor, conn=conn, only_unassigned=only_unassigned)
+        if updated:
+            _settle_route(conn, updated)
             return card(meeting_id, conn=conn)
     return None
+
+
+# ── 会议 AI 建议：登记进项目的会议，对照台账提出变更 ─────────────────
+
+def _suggest_text(detail: dict, limit: int) -> str:
+    """送给模型的会议内容：摘要、决议、行动项（逐字稿太长不送；只有逐字稿的会议不跑建议）。"""
+    names = "、".join(p.get("name") or p.get("speaker") or "" for p in detail["participants"] if isinstance(p, dict))
+    lines = [f"会议 M{detail['id']}《{detail['title'] or '未命名会议'}》 {detail['day'] or ''}"
+             + (f"\n参会：{names}" if names.strip("、") else "")]
+    if detail["summary"]:
+        lines.append(f"## 摘要\n{detail['summary']}")
+    decisions = [i["text"] for i in detail["items"] if i["kind"] == "decision"]
+    if decisions:
+        lines.append("## 决议\n" + "\n".join(f"- {text}" for text in decisions))
+    actions = [i for i in detail["items"] if i["kind"] == "action"]
+    if actions:
+        lines.append("## 行动项（已另行提为待办，这里只作背景）\n" + "\n".join(
+            f"- {a['text']} | {a.get('owner') or '未定'} | {a.get('due') or '未定'}" for a in actions))
+    text = "\n\n".join(lines)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _not_new_todo(proposal: dict) -> bool:
+    return proposal.get("kind") != "new_todo"
+
+
+async def suggest(meeting_id: int, *, model_call=None, now: datetime | None = None) -> dict:
+    """对一场项目会议跑一次 AI 建议，建议进待审队列（来源 meeting，编号 M12）。
+
+    用资料吸收的提取、判断和每日额度（记一条资料吸收记录），返回 {"status", "ids", ...}。"""
+    import absorb
+    import sources
+
+    now = now or datetime.now(timezone.utc)
+    detail = await asyncio.to_thread(db.get_meeting_details, meeting_id)
+    if not detail or detail["status"] != "active" or detail["visibility"] != "project" or not detail["project"]:
+        return {"status": "skipped", "reason": "不是项目会议", "ids": []}
+    project = detail["project"]
+    has_content = detail["summary"] or any(i["kind"] == "decision" for i in detail["items"])
+    if not has_content:
+        return {"status": "skipped", "reason": "没有摘要和决议", "ids": []}
+    left = await asyncio.to_thread(absorb.usage_left, project, now)
+    if left["calls"] <= 0:
+        return {"status": "no_quota", "reason": "今日资料吸收额度已用完", "ids": []}
+    text = _suggest_text(detail, min(absorb.BATCH_CHARS.get(), max(left["chars"], 0)))
+    if not text:
+        return {"status": "no_quota", "reason": "今日资料吸收字数已用完", "ids": []}
+    ref = f"M{meeting_id}"
+    piece = absorb.Piece(ref=ref, date=detail["day"] or "", locator="会议摘要、决议、行动项", text=text,
+                         sha=hashlib.sha256(text.encode("utf-8")).hexdigest(), chars=len(text),
+                         author=detail["uploader"])
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    run_id = await asyncio.to_thread(
+        db.add_absorb_run, project, refs=[ref], planned_files=1, planned_chars=len(text),
+        requested_by=f"{ORIGIN}:{ref}", status="running", started_at=stamp,
+        day=now.astimezone(TZ_SHANGHAI).date().isoformat())
+    used = {"calls": 0, "chars": 0, "prompt_tokens": 0, "completion_tokens": 0}
+
+    def record_call(usage: dict, chars: int) -> None:
+        used["calls"] += 1
+        used["chars"] += chars
+        used["prompt_tokens"] += int(usage.get("prompt") or 0)
+        used["completion_tokens"] += int(usage.get("completion") or 0)
+        db.update_absorb_run(run_id, **used)
+
+    owner = await asyncio.to_thread(sources.project_owner, project)
+    author = ((await asyncio.to_thread(db.get_user, owner)) or {}).get("name", "") if owner else ""
+    result = await absorb.read_batch(
+        project, [piece], origin=ORIGIN, origin_ref=ref, author=author,
+        today=now.astimezone(TZ_SHANGHAI).date(), now=now, model_call=model_call or absorb.call_model,
+        record_call=record_call, keep=_not_new_todo, run_label=ref)
+    await asyncio.to_thread(
+        db.update_absorb_run, run_id, status="done" if not result.error else "failed",
+        finished_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), error=result.error[:300],
+        files_done=0 if result.error else 1, proposed=len(result.ids), confirmed=result.confirmed,
+        dropped=result.dropped)
+    log.info("meeting suggestions %s project=%s new=%d dropped=%d conflicts=%d error=%s", ref, project,
+             len(result.ids), result.dropped, len(result.conflicts), result.error or "-")
+    return {"status": "failed" if result.error else "done", "ids": result.ids, "error": result.error,
+            "dropped": result.dropped, "conflicts": len(result.conflicts)}
+
+
+SUGGEST_SCAN = 50
+
+
+async def suggest_pending(*, limit: int = 3, model_call=None) -> int:
+    """定时任务：登记进项目、还没跑过建议的会议，每次最多跑 limit 场。额度用完的项目留到第二天。"""
+    if not SUGGEST.get():
+        return 0
+    done, waiting = 0, []
+    for _ in range(limit + SUGGEST_SCAN):     # 额度用完的项目不占名额，免得排在前面的项目挡住别的项目
+        if done >= limit:
+            break
+        claimed = await asyncio.to_thread(db.claim_meeting_for_suggestions)
+        if not claimed:
+            break
+        try:
+            result = await suggest(claimed["id"], model_call=model_call)
+        except Exception:
+            log.exception("meeting suggestions failed M%s", claimed["id"])
+            continue
+        if result["status"] == "no_quota":
+            waiting.append(claimed["id"])
+            continue
+        done += 1
+    for meeting_id in waiting:           # 额度用完：放回去，明天再跑
+        await asyncio.to_thread(db.mark_meeting, meeting_id, suggested_at="")
+    return done
+
+
+def sorting_notified(meeting_id: int) -> None:
+    """分拣这一步做完了（模型定了，或者待分拣卡已发）：重启后不再补跑。"""
+    db.mark_meeting(meeting_id, sorting_notified_at=None)
+
+
+def awaiting_sorting_notice(since: str) -> list[int]:
+    return db.meetings_awaiting_sorting_notice(since)
 
 
 def _dry_run(parsed: ParsedMeeting, uploader: dict, project: str | None) -> intake.IntakeReport:
@@ -1090,7 +1231,7 @@ def _duplicate_report(conn, duplicate: dict, parsed: ParsedMeeting, uploader: di
                       project: str | None) -> intake.IntakeReport:
     item = card(duplicate["meeting_id"], conn=conn)
     report = intake.IntakeReport.from_card(item, source_id=duplicate["source_id"], status="duplicate", evidence={
-        "routed_by": item["routed_by"], "reason": "同一渠道的相同内容已登记，未重复写入",
+        "routed_by": item["routed_by"], "reason": "相同内容已登记，未重复写入",
     })
     if project:
         decision = routing.route(_route_input(parsed, project, duplicate), uploader, conn=conn)
@@ -1107,7 +1248,7 @@ def _original_referenced(conn, target: Path) -> bool:
 
 def _register_source(conn, parsed: ParsedMeeting, channel: str, uploader: str,
                      decision: routing.Route, linked: dict | None, source_id: int, content_hash: str,
-                     location: str, relative: Path) -> intake.IntakeReport:
+                     location: str, relative: Path, transport: str = "") -> intake.IntakeReport:
     meeting_id = linked["meeting_id"] if linked else db.create_meeting(conn, uploader)
     if not linked or (linked["meeting_status"] == "unassigned" and decision.status == "active"):
         _save_route(meeting_id, decision, uploader, conn=conn, only_unassigned=bool(linked),
@@ -1118,7 +1259,7 @@ def _register_source(conn, parsed: ParsedMeeting, channel: str, uploader: str,
         conn, source_id=source_id, meeting_id=meeting_id, channel=channel,
         token=str(parsed.header["source"].get("minute_token") or ""), content_hash=content_hash,
         location=location, path=stored_path, uploader=uploader, received_at=parsed.received_at.isoformat(),
-        report=_source_report(parsed, evidence, decision.warnings),
+        report=_source_report(parsed, evidence, decision.warnings), transport=transport,
     )
     _rebuild_meeting(conn, meeting_id, replaced_source_id=previous)
     status = "merged" if linked else ("sorting" if decision.status == "unassigned" else "created")
@@ -1127,9 +1268,9 @@ def _register_source(conn, parsed: ParsedMeeting, channel: str, uploader: str,
     )
 
 
-def receive(parsed: ParsedMeeting, *, channel: str, uploader: dict, project: str | None = None,
-            dry_run: bool = False, origin: str | dict = "managed") -> intake.IntakeReport:
-    _set_channel(parsed, channel)
+def receive(parsed: ParsedMeeting, *, channel: str | None, uploader: dict, project: str | None = None,
+            dry_run: bool = False, origin: str | dict = "managed", transport: str = "") -> intake.IntakeReport:
+    channel = _set_channel(parsed, channel)
     if dry_run:
         return _dry_run(parsed, uploader, project)
 
@@ -1140,7 +1281,7 @@ def receive(parsed: ParsedMeeting, *, channel: str, uploader: dict, project: str
     location = origin.get("location", "managed") if isinstance(origin, dict) else str(origin or "managed")
     with db.meeting_transaction(write=True) as conn:
         duplicate = db.find_duplicate_meeting_source(
-            conn, channel=channel, content_hash=content_hash, uploader=open_id, visibility=parsed.header["visibility"],
+            conn, content_hash=content_hash, uploader=open_id, visibility=parsed.header["visibility"],
         )
         if duplicate:
             return _duplicate_report(conn, duplicate, parsed, uploader, project)
@@ -1156,7 +1297,7 @@ def receive(parsed: ParsedMeeting, *, channel: str, uploader: dict, project: str
         try:
             report = _register_source(
                 conn, parsed, channel, open_id, decision, source if route_input.linked else None,
-                source_id, content_hash, location, relative,
+                source_id, content_hash, location, relative, transport,
             )
             conn.commit()
             return report
@@ -1301,40 +1442,61 @@ def _meeting_show_text(user: dict, value: str) -> str:
     return "\n".join(lines)
 
 
-def _meeting_move_text(user: dict, meeting_value: str, target: str) -> str:
-    meeting_id = _meeting_id(meeting_value)
-    if meeting_id is None or not target:
-        return "用法：/meeting move M12 项目名|私人"
+PERSONAL_TARGET = "私人"
+
+
+class MoveError(ValueError):
+    pass
+
+
+def move(user: dict, meeting_id: int, target: str, *, how: str = "命令") -> dict:
+    """把会议改到另一个项目（target 为项目名）或「私人」。命令、回执卡按钮、MCP 共用。
+
+    返回 {"item": 移动后的卡片数据, "changed": 是否有变化, "message": 给人看的结果}；不能移时抛 MoveError。"""
+    target = (target or "").strip()
     meeting = db.get_meeting(meeting_id)
     if not meeting:
-        return f"会议 M{meeting_id} 不存在。"
+        raise MoveError(f"会议 M{meeting_id} 不存在。")
     open_id = user.get("open_id", "")
     if not db.can_view_meeting(user, meeting_id):
-        return f"无权限：找不到可访问的会议 M{meeting_id}。"
+        raise MoveError(f"无权限：找不到可访问的会议 M{meeting_id}。")
     permission_error = "无权限：PM 必须同时有权访问原项目和目标项目；私人会议只有上传人可移动。"
-    if target == "私人":
+    if target == PERSONAL_TARGET:
         if not access.is_active_admin(user) and meeting["uploader"] != open_id:
-            return permission_error
+            raise MoveError(permission_error)
         project, visibility = "", "personal"
     else:
         try:
             access.check_project(user, target)
         except access.ProjectAccessError as exc:
             if exc.reason == "not_found":
-                return f"目标项目「{target}」不存在或未启用。"
-            return permission_error
+                raise MoveError(f"目标项目「{target}」不存在或未启用。") from None
+            raise MoveError(permission_error) from None
         project, visibility = target, "project"
-    current = "私人" if meeting["visibility"] == "personal" else meeting["project"]
+    current = PERSONAL_TARGET if meeting["visibility"] == "personal" else meeting["project"]
     if meeting["status"] == "active" and current == target:
-        return f"M{meeting_id} 已位于「{target}」，未产生变更。"
-    updated = db.set_meeting_route(
-        meeting_id, project=project, visibility=visibility, status="active",
-        routed_by=MOVE_COMMAND, reason=f"{user.get('name') or open_id} 用命令调整为 {target}",
-        actor=open_id, visible_to=user,
-    )
-    if not updated:
-        return f"无权限：找不到可访问的会议 M{meeting_id}。"
-    return f"✓ M{meeting_id} 已移动到「{target}」。原分拣记录已保留。"
+        return {"item": card(meeting_id), "changed": False, "message": f"M{meeting_id} 已位于「{target}」，未产生变更。"}
+    with db.meeting_transaction(write=True) as conn:
+        updated = db.set_meeting_route(
+            meeting_id, project=project, visibility=visibility, status="active",
+            routed_by=MOVE_COMMAND, reason=f"{user.get('name') or open_id} 用{how}调整为 {target}",
+            actor=open_id, visible_to=user, conn=conn,
+        )
+        if not updated:
+            raise MoveError(f"无权限：找不到可访问的会议 M{meeting_id}。")
+        _settle_route(conn, updated)
+        item = card(meeting_id, conn=conn)
+    return {"item": item, "changed": True, "message": f"✓ M{meeting_id} 已移动到「{target}」。原分拣记录已保留。"}
+
+
+def _meeting_move_text(user: dict, meeting_value: str, target: str) -> str:
+    meeting_id = _meeting_id(meeting_value)
+    if meeting_id is None or not target:
+        return "用法：/meeting move M12 项目名|私人"
+    try:
+        return move(user, meeting_id, target)["message"]
+    except MoveError as exc:
+        return str(exc)
 
 
 def command(user: dict, text: str) -> str:
@@ -1368,4 +1530,4 @@ def reindex_message(result: dict) -> str:
 intake.register(schema_prefix, sys.modules[__name__])
 
 
-candidates.register_collector("meeting", action_candidates)
+candidates.register_collector(ORIGIN, action_candidates)

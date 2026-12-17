@@ -197,7 +197,7 @@ class RoutingTests(IntakeTestCase):
         self.assertEqual("manual", db.get_meeting(int(low["meeting_id"][1:]))["routed_by"])
         # Only the uploader decides, and only their own project and 忽略 are offered.
         self.assertEqual(["pm"], [call.args[0] for call in send.await_args_list])
-        sent_card = send.await_args_list[0].args[1]
+        sent_card = self.shown(send.await_args_list[0].args[1])
         self.assertEqual("会议待分拣", sent_card["header"]["title"]["content"])
         targets = [button["value"]["target"] for button in _buttons(sent_card)]
         self.assertEqual(["719", "忽略"], targets)
@@ -212,24 +212,25 @@ class RoutingTests(IntakeTestCase):
             "project": "719", "reason": "摘要与项目描述一致", "confidence": "high",
         })):
             await intake.after_receive(report)
-        self.receipt_send.assert_awaited_once()
-        self.assertEqual(("pm", "open_id"), (
-            self.receipt_send.await_args.args[0], self.receipt_send.await_args.kwargs["receive_id_type"],
-        ))
-        first = self.receipt_send.await_args.args[1]
+        [(who, first)] = self.sent("登记回执")
+        self.assertEqual("pm", who)
         self.assertEqual("yellow", first["header"]["template"])
         self.assertIn(intake.SORTING_IN_PROGRESS, _text(first))
         self.receipt_update.assert_awaited_once()
-        message_id, updated = self.receipt_update.await_args.args[:2]
+        message_id, updated = self.updated()
         self.assertEqual("om_receipt", message_id)
         self.assertEqual((f"会议登记回执 · M{meeting_id}", "green"), (
             updated["header"]["title"]["content"], updated["header"]["template"],
         ))
         text = _text(updated)
-        for expected in ("**项目**  719", "模型高把握分拣：摘要与项目描述一致", f"/meeting move M{meeting_id} 项目名"):
+        for expected in ("**项目**  719", "模型高把握分拣：摘要与项目描述一致"):
             self.assertIn(expected, text)
+        self.assertIn({"action": "intake_move", "kind": "meeting", "id": meeting_id}, [b["value"] for b in _buttons(updated)])
         self.assertNotIn(intake.SORTING_IN_PROGRESS, text)
-        self.dm_send.assert_not_called()
+        self.assertEqual([], self.sorting_cards())
+        outbox = db.list_outbox("pm")
+        self.assertEqual(["intake"], [row["kind"] for row in outbox])     # one receipt row, rewritten in place
+        self.assertIn("719", outbox[0]["preview"])
 
     async def test_receipt_shows_manual_sorting_and_falls_back_to_new_message(self):
         report = self.receive(meeting_doc(token="receipt-low", title="无项目会议", project_hint=None))
@@ -238,11 +239,12 @@ class RoutingTests(IntakeTestCase):
             "project": "", "reason": "信息不足", "confidence": "low",
         })):
             await intake.after_receive(report)
-        self.assertEqual("会议待分拣", self.dm_send.await_args.args[1]["header"]["title"]["content"])
+        self.assertEqual(1, len(self.sorting_cards()))
         self.receipt_update.assert_awaited_once()
         # The in-place update failed, so the outcome arrives as a second receipt.
-        self.assertEqual(2, self.receipt_send.await_count)
-        final = self.receipt_send.await_args.args[1]
+        receipts = self.receipts()
+        self.assertEqual(2, len(receipts))
+        final = receipts[-1]
         self.assertEqual("yellow", final["header"]["template"])
         text = _text(final)
         for expected in ("**项目**  待分拣", "人工分拣：信息不足", "请在「会议待分拣」卡片上选择项目"):
@@ -250,13 +252,23 @@ class RoutingTests(IntakeTestCase):
 
     async def test_failed_receipt_does_not_block_sorting(self):
         report = self.receive(meeting_doc(token="receipt-error", title="无项目会议", project_hint=None))
-        self.receipt_send.side_effect = RuntimeError("feishu down")
-        with patch.object(routing, "_call_routing_model", AsyncMock(return_value={"confidence": "low"})), \
-                self.assertLogs("intake", level="ERROR"):
+        sent = []
+
+        async def flaky(open_id, content, *args):
+            if "登记回执" in self.title(self.shown(content)):
+                raise RuntimeError("feishu down")
+            sent.append(self.shown(content))
+            return "om_sorting"
+
+        self.dm_send.side_effect = flaky
+        with patch.object(routing, "_call_routing_model", AsyncMock(return_value={"confidence": "low"})):
             await intake.after_receive(report)
-        self.assertEqual("会议待分拣", self.dm_send.await_args.args[1]["header"]["title"]["content"])
+        self.assertEqual(["会议待分拣"], [self.title(card) for card in sent])
         self.receipt_update.assert_not_called()
-        self.assertEqual(2, self.receipt_send.await_count)
+        # The receipt waits in the outbox for a retry, already showing the sorting outcome.
+        [receipt] = [row for row in db.list_outbox("pm") if row["status"] != "sent"]
+        self.assertEqual(("intake", "retry"), (receipt["kind"], receipt["status"]))
+        self.assertIn("待分拣", receipt["preview"])
 
 
     async def test_model_timeout_falls_back_to_manual_sorting(self):
@@ -275,7 +287,7 @@ class RoutingTests(IntakeTestCase):
         self.assertEqual("unassigned", result["status"])
         self.assertIn("TimeoutError", result["routing"]["reason"])
         self.assertEqual("manual", db.get_meeting(meeting_id)["routed_by"])
-        self.assertEqual("会议待分拣", self.dm_send.await_args.args[1]["header"]["title"]["content"])
+        self.assertEqual(1, len(self.sorting_cards()))
 
 
     async def test_running_model_cannot_overwrite_assignment_from_new_source(self):

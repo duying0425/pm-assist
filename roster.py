@@ -164,7 +164,7 @@ class Roster:
                 resolved = self.index.resolve(mention.name)
                 if resolved.status in ("exact", "unknown"):  # no guessing between namesakes in history
                     identity = resolved.identities[0]
-                    present[identity] = present.get(identity, False) or mention.role != "owner"
+                    present[identity] = present.get(identity, False) or mention.presence != "owner"
             for identity, took_part in present.items():
                 key = (identity, item.project)
                 if took_part:
@@ -191,13 +191,13 @@ class Roster:
                 related = [candidate for candidate in candidates if self.signals.get(candidate)]
                 identity = related[0] if len(related) == 1 else ""
             signals = self.signals.get(identity, {}) if identity else {}
-            result.people.append({"name": mention.name, "role": mention.role, "side": mention.side,
+            result.people.append({"name": mention.name, "role": mention.presence, "side": mention.side,
                                   "status": resolved.status, "related": bool(signals)})
             if not signals:
                 result.unresolved.append(mention.name)
                 continue
             k = max(1, sum(signal.weight >= RELATED for signal in signals.values()))
-            factor = ROLE.get(mention.role, ROLE["owner"]) * CONFIDENCE[resolved.status] / k
+            factor = ROLE.get(mention.presence, ROLE["owner"]) * CONFIDENCE[resolved.status] / k
             for project, signal in signals.items():
                 share = signal.weight * factor
                 result.scores[project] = result.scores.get(project, 0.0) + share
