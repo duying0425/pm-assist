@@ -95,7 +95,8 @@ def remember(args, principal, conn):
 
 
 @ops.op("memory.forget", "删除本人的一条个人记忆，或全部（all）。", {
-    "id": {"type": "string", "description": "记忆编号（R3 或 3），或 all"}}, required=("id",), mode="write")
+    "id": {"type": "string", "description": "记忆编号（R3 或 3），或 all"}}, required=("id",), mode="write",
+         destructive=True)
 def forget(args, principal, conn):
     open_id = _person(principal)
     target = str(args["id"]).strip().lower()

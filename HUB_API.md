@@ -125,7 +125,7 @@ install -m 700 ~/pm-assist/tools/get_user_access_token.sh ~/get_user_access_toke
 
 ## OAuth 2.1 授权服务器（MCP 客户端登录）
 
-Hub 兼做 OAuth 2.1 授权服务器：claude.ai 自定义连接器、Claude Code、Codex 等 MCP 客户端用飞书账号登录，拿到 ES256 签名的访问令牌（JWT）。chatlog-mcp 等受保护资源用 Hub 公布的公钥自行校验，不必回来查询。
+Hub 兼做 OAuth 2.1 授权服务器：claude.ai 自定义连接器、Claude Code、Codex 等 MCP 客户端用飞书账号登录，拿到 ES256 签名的访问令牌（JWT）。chatlog-mcp、PM 助理的 MCP 等受保护资源用 Hub 公布的公钥自行校验，不必回来查询。
 
 | 模块 | 职责 |
 |---|---|
@@ -169,6 +169,25 @@ Hub 兼做 OAuth 2.1 授权服务器：claude.ai 自定义连接器、Claude Cod
 ### 钥匙轮换
 
 `python -m hub_oauth_keys rotate` 生成新钥匙并立即用它签名，旧公钥继续公布，已发的令牌照常有效，不用重启；`python -m hub_oauth_keys list` 查看。超过一个访问令牌有效期后可以删掉旧的 PEM 文件。
+
+### 受保护资源：PM 助理的 MCP（v1.17.0）
+
+业务进程自己的 MCP 入口（`mcp_server.py`，说明见 `docs/架构/操作层.md` 第 8 节）也是 Hub 的受保护资源。资源一侧的验证在 `hub_resource.py`：取 `{issuer}/oauth/jwks` 的公钥（按 kid 缓存，未知 kid 每分钟最多重取一次），核对 `typ=at+jwt`、签名、`iss`、`aud`、`exp`，不碰 Hub 的数据库。以后的 Web 聊天、App 接口用同一个模块。
+
+开放需要两处配置：
+
+1. `hub_config.json` 的 `oauth.resources` 加一项（改完即生效）：
+
+   ```json
+   {"resource": "https://pm.tmhcorps.cn/mcp", "name": "PM 助理",
+    "scopes": {"pm.read": "查询你负责的项目台账、你的会话存档和个人记忆",
+               "pm.write": "以你的名义新建和修改待办、事项，记住或删除个人记忆"},
+    "allowed_open_ids": []}
+   ```
+
+   只想开放查询，就只写 `pm.read`；客户端申请 `pm.write` 会被拒。
+
+2. 业务的 `.env`：`MCP_PUBLIC_URL=https://pm.tmhcorps.cn/mcp`（必须与上面的 `resource` 逐字相同）。业务和 Hub 在同一个 compose 里时，建议 `MCP_JWKS_URL=http://hub:8002/hub/oauth/jwks`，不经公网取公钥。改完重启 business。
 
 ### 线上部署（2026-12-15 起）
 

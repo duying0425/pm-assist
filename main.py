@@ -28,6 +28,7 @@ import feishu
 import handover
 import intake
 import ledger
+import mcp_server
 import memory
 import onboarding
 import ops
@@ -362,7 +363,8 @@ async def lifespan(app: FastAPI):
     if NOTIFY_SERVICE_STATUS:
         startup_notice = asyncio.create_task(_notify_service_status("PM Assist 服务已上线。"))
     try:
-        yield
+        async with mcp_server.running(MCP_APP):
+            yield
     finally:
         _scheduler.shutdown()
         if startup_notice is not None:
@@ -377,6 +379,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(admin_router)
+MCP_APP = mcp_server.install(app)     # 外部 AI 的 MCP 入口；没配置 MCP_PUBLIC_URL 时为 None
 
 
 # ── 统一收件 ──────────────────────────────────────────────
@@ -987,12 +990,7 @@ def _resolve_project(chat_id: str, user: dict, chat_type: str = "group") -> str 
     """
     if chat_type == "group":
         return db.get_chat_binding(chat_id) or access.UNBOUND_PROJECT
-    p = user.get("project", "")
-    if p:
-        return p
-    if user.get("role") == "super_admin":
-        return None  # admin without binding sees cross-project data
-    return access.UNBOUND_PROJECT
+    return access.private_project(user)
 
 
 _UNBOUND_REPLY = "你还没有绑定项目，项目信息不可查。发 /start 查看项目并申请加入。"

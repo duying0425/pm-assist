@@ -15,7 +15,7 @@
 业务运行在 NAS（Synology DS220+）的 Docker 中，2026-11-28 从阿里云迁入。
 - SSH：`ssh nas-cf`（经 Cloudflare Access，本地 `~/.ssh/config` 已配置；局域网的 `nas` 会在握手时被断开），用户 `duyingfang`，可直接用 `/usr/local/bin/docker`、`docker-compose`，无需 sudo
 - 部署目录：`/volume2/docker/pm-assist`
-  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business）。容器只读、非 root（`1027:100`）
+  - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business，包括 v1.17.0 起业务自己的 `/mcp`）。容器只读、非 root（`1027:100`）
   - Hub 单独发布：镜像 `pm-assist:hub-d354eea`，代码由 `./app` 只读挂载（business 只用其中的 `.env`），状态在 `hub/`。部署与回退见 `HUB_API.md`「线上部署」
   - chatlog-mcp（chatlogger 归档的只读 MCP 服务）：目录 `/volume2/docker/chatlog-mcp`，代码和说明在 chatlogger 仓库 `AGENTS.md`；它接在 `pm-assist-local` 网络上，删这个网络前要先停它
   - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、ADMIN_REDIRECT_URI 等
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.16.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.17.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -147,6 +147,8 @@ pm-assist/
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘和状态汇报的模型调用 + 分解(decompose_risk)
 ├── reports.py       # 洗盘和状态汇报：输入、运行记录 project_reports、改动进待审建议（docs/项目自动化/洗盘.md）
 ├── migrate.py       # 表结构迁移的列表和回退（python migrate.py list | down <名字>）
+├── mcp_server.py    # MCP 入口：操作登记表自动变成工具，Hub 令牌鉴权，挂在业务进程的 /mcp（MCP_PUBLIC_URL 不配不开）
+├── hub_resource.py  # 受保护资源一侧：用 Hub 的 JWKS 核对访问令牌（MCP 用，以后 Web 聊天、App 接口共用）
 ├── skills/          # 按需加载的工作方法（Markdown）
 ├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow] [--fill]）；已有项目分类（python -m evals.adoption 备份库，不调模型）
 ├── feishu.py        # 飞书 API：send_reply/send_reply_to_user（统一出口）、所有卡片 builder、卡片响应格式
@@ -301,7 +303,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **agent_continuations**：`id / chat_id / chat_type / open_id / project / messages(JSON) / context(JSON) / attempt / status(pending|running|done|expired|declined) / created_at(UTC)`。暂存供模型续跑的消息和工具结果及来源、计划、权限范围。提问人可在 30 分钟内认领，条件更新保证只认领一次。处理、主动结束和失效时清空快照，每天备份前删除超过 30 分钟的记录。`/clear` 同时使该会话的待处理快照失效。
 
-**op_log**：`id / op / via(command|agent|web|card) / actor / project / target / args / created_at`，操作层每次写入一行（v1.14.0），只增不删。
+**op_log**：`id / op / via(command|agent|web|card|mcp) / actor / project / target / args / created_at`，操作层每次写入一行（v1.14.0），只增不删。
 
 **agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
 
@@ -857,7 +859,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 测试：`python -m unittest discover -s tests -p 'test_*.py'`。
 - Windows 取 token 脚本：`tools/Get-UserAccessToken.ps1`。配置文件含 API Key，单独提供，不放入 Git。
 - Aliyun 取 token 脚本：`tools/get_user_access_token.sh`，安装副本在 `~/get_user_access_token.sh`，含中文用法；读取现有 `.env`，输出 `~/user_access_token.json`（`0600`），支持立即更新和飞书身份验证。同步脚本不需要重启服务。
-- OAuth 2.1 授权服务器（MCP 客户端登录）：claude.ai、Claude Code 等用飞书账号登录，拿 JWT 访问 chatlog-mcp 等资源。模块分工、端点、安全要点、钥匙轮换和部署事项见 `HUB_API.md`「OAuth 2.1 授权服务器」。在 `hub_config.json` 的 `oauth` 段开启，没有这一段时端点都是 404。
+- OAuth 2.1 授权服务器（MCP 客户端登录）：claude.ai、Claude Code 等用飞书账号登录，拿 JWT 访问 chatlog-mcp、PM 助理自己的 MCP（`/mcp`，v1.17.0）等资源。模块分工、端点、安全要点、钥匙轮换和部署事项见 `HUB_API.md`「OAuth 2.1 授权服务器」。在 `hub_config.json` 的 `oauth` 段开启，没有这一段时端点都是 404。
 
 ## 待开发
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。

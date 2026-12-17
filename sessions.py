@@ -271,7 +271,7 @@ def may_delete(principal: ops.Principal) -> bool:
 
 @ops.op("conversation.delete", "删除会话存档（消息原文和摘要），不能恢复。", {
     "id": {"type": "string", "description": "会话编号，或 all 表示本聊天全部会话"}}, required=("id",),
-    mode="write")
+    mode="write", destructive=True)
 def delete_conversation(args, principal, conn):
     chat_id = _chat(principal)
     if not may_delete(principal):

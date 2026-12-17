@@ -49,6 +49,16 @@ SESSION_SECRET = os.getenv("SESSION_SECRET") or secrets.token_hex(32)
 # 飞书 OAuth 回调地址，需与飞书开放平台配置一致
 ADMIN_REDIRECT_URI = os.getenv("ADMIN_REDIRECT_URI", "https://pm.tmhcorps.cn/admin/oauth/callback")
 
+# ── MCP：外部 AI（Claude、Codex 等）调用操作层（mcp_server.py，挂在业务进程上）──
+# 对外完整地址，如 https://pm.tmhcorps.cn/mcp；不配置就不开放 MCP。
+# 同一地址要登记成 hub_config.json 里 oauth.resources 的一项（scope：pm.read、pm.write）。
+MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").strip().rstrip("/")
+# 签发访问令牌的 Hub（issuer）与其公钥地址
+MCP_OAUTH_ISSUER = os.getenv("MCP_OAUTH_ISSUER", "https://pm.tmhcorps.cn/hub").strip().rstrip("/")
+MCP_JWKS_URL = os.getenv("MCP_JWKS_URL", "").strip() or f"{MCP_OAUTH_ISSUER}/oauth/jwks"
+# 反向代理转发时的其他 Host 值，逗号分隔（DNS rebinding 防护）
+MCP_ALLOWED_HOSTS = [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+
 # ── 认证跳板 Hub（hub_main.py 独立进程使用；业务进程忽略）──
 # Hub 对外回调地址，需在飞书开放平台「安全设置-重定向URL」中添加
 HUB_CALLBACK_URI = os.getenv("HUB_CALLBACK_URI", "https://pm.tmhcorps.cn/hub/callback")

@@ -35,6 +35,16 @@
           "chatlog:read": "只读查询你在 chatlogger 中有权限、且已对 AI 开放的群聊记录"
         },
         "allowed_open_ids": []
+      },
+      {
+        "_说明": "PM 助理的 MCP（mcp_server.py）。resource 与业务 .env 的 MCP_PUBLIC_URL 逐字相同；只开放查询就去掉 pm.write",
+        "resource": "https://pm.tmhcorps.cn/mcp",
+        "name": "PM 助理",
+        "scopes": {
+          "pm.read": "查询你负责的项目台账、你的会话存档和个人记忆",
+          "pm.write": "以你的名义新建和修改待办、事项，记住或删除个人记忆"
+        },
+        "allowed_open_ids": []
       }
     ],
     "redirect_hosts": ["claude.ai", "claude.com"],

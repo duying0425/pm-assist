@@ -141,6 +141,16 @@ def is_unbound(project: str | None) -> bool:
     return project == UNBOUND_PROJECT
 
 
+def private_project(user: dict) -> str | None:
+    """单聊（以及按单聊算的入口，如 MCP）的当前项目：跟着人走。
+
+    用户绑定的项目 > 管理员返回 None（不限项目）> 未绑定标记 UNBOUND_PROJECT。
+    不能返回空值：台账查询把空项目当作全部项目。"""
+    if user.get("project"):
+        return user["project"]
+    return None if user.get("role") == "super_admin" else UNBOUND_PROJECT
+
+
 def unbound_hint(chat_type: str) -> str:
     """没有项目可查时，告诉对方怎么办：群聊是群没绑定，单聊是本人没加入项目。"""
     if chat_type == "group":
