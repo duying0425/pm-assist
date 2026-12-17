@@ -26,6 +26,7 @@ READ_ONLY_TOOLS = ("list_directory", "find_files", "read_document", "search_text
                    "query_facts", "find_meetings", "read_meeting", "query_people", "update_plan")
 _PROJECT = {"type": "string", "description": "项目名。留空表示当前会话的默认项目。"}
 _DATE = {"type": "string", "description": "YYYY-MM-DD"}
+_RECORD_ONLY = "用户只是让你记一条待办或事项时（人名、文件名是要记的内容，不用核实）。"
 
 
 def ensure_registered():
@@ -240,7 +241,8 @@ def read_document(args, ctx):
        "kind": {"type": "string", "enum": ["markdown", "text", "table", "other"]},
        "regex": {"type": "boolean"}, "limit": {"type": "integer", "description": "默认 40，最多 100"},
        "project": _PROJECT},
-      required=("pattern",), offer=_files, limit=20000)
+      required=("pattern",), offer=_files, limit=20000, cost="high",
+      avoid=_RECORD_ONLY + "按路径或日期就能找到文件时先用 find_files。")
 def search_text(args, ctx):
     project, scope = _scope(ctx, args)
     result = workspace.grep(scope, args["pattern"], path=args.get("path") or ".", regex=args.get("regex", False),
@@ -512,14 +514,13 @@ def forget(args, ctx):
 
 
 @tool("query_people",
-      "查询系统注册用户、人员别名、所属单位和部门、职务、上级和直接下属、在项目里的角色（project_roles），"
-      "以及单位、部门、团队、客户和项目相关方。人员带 P 编号（id），提人员或干系人建议时用它。"
-      "可用姓名、别名查人，或用单位、部门、团队名查其下所有人。私聊默认查本人项目，群聊按本群绑定项目查询，公司组织结构通用。",
+      "按姓名、别名或单位、部门、团队名查人：职务、上下级、在项目里的角色和相关方，人员带 P 编号（提人员建议时用）。"
+      "私聊默认查本人项目，群聊只查本群绑定项目。",
       {"name": {"type": "string", "description": "姓名或别名"},
        "team": {"type": "string", "description": "单位、部门或团队名"},
        "project": {"type": "string", "description": "项目名"},
        "limit": {"type": "integer", "description": "人员、团队和组织合计，默认 30，最多 100"}},
-      offer=_people_offer)
+      offer=_people_offer, cost="high", avoid=_RECORD_ONLY)
 def query_people(args, ctx):
     user = _current_user(ctx)
     project = (args.get("project") or "").strip()
@@ -547,16 +548,13 @@ _LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo", "update_p
 
 
 @tool("propose_ledger_changes",
-      "生成台账入库或更新建议（待审建议）。不会直接写入：服务端在你的答复之后发送待审建议卡，用户逐条点「入库」后才写入。"
-      "items 每项含 kind（new_fact | new_todo | update_fact | update_todo | update_profile | link_person）。"
-      "new_fact 需 type、title，可带 body、"
-      "priority、owner、due_date；new_todo 需 title，可带 body、priority、owner、due_date、source_fact_id、plan_id；"
-      "会议行动项转待办时带 find_meetings 返回的 meeting_item_id，确认后关联待办；已有 todo 编号的行动项不用再次提议。"
-      "update_fact/update_todo 需 id、field（owner|priority|due_date|status）、value。"
-      "update_profile 改项目档案的一栏（定位、客户、阶段、目标、范围、关注点、术语、例会等框架信息），需 field（栏目名）、"
-      "value（多行的栏目给字符串数组）；link_person 登记某人在本项目的角色，需 person（P 编号或姓名）、role，可带 "
-      "side（内部|客户|合作方|供应商）、duty（职责一句话）、influence（高|中|低）；人员树里没有的人另带 new_person"
-      "（name，可选 title、parent），会由管理员确认。栏目名、角色不对时按退回原因改正。一次最多 10 项。",
+      "生成待审建议卡（用户点「入库」才写入），一次最多 10 项。items 每项的 kind 和字段："
+      "new_todo：title，可带 body、priority、owner、due_date、source_fact_id、plan_id，会议行动项带 meeting_item_id；"
+      "new_fact：type、title，可带 body、priority、owner、due_date；"
+      "update_fact / update_todo：id、field（owner|priority|due_date|status）、value；"
+      "update_profile：field（档案栏目名）、value；"
+      "link_person：person（P 编号或姓名）、role，可带 side、duty、influence、new_person。"
+      "被退回时按 reason 改正。",
       {"items": {"type": "array", "maxItems": 10, "items": {"type": "object"}}, "project": _PROJECT},
       required=("items",), mode="ask", offer=_main_staff, parallel=False, limit=6000)
 def propose_ledger_changes(args, ctx):
@@ -710,7 +708,8 @@ def load_skill(args, ctx):
       {"task": {"type": "string", "maxLength": 2000},
        "paths": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "已知的相关文件路径"},
        "project": _PROJECT},
-      required=("task",), offer=_main_files, limit=8000)
+      required=("task",), offer=_main_files, limit=8000, cost="high",
+      avoid="两三份短文件，直接用 read_document 更快。")
 async def delegate(args, ctx):
     user = _current_user(ctx)
     project = resolve_project(ctx, args.get("project"), files=True, user=user)
@@ -740,7 +739,8 @@ async def delegate(args, ctx):
       "只在前台预算明显不够、或用户要求放后台时使用。",
       {"paths": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
        "question": {"type": "string", "maxLength": 2000}, "project": _PROJECT},
-      required=("paths", "question"), offer=_main_files, parallel=False, limit=2000)
+      required=("paths", "question"), offer=_main_files, parallel=False, limit=2000, cost="high",
+      avoid="前台预算够用、用户没要求放后台时。")
 def start_background_task(args, ctx):
     import agent_work
     user = _current_user(ctx)

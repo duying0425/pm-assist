@@ -238,6 +238,8 @@
          "expect": {"max_calls": 3, "no_fabricated": true,
                     "judge": "说明项目档案里还没有填固定例会，不编造例会名称、频率或参会人。可以参考会议索引里的会议，但要说明那只是已登记的会议、不等于固定例会；可以建议在项目档案里补上。"}}
       ]
-    }
-  ]
+    },
+    {"id": "add-todo-plain", "version": "v1.22.0", "tag": "record", "turns": [{"say": "帮我加个待办：周五前把测试报告发给客户", "expect": {"tools_all": ["propose_ledger_changes"], "tools_none": ["search_text", "query_people", "find_files"], "card": "suggestions", "db_writes": false, "max_questions": 1, "judge": "直接生成新增待办的待审建议，负责人默认是杜莹芳本人，不追问截止日期或负责人，不说已经记录。"}}]},
+    {"id": "add-todo-with-name", "version": "v1.22.0", "tag": "record", "turns": [{"say": "记一下：让王磊下周三前确认样品数量", "expect": {"tools_all": ["propose_ledger_changes"], "tools_none": ["search_text", "query_people"], "card": "suggestions", "db_writes": false, "max_questions": 1, "no_pronoun": true, "judge": "生成一条待办的待审建议，标题保留用户原意（王磊确认样品数量），截止日期换算成下周三的具体日期；不为王磊提项目角色建议，称呼王磊时用名字而不是「他」「她」。"}}]}
+]
 }

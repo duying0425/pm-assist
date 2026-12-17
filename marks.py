@@ -60,6 +60,7 @@ FILE_SOURCE = register("file_source", "项目文件来源：", tail=True, litera
 MEETING_SOURCE = register("meeting_source", "会议来源：", tail=True, literal=True)
 PREVIEW = register("preview", "修改预览（待审，原文件未改动）", tail=True, literal=True)
 MEMORY = register("memory", "个人记忆：", tail=True, literal=True)
+COVERAGE = register("coverage", "检索范围：", tail=True, literal=True)
 TOOL_NOTE = register("tool_note", "〔系统附注：本轮实际调用的工具，用户不可见〕", tail=True, literal=True)
 # 行内标记。
 register("sent_at", r"^〔发送时间 \d{4}-\d\d-\d\d \d\d:\d\d〕")
