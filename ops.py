@@ -21,7 +21,7 @@ from typing import Any, Callable
 import access
 import db
 
-_MODULES = ("ops_ledger", "handover", "sessions", "memory", "notify", "accounts", "ops_meetings", "user_keys")
+_MODULES = ("ops_ledger", "handover", "sessions", "memory", "notify", "accounts", "ops_meetings", "user_keys", "feeds")
 
 
 class OpError(Exception):
@@ -38,7 +38,7 @@ HTTP_STATUS = {"not_found": 404, "no_permission": 403, "not_bound": 400, "invali
 
 # ── 谁在调用 ─────────────────────────────────────────────────────
 
-VIAS = ("command", "agent", "web", "card", "mcp", "system")
+VIAS = ("command", "agent", "web", "card", "mcp", "system", "link")   # link：个人密钥链接（只读订阅、看板）
 
 
 @dataclass

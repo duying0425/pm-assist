@@ -24,7 +24,9 @@ import db  # noqa: E402
 import hub_oauth_keys  # noqa: E402
 import hub_resource  # noqa: E402
 import mcp_server  # noqa: E402
+import config  # noqa: E402
 import ops  # noqa: E402
+import user_keys  # noqa: E402
 
 ISSUER = "https://hub.test/hub"
 
@@ -171,6 +173,81 @@ class McpTests(unittest.TestCase):
         data = response.json()
         self.assertEqual(self.url, data["resource"])
         self.assertEqual([ISSUER], [u.rstrip("/") for u in data["authorization_servers"]])
+
+
+class PersonalKeyTests(unittest.TestCase):
+    """个人密钥调 MCP：用途「MCP 只读」「MCP 读写」换成 pm.read / pm.write，之后与 OAuth 一样。"""
+
+    session, tools, call = McpTests.session, McpTests.tools, McpTests.call
+
+    def setUp(self):
+        support.setup_world(self)
+        self.hub = Hub(self.tmp / "keys")
+        self.port = _free_port()
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        self.enterContext(patch.object(config, "MCP_PUBLIC_URL", self.url))
+        self.enterContext(patch.object(config, "INGEST_KEYS", []))
+        self.enterContext(patch("background.spawn"))
+        self.todo = ops.call("todo.add", {"title": "联调接口", "project": "719"},
+                             ops.Principal(db.get_user("pm"), "web"))["id"]
+        app = mcp_server.create_app(self.url, issuer=ISSUER, keys=self.hub.keys)
+        self.base = self.enterContext(serving(app, self.port))
+
+    def key(self, *scopes, who="pm"):
+        return ops.call("key.create", {"scopes": list(scopes)}, ops.Principal(db.get_user(who), "web"))
+
+    def status(self, token):
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+        return httpx2.post(self.url, json=init, headers={
+            "Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}).status_code
+
+    def test_read_key_sees_queries_only(self):
+        made = self.key("mcp.read")
+        names = self.tools(made["key"])
+        self.assertIn("todo_query", names)
+        self.assertNotIn("todo_update", names)
+        result = self.call(made["key"], "todo_update", {"id": self.todo, "status": "done"})
+        self.assertTrue(result.is_error)
+        self.assertEqual("open", db.get_todo(self.todo)["status"])
+        row = db.get_user_key_by_id(made["id"])
+        self.assertEqual(("mcp.read", "127.0.0.1"), (row["last_used_scope"], row["last_used_from"]))
+
+    def test_write_key_writes_as_its_owner_and_is_audited(self):
+        made = self.key("mcp.write")
+        result = self.call(made["key"], "todo_update", {"id": f"T{self.todo}", "status": "done"})
+        self.assertFalse(result.is_error, result.content[0].text)
+        self.assertEqual("done", db.get_todo(self.todo)["status"])
+        with db.get_conn() as conn:
+            row = conn.execute("SELECT op, via, actor FROM op_log ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(("todo.update", "mcp", "pm"), tuple(row))
+        self.assertIn("key_list", self.tools(made["key"]))
+        self.assertNotIn("key_create", self.tools(made["key"]))      # 密钥管不了密钥
+
+    def test_member_key_gets_member_view(self):
+        names = self.tools(self.key("mcp.read", who="member")["key"])
+        self.assertIn("fact_query", names)
+        self.assertNotIn("todo_add", names)
+
+    def test_refused_keys_get_401(self):
+        ingest_only = self.key("ingest")["key"]
+        revoked = self.key("mcp.write")
+        ops.call("key.revoke", {"id": revoked["ref"]}, ops.Principal(db.get_user("pm"), "web"))
+        for label, token in {"ingest only": ingest_only, "revoked": revoked["key"],
+                             "unknown": "pk_" + "x" * 43}.items():
+            with self.subTest(label):
+                self.assertEqual(401, self.status(token))
+
+    def test_owner_deactivated_after_issue_is_refused(self):
+        made = self.key("mcp.read", who="member")
+        db.update_user("member", status="inactive")
+        self.assertEqual(401, self.status(made["key"]))
+
+    def test_key_scopes_hidden_when_mcp_is_off(self):
+        with patch.object(config, "MCP_PUBLIC_URL", ""):
+            names = [s.name for s in user_keys.scopes_for(db.get_user("pm"))]
+        self.assertNotIn("mcp.read", names)
+        self.assertIn("mcp.read", [s.name for s in user_keys.scopes_for(db.get_user("pm"))])
 
 
 class InstallTests(unittest.TestCase):

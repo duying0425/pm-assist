@@ -3,8 +3,12 @@
 - 工具不另写：每个登记的操作就是一个工具，名字把点换成下划线（todo.query → todo_query），
   参数就是操作的 JSON Schema，调用走 ``ops.call(name, args, Principal(via="mcp"))``，权限、项目范围、
   参数转换和审计都与命令、对话、后台一样。以后加操作，MCP 自动多一个工具。
-- 鉴权：Hub（hub_oauth.py）签发的访问令牌（hub_resource.py 验证），``sub`` 是飞书 open_id，对应 users 表。
-  scope ``pm.read`` 可调查询；再有 ``pm.write`` 才列出和调用会改东西的操作。
+- 鉴权两种，都放在 ``Authorization: Bearer`` 里：
+  · Hub（hub_oauth.py）签发的访问令牌（hub_resource.py 验证），``sub`` 是飞书 open_id，对应 users 表；
+    scope ``pm.read`` 可调查询，再有 ``pm.write`` 才列出和调用会改东西的操作。
+  · 个人密钥（user_keys.py，``pk_`` 开头），给不支持 OAuth 的客户端：用途「MCP 只读」等于 ``pm.read``，
+    「MCP 读写」等于 ``pm.read`` + ``pm.write``。密钥只认请求头，不能放进链接。之后的权限、工具清单和审计
+    与 OAuth 完全一样（docs/架构/个人密钥.md）。
 - 调用者按单聊算（台账视角 access.ledger_viewer），当前项目跟着人走（access.private_project），
   会话存档用本人和机器人的私聊（没私聊过就不列这几个工具）。
 - 挂在业务进程上：``install(app)`` 把 ``/mcp`` 和受保护资源元数据（RFC 9728）两条路由加到 FastAPI，
@@ -20,6 +24,8 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
 
+import contextvars
+
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
@@ -29,6 +35,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import CallToolResult, TextContent, Tool, ToolAnnotations
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.routing import Route
 
 import access
@@ -37,6 +44,7 @@ import config
 import db
 import hub_resource
 import ops
+import user_keys
 
 log = logging.getLogger("mcp_server")
 
@@ -44,6 +52,23 @@ SCOPE_READ = "pm.read"
 SCOPE_WRITE = "pm.write"
 MCP_PATH = "/mcp"
 _ARCHIVE_PREFIX = "conversation."     # 会话存档：只在有私聊时开放
+KEY_CLIENT = "personal-key:"           # 个人密钥换出的 AccessToken.client_id 前缀，后接密钥编号
+
+
+def _mcp_enabled(user: dict) -> bool:
+    return bool(config.MCP_PUBLIC_URL) and access.is_active_user(user)
+
+
+_KEY_HOWTO = ("在 MCP 客户端里填服务地址（{url}），请求头 Authorization: Bearer <密钥>。"
+              "只能放在请求头里。").format(url=config.MCP_PUBLIC_URL or "后台配置的 MCP 地址")
+KEY_READ = user_keys.scope(
+    "mcp.read", label="MCP 只读", allow=_mcp_enabled, deny_message="未启用，或服务没有开启 MCP",
+    description="给不支持登录授权的 AI 客户端用：能查你负责项目的待办、风险、会话存档等，不能改。" + _KEY_HOWTO)
+KEY_WRITE = user_keys.scope(
+    "mcp.write", label="MCP 读写", allow=_mcp_enabled, deny_message="未启用，或服务没有开启 MCP",
+    description="同「MCP 只读」，另外能以你的名义改台账（记入审计）。只给信得过的客户端。" + _KEY_HOWTO)
+_SCOPES_FOR_KEY = {KEY_READ.name: {SCOPE_READ}, KEY_WRITE.name: {SCOPE_READ, SCOPE_WRITE}}
+_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("mcp_client_address", default="")
 
 INSTRUCTIONS = """\
 PM 助理：查询和维护你负责的项目台账（待办、风险、里程碑、决策等事项），以及你和 PM 助理的会话存档、个人记忆。
@@ -58,12 +83,16 @@ PM 助理：查询和维护你负责的项目台账（待办、风险、里程�
 # ── 鉴权：Hub 的访问令牌 → MCP SDK 的 AccessToken ───────────────────────
 
 class HubVerifier:
-    """MCP SDK 的 TokenVerifier：令牌不合格返回 None，SDK 答 401 并指向受保护资源元数据。"""
+    """MCP SDK 的 TokenVerifier：令牌不合格返回 None，SDK 答 401 并指向受保护资源元数据。
+
+    ``pk_`` 开头的是个人密钥，其余按 Hub 访问令牌验。"""
 
     def __init__(self, verifier: hub_resource.HubTokenVerifier) -> None:
         self.verifier = verifier
 
     async def verify_token(self, token: str) -> AccessToken | None:
+        if token.startswith(user_keys.PREFIX):
+            return await self._verify_key(token)
         try:
             found = await anyio.to_thread.run_sync(self.verifier.verify, token)
         except hub_resource.Rejected as exc:
@@ -75,13 +104,43 @@ class HubVerifier:
         return AccessToken(token=token, client_id=found.client_id, scopes=sorted(found.scopes),
                            expires_at=found.expires_at, subject=found.open_id, resource=self.verifier.audience)
 
+    async def _verify_key(self, token: str) -> AccessToken | None:
+        source = _SOURCE.get()
+        try:
+            found = await anyio.to_thread.run_sync(functools.partial(
+                user_keys.authenticate, token, tuple(_SCOPES_FOR_KEY), source=source))
+        except user_keys.KeyRefused as exc:
+            log.info("rejected personal key: %s", exc)
+            return None
+        except Exception as exc:
+            log.warning("personal key check failed unexpectedly: %s", type(exc).__name__)
+            return None
+        granted = set().union(*(_SCOPES_FOR_KEY[name] for name in found.granted))
+        return AccessToken(token=token, client_id=f"{KEY_CLIENT}{found.key_id}", scopes=sorted(granted),
+                           expires_at=None, subject=found.user["open_id"], resource=self.verifier.audience)
+
+
+class _RememberClient:
+    """记下请求的来源地址，个人密钥的「最后使用来源」用（TokenVerifier 拿不到请求本身）。"""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            _SOURCE.set(user_keys.client_address(Request(scope)))
+        await self.app(scope, receive, send)
+
 
 def _caller() -> tuple[ops.Principal, frozenset[str]]:
     """本次请求的调用者和 scope。账号要在 PM 助理里启用（成员、PM 或管理员）。"""
     access_token = get_access_token()
     if access_token is None or not access_token.subject:
         raise ToolError("请求没有通过身份验证。")
-    user = db.get_user(accounts.from_feishu(access_token.subject))  # Hub 令牌的 sub 是飞书 open_id
+    if (access_token.client_id or "").startswith(KEY_CLIENT):
+        user = db.get_user(access_token.subject)                     # 个人密钥：sub 就是账号编号
+    else:
+        user = db.get_user(accounts.from_feishu(access_token.subject))  # Hub 令牌的 sub 是飞书 open_id
     if not access.is_active_user(user):
         raise ToolError("你的飞书账号还没有在 PM 助理里启用：请先在飞书里给 PM 助理发 /start 申请加入项目。")
     principal = ops.Principal(user, "mcp", "p2p", access.private_project(user),
@@ -184,12 +243,14 @@ def create_app(public_url: str, *, issuer: str, jwks_url: str = "", allowed: lis
         auth=AuthSettings(issuer_url=issuer, resource_server_url=public_url, required_scopes=[SCOPE_READ],
                           validate_token_resource=False),     # aud 已由 HubTokenVerifier 核对
     )
-    return server.streamable_http_app(
+    app = server.streamable_http_app(
         streamable_http_path=path, json_response=True, stateless_http=True,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True, allowed_hosts=allowed_hosts(public_url, allowed or []),
             allowed_origins=allowed_origins(public_url)),
     )
+    app.add_middleware(_RememberClient)
+    return app
 
 
 def install(app) -> Starlette | None:
