@@ -15,6 +15,7 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import access
+import accounts
 import agent
 import ai_client
 import absorb
@@ -43,6 +44,8 @@ import trust
 import workspace
 from intake_handlers import meetings
 from web_admin import router as admin_router
+import web_app
+import web_auth
 from config import (
     ADMIN_OPEN_IDS,
     FEISHU_APP_ID,
@@ -372,6 +375,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(admin_router)
+app.include_router(web_auth.router)
+app.include_router(web_app.router)
 MCP_APP = mcp_server.install(app)     # 外部 AI 的 MCP 入口；没配置 MCP_PUBLIC_URL 时为 None
 
 
@@ -554,7 +559,7 @@ async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTask
         return None
     chat_id = payload.get("context", {}).get("open_chat_id") or payload.get("open_chat_id") or ""
     status, saved = await asyncio.to_thread(agent.decide_continuation, str(value.get("continuation_id", "")),
-                                            feishu.card_operator(payload), chat_id, resume=action == "agent_continue")
+                                            _card_actor(payload), chat_id, resume=action == "agent_continue")
     if saved:
         background_tasks.add_task(_resume_agent_turn, saved)
     return feishu.continuation_response(status)
@@ -619,7 +624,7 @@ async def _handle_card_callback(body: dict) -> dict:
     chat_id = value.get("chat_id", "")
     log.info("card callback action=%s chat_id=%s", action, chat_id)
 
-    actor = feishu.card_operator(body)
+    actor = _card_actor(body)
     answer = _module_card(action, value, actor, body.get("open_message_id", ""), body.get("action", {}).get("form_value"))
     if answer:
         return await answer
@@ -666,7 +671,7 @@ async def _handle_card_trigger(event: dict) -> dict:
         chat_id = value.get("chat_id", "")
         log.info("card trigger action=%s chat_id=%s", action, chat_id)
 
-        actor = feishu.card_operator(event)
+        actor = _card_actor(event)
         message_id = event.get("context", {}).get("open_message_id", "")
         answer = _module_card(action, value, actor, message_id, event.get("action", {}).get("form_value"))
         if answer:
@@ -845,15 +850,16 @@ async def handle_message(event: dict):
 async def _handle_bot_menu(event: dict):
     """处理机器人快捷菜单点击事件（application.bot.menu_v6）。"""
     try:
-        open_id = event.get("operator", {}).get("operator_id", {}).get("open_id", "")
+        feishu_open_id = event.get("operator", {}).get("operator_id", {}).get("open_id", "")
         event_key = event.get("event_key", "")
-        if not open_id or not event_key:
+        if not feishu_open_id or not event_key:
             return
+        open_id = accounts.from_feishu(feishu_open_id)
 
         log.info("bot_menu event_key=%s open_id=%s", event_key, open_id)
 
         async def send(content):
-            await feishu.send_reply_to_user(open_id, content, FEISHU_APP_ID, FEISHU_APP_SECRET)
+            await feishu.send_reply_to_user(feishu_open_id, content, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
         user = _get_or_init_user(open_id, "")
         user_role = user.get("role", "unknown")
@@ -995,6 +1001,17 @@ def _unbound_reply(chat_type: str) -> str:
     return _UNBOUND_GROUP_REPLY if chat_type == "group" else _UNBOUND_REPLY
 
 
+def _card_actor(payload: dict) -> str:
+    """卡片回调的操作人：飞书 open_id 换成账号编号（accounts.from_feishu）。"""
+    return accounts.from_feishu(feishu.card_operator(payload))
+
+
+async def _feishu_name(open_id: str) -> str:
+    """账号的飞书姓名；没绑定飞书的账号返回空串。"""
+    feishu_open_id = accounts.feishu_id(open_id)
+    return await feishu.get_user_name(feishu_open_id, FEISHU_APP_ID, FEISHU_APP_SECRET) if feishu_open_id else ""
+
+
 def _get_or_init_user(open_id: str, name: str) -> dict:
     """获取用户信息；若是 .env 里配置的 admin 则自动注册为 super_admin。"""
     user = db.get_user(open_id)
@@ -1102,7 +1119,7 @@ def _extract_message_text(message: dict) -> str:
                     uname = node.get("user_name", "")
                     if uid != BOT_OPEN_ID:
                         if uid and uname:
-                            db.upsert_person(uid, uname)
+                            db.upsert_person(accounts.from_feishu(uid), uname)
                         inline.append(f"@{uname}" if uname else "")
                 elif tag == "a":
                     inline.append(node.get("text", ""))
@@ -1114,7 +1131,7 @@ def _extract_message_text(message: dict) -> str:
             open_id = _mention_open_id(mention)
             name = mention.get("name", "")
             if open_id and name and open_id != BOT_OPEN_ID:
-                db.upsert_person(open_id, name)
+                db.upsert_person(accounts.from_feishu(open_id), name)
         return text
 
     if msg_type == "text":
@@ -1131,7 +1148,7 @@ def _extract_message_text(message: dict) -> str:
             else:
                 name = mention.get("name", "")
                 if open_id and name:
-                    db.upsert_person(open_id, name)
+                    db.upsert_person(accounts.from_feishu(open_id), name)
                 text = text.replace(key, f"@{name}" if name else "").strip()
         return text
 
@@ -1150,7 +1167,7 @@ def _referenced_message_id(message: dict) -> str:
 def _message_sender_open_id(message: dict) -> str:
     sender = message.get("sender", {})
     sender_id = sender.get("sender_id") or {}
-    return (
+    return accounts.from_feishu(
         sender_id.get("open_id", "")
         or sender.get("open_id", "")
         or (sender.get("id", "") if sender.get("id_type") == "open_id" else "")
@@ -1166,7 +1183,7 @@ async def _message_sender_label(message: dict) -> str:
         cached_user = db.get_user(open_id)
         name = (cached_user or {}).get("name", "")
     if not name and open_id:
-        name = await feishu.get_user_name(open_id, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        name = await _feishu_name(open_id)
     if name and open_id:
         db.upsert_person(open_id, name)
         return f"{name}（open_id: {open_id}）"
@@ -1226,7 +1243,7 @@ async def _handle_message(event: dict):
     msg_type = message.get("message_type", "")
     chat_id = message.get("chat_id", "")
     chat_type = message.get("chat_type", "")
-    sender_open_id = sender.get("sender_id", {}).get("open_id", "")
+    sender_open_id = accounts.from_feishu(sender.get("sender_id", {}).get("open_id", ""))
 
     log.info(
         "chat_id=%s sender=%s msg_type=%s chat_type=%s message_id=%s parent_id=%s root_id=%s",
@@ -1588,7 +1605,7 @@ async def _handle_join(text: str, sender_open_id: str, user: dict) -> str:
                 "用 /project 查看和切换。")
 
     async def applicant_name() -> str:
-        return (user.get("name") or await feishu.get_user_name(sender_open_id, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        return (user.get("name") or await _feishu_name(sender_open_id)
                 or sender_open_id[:8])
 
     # 已注册的人再加入项目：每个项目一张审批卡，角色不变

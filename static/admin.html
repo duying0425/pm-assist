@@ -199,6 +199,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
       <span class="toolbar-label">用户管理</span>
       <span id="users-count" style="font-size:12px;color:var(--muted)"></span>
       <span id="pending-badge"></span>
+      <button id="account-add" class="btn btn-sm" style="margin-left:auto;display:none" onclick="openAddAccount()">新建账号（不用飞书）</button>
     </div>
     <div class="table-wrap">
       <table>
@@ -587,10 +588,11 @@ function collectTodo(){return{title:document.getElementById('t-title').value.tri
 async function loadUsers(){
   lastUsers=await api('GET','/users');
   document.getElementById('users-count').textContent=lastUsers.length+' 条';
+  document.getElementById('account-add').style.display=isAdmin()?'':'none';
   const pending=lastUsers.filter(u=>u.status==='pending');
   document.getElementById('pending-badge').innerHTML=pending.length?bdg(pending.length+' 待审批','#fef3c7','#92400e'):'';
   document.getElementById('users-tbody').innerHTML=lastUsers.map(u=>`<tr style="${u.status==='pending'?'background:#fffbeb':''}">
-    <td><div class="title-cell">${esc(u.name||'(未知)')}</div><div class="body-preview" style="font-family:monospace;font-size:11px">${esc(u.open_id)}</div></td>
+    <td><div class="title-cell">${esc(u.name||'(未知)')}</div><div class="body-preview" style="font-family:monospace;font-size:11px">${esc(u.open_id)}</div>${loginLine(u)}</td>
     <td>${rbdg(u.role)}</td>
     <td>${esc((u.projects&&u.projects.length?u.projects:[u.project||'—']).join('、'))}</td>
     <td>${usbdg(u.status)}</td>
@@ -598,9 +600,24 @@ async function loadUsers(){
     <td class="date">${fd(u.created_at)}</td>
     <td><div class="actions">${currentUser.role==='super_admin'?(u.status==='pending'
       ?`<button class="btn btn-sm btn-success-ghost" onclick="approveUser('${escA(u.open_id)}','${escA(u.role)}','${escA(u.project)}')">批准</button><button class="btn btn-sm btn-danger-ghost" onclick="rejectUser('${escA(u.open_id)}')">拒绝</button>`
-      :`<button class="btn btn-sm" onclick="editUser('${escA(u.open_id)}')">编辑</button>`)
+      :`<button class="btn btn-sm" onclick="editUser('${escA(u.open_id)}')">编辑</button>${u.status==='active'?`<button class="btn btn-sm" title="生成设置或重设口令的一次性链接" onclick="inviteAccount('${escA(u.open_id)}')">口令链接</button>`:''}`)
     :''}</div></td>
   </tr>`).join('');
+}
+function loginLine(u){const l=u.logins||{};const parts=[];if(l.feishu)parts.push('飞书');if(l.login)parts.push('登录名 '+l.login);return parts.length?`<div class="body-preview" style="font-size:11px">${esc(parts.join(' · '))}</div>`:'';}
+function openAddAccount(){
+  openModal('新建账号（不用飞书）',`
+  <div class="fg"><label>姓名</label><input id="n-name"></div>
+  <div class="form-row">
+    <div class="fg"><label>角色</label><select id="n-role">${['member','pm'].map(r=>`<option value="${r}">${ROLE_ZH[r]}</option>`).join('')}</select></div>
+    <div class="fg"><label>项目</label><select id="n-project">${projects.filter(p=>p.active).map(p=>`<option value="${escA(p.name)}">${esc(p.name)}</option>`).join('')}</select></div>
+  </div>
+  <p class="body-preview">建好后会生成一个设置口令的链接（72 小时有效），请自己发给对方。对方以后也可以在网页端绑定飞书。</p>`,
+  async()=>{const a=await api('POST','/accounts',{name:document.getElementById('n-name').value.trim(),role:document.getElementById('n-role').value,project:document.getElementById('n-project').value});await inviteAccount(a.open_id);loadUsers();});
+}
+async function inviteAccount(oid){
+  const r=await api('POST',`/accounts/${encodeURIComponent(oid)}/invite`);
+  setTimeout(()=>openModal('设置口令的链接',`<p>请把这个链接发给对方，${r.hours} 小时内有效，只能用一次；之前发过的链接作废。</p><div class="fg"><input readonly value="${escA(r.link)}" onclick="this.select()"></div>`,null),0);
 }
 async function approveUser(oid,role,project){await api('PATCH',`/users/${encodeURIComponent(oid)}`,{status:'active',role,project});loadUsers();}
 async function rejectUser(oid){if(!confirm('确认拒绝此用户？'))return;await api('PATCH',`/users/${encodeURIComponent(oid)}`,{status:'rejected'});loadUsers();}

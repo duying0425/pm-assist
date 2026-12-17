@@ -52,6 +52,7 @@ ADMIN_REDIRECT_URI = os.getenv("ADMIN_REDIRECT_URI", "https://pm.tmhcorps.cn/adm
 # ── MCP：外部 AI（Claude、Codex 等）调用操作层（mcp_server.py，挂在业务进程上）──
 # 对外完整地址，如 https://pm.tmhcorps.cn/mcp；不配置就不开放 MCP。
 # 同一地址要登记成 hub_config.json 里 oauth.resources 的一项（scope：pm.read、pm.write）。
+WEB_PUBLIC_URL = os.getenv("WEB_PUBLIC_URL", "https://pm.tmhcorps.cn").strip().rstrip("/")  # 网页端链接（设置口令等）
 MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").strip().rstrip("/")
 # 签发访问令牌的 Hub（issuer）与其公钥地址
 MCP_OAUTH_ISSUER = os.getenv("MCP_OAUTH_ISSUER", "https://pm.tmhcorps.cn/hub").strip().rstrip("/")

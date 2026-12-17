@@ -32,6 +32,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 import access
+import accounts
 import config
 import db
 import hub_resource
@@ -80,7 +81,7 @@ def _caller() -> tuple[ops.Principal, frozenset[str]]:
     access_token = get_access_token()
     if access_token is None or not access_token.subject:
         raise ToolError("请求没有通过身份验证。")
-    user = db.get_user(access_token.subject)
+    user = db.get_user(accounts.from_feishu(access_token.subject))  # Hub 令牌的 sub 是飞书 open_id
     if not access.is_active_user(user):
         raise ToolError("你的飞书账号还没有在 PM 助理里启用：请先在飞书里给 PM 助理发 /start 申请加入项目。")
     principal = ops.Principal(user, "mcp", "p2p", access.private_project(user),

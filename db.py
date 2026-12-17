@@ -748,10 +748,46 @@ def _down_outbox(conn):
     conn.execute("DROP TABLE IF EXISTS outbox")
 
 
+def _up_user_identities(conn):
+    """中性账号：人的编号（users.open_id 列，名字是历史原因）和登录方式分开。
+
+    user_identities：登录方式 → 编号。provider=feishu 时 subject 是飞书 open_id，password 时是登录名（小写），
+    secret 是口令哈希。老账号的编号就是当初的飞书 open_id，不另建记录（没有绑定记录的非 u_ 编号即本人飞书 open_id）。
+    account_invites：设置口令的一次性链接（只存哈希）。"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_identities (
+            provider    TEXT NOT NULL,
+            subject     TEXT NOT NULL,
+            open_id     TEXT NOT NULL,                                -- 账号编号（users.open_id）
+            secret      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            updated_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (provider, subject)
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities(open_id, provider)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS account_invites (
+            token_hash  TEXT PRIMARY KEY,
+            open_id     TEXT NOT NULL,
+            created_by  TEXT NOT NULL DEFAULT '',
+            expires_at  TEXT NOT NULL,
+            used_at     TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        )""")
+
+
+def _down_user_identities(conn):
+    """撤回：删两张表。新建的 u_ 账号留在 users 里，旧版没有它们的登录方式，只能在后台停用；
+    绑定了飞书的 u_ 账号撤回后，本人再从飞书来会被当成新用户。"""
+    conn.execute("DROP TABLE IF EXISTS account_invites")
+    conn.execute("DROP TABLE IF EXISTS user_identities")
+
+
 MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
               ("chat_sessions", _up_chat_sessions, _down_chat_sessions),
               ("project_background", _up_project_background, _down_project_background),
-              ("outbox", _up_outbox, _down_outbox))
+              ("outbox", _up_outbox, _down_outbox),
+              ("user_identities", _up_user_identities, _down_user_identities))
 
 
 def _migration_table(conn):
@@ -2377,6 +2413,61 @@ def list_chat_bindings() -> list:
 
 
 # ── 用户管理 CRUD ─────────────────────────────────────────
+
+
+# ── 账号与登录方式（accounts.py）────────────────────────────────
+
+def find_identity(provider: str, subject: str) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM user_identities WHERE provider=? AND subject=?",
+                           (provider, subject)).fetchone()
+        return dict(row) if row else None
+
+
+def identities_of(open_id: str) -> list[dict]:
+    with closing(get_conn()) as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM user_identities WHERE open_id=? ORDER BY provider, created_at", (open_id,))]
+
+
+def add_identity(provider: str, subject: str, open_id: str, secret: str = "") -> None:
+    """登记一种登录方式；同一 (provider, subject) 已经登记过会抛 sqlite3.IntegrityError。"""
+    with closing(get_conn()) as conn, conn:
+        conn.execute("INSERT INTO user_identities(provider, subject, open_id, secret) VALUES(?,?,?,?)",
+                     (provider, subject, open_id, secret))
+
+
+def set_identity_secret(provider: str, subject: str, secret: str) -> None:
+    with closing(get_conn()) as conn, conn:
+        conn.execute("UPDATE user_identities SET secret=?, updated_at=datetime('now','localtime')"
+                     " WHERE provider=? AND subject=?", (secret, provider, subject))
+
+
+def remove_identities(open_id: str, provider: str) -> int:
+    with closing(get_conn()) as conn, conn:
+        return conn.execute("DELETE FROM user_identities WHERE open_id=? AND provider=?",
+                            (open_id, provider)).rowcount
+
+
+def add_invite(token_hash: str, open_id: str, expires_at: str, created_by: str = "") -> None:
+    with closing(get_conn()) as conn, conn:
+        conn.execute("UPDATE account_invites SET used_at='superseded' WHERE open_id=? AND used_at=''", (open_id,))
+        conn.execute("INSERT INTO account_invites(token_hash, open_id, created_by, expires_at) VALUES(?,?,?,?)",
+                     (token_hash, open_id, created_by, expires_at))
+
+
+def get_invite(token_hash: str) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM account_invites WHERE token_hash=?", (token_hash,)).fetchone()
+        return dict(row) if row else None
+
+
+def use_invite(token_hash: str, now: str) -> bool:
+    """标记链接已用；已经用过、作废或过期时返回 False（并发时只有一个成功）。"""
+    with closing(get_conn()) as conn, conn:
+        return conn.execute("UPDATE account_invites SET used_at=? WHERE token_hash=? AND used_at='' AND expires_at>?",
+                            (now, token_hash, now)).rowcount == 1
+
 
 def get_user(open_id: str, *, conn=None) -> dict | None:
     with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
