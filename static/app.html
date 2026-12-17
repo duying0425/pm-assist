@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PM 助理</title>
+<style>
+  :root { --blue:#3370ff; --line:#e5e6eb; --muted:#8f959e; --bg:#f5f6f7; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"PingFang SC",sans-serif; color:#1f2329; background:var(--bg); }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:#fff; border-bottom:1px solid var(--line); }
+  header .name { font-weight:600; }
+  header .sp { flex:1; }
+  header a, header button.link { color:var(--blue); text-decoration:none; background:none; border:0; cursor:pointer; font:inherit; }
+  main { display:flex; max-width:1100px; margin:0 auto; height:calc(100vh - 49px); }
+  #chat { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #log { flex:1; overflow-y:auto; padding:16px; }
+  .msg { max-width:80%; margin:8px 0; padding:10px 12px; border-radius:10px; line-height:1.55; white-space:normal; word-break:break-word; }
+  .me { margin-left:auto; background:var(--blue); color:#fff; }
+  .bot { background:#fff; border:1px solid var(--line); }
+  .bot.private::after { content:"含项目资料，请勿外传"; display:block; margin-top:6px; font-size:12px; color:var(--muted); }
+  .card { max-width:80%; margin:8px 0; background:#fff; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .card h4 { margin:0; padding:8px 12px; font-size:14px; }
+  .card .b { padding:4px 12px 10px; }
+  .card .row { display:flex; gap:8px; align-items:center; padding:6px 0; border-bottom:1px dashed var(--line); }
+  .card .row > div { flex:1; }
+  .card hr { border:0; border-top:1px solid var(--line); margin:8px 0; }
+  .card .head { font-weight:600; margin-top:8px; }
+  .tone-blue h4,.tone-wathet h4 { background:#e1eaff; } .tone-green h4,.tone-turquoise h4 { background:#d9f5d6; }
+  .tone-yellow h4,.tone-orange h4 { background:#fff3d6; } .tone-red h4 { background:#fde2e2; }
+  .tone-purple h4 { background:#ece2fe; } .tone-grey h4 { background:#eff0f1; }
+  button.btn { padding:5px 12px; border-radius:6px; border:1px solid #c9cdd4; background:#fff; cursor:pointer; margin:4px 6px 0 0; }
+  button.btn.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
+  button.btn.danger { color:#d83931; border-color:#d83931; }
+  button:disabled { opacity:.5; cursor:default; }
+  form#ask { display:flex; gap:8px; padding:12px 16px; background:#fff; border-top:1px solid var(--line); }
+  textarea { flex:1; resize:none; height:56px; padding:8px; border:1px solid #c9cdd4; border-radius:6px; font:inherit; }
+  form#ask button { padding:0 18px; border:0; border-radius:6px; background:var(--blue); color:#fff; cursor:pointer; }
+  aside { width:300px; border-left:1px solid var(--line); background:#fff; overflow-y:auto; padding:12px; }
+  aside h3 { margin:4px 0 8px; font-size:15px; }
+  .notice { padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; cursor:pointer; }
+  .notice.unread .t::before { content:"● "; color:var(--blue); }
+  .notice .m { color:var(--muted); font-size:12px; }
+  .toast { position:fixed; left:50%; top:60px; transform:translateX(-50%); background:#1f2329; color:#fff; padding:6px 14px; border-radius:6px; font-size:13px; }
+  .hint { color:var(--muted); font-size:13px; text-align:center; margin:24px 0; }
+  @media (max-width:760px) { aside { display:none; } .msg,.card { max-width:95%; } }
+</style>
+</head>
+<body>
+<header>
+  <span class="name" id="who">PM 助理</span><span id="proj" class="m"></span>
+  <span class="sp"></span>
+  <button class="link" id="new">新对话</button>
+  <span id="bind"></span>
+  <a href="/app/logout">退出</a>
+</header>
+<main>
+  <section id="chat">
+    <div id="log"><p class="hint">直接问项目情况、让我查资料或记事项。命令请在飞书里发。</p></div>
+    <form id="ask"><textarea id="text" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea><button>发送</button></form>
+  </section>
+  <aside><h3>通知</h3><div id="notices"></div></aside>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const log = $("#log");
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+// 有限 Markdown：加粗、行内代码、换行；其余原样显示
+function md(s) { return esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\n/g, "<br>"); }
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  if (r.status === 401) { location.href = "/app/login?next=/app/"; throw new Error("未登录"); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || ("出错了（" + r.status + "）"));
+  return data;
+}
+function toast(text) {
+  if (!text) return;
+  const el = document.createElement("div"); el.className = "toast"; el.textContent = text;
+  document.body.appendChild(el); setTimeout(() => el.remove(), 2500);
+}
+function scroll() { log.scrollTop = log.scrollHeight; }
+function bubble(cls, html) {
+  const el = document.createElement("div"); el.className = "msg " + cls; el.innerHTML = html;
+  log.appendChild(el); scroll(); return el;
+}
+
+function button(b, card) {
+  const el = document.createElement("button");
+  el.className = "btn " + (b.style || "default"); el.textContent = b.label;
+  el.onclick = () => press(b.value, card);
+  return el;
+}
+// 视图（views.py）→ HTML
+function viewEl(v, into) {
+  const card = into || document.createElement("div");
+  card.className = "card tone-" + (v.tone || "blue"); card.innerHTML = "";
+  if (v.text !== undefined && !v.blocks) { card.innerHTML = "<div class='b'>" + md(v.text) + "</div>"; return card; }
+  const h = document.createElement("h4"); h.textContent = v.title; card.appendChild(h);
+  const body = document.createElement("div"); body.className = "b"; card.appendChild(body);
+  for (const blk of v.blocks) {
+    if (blk.type === "text") { const d = document.createElement("div"); d.innerHTML = md(blk.text); body.appendChild(d); }
+    else if (blk.type === "heading") { const d = document.createElement("div"); d.className = "head"; d.textContent = blk.text; body.appendChild(d); }
+    else if (blk.type === "divider") body.appendChild(document.createElement("hr"));
+    else if (blk.type === "actions") { const d = document.createElement("div"); blk.actions.forEach(b => d.appendChild(button(b, card))); body.appendChild(d); }
+    else if (blk.type === "item") {
+      const row = document.createElement("div"); row.className = "row";
+      const t = document.createElement("div"); t.innerHTML = md(blk.text); row.appendChild(t);
+      blk.actions.forEach(b => row.appendChild(button(b, card))); body.appendChild(row);
+    }
+  }
+  return card;
+}
+function showCard(v) { log.appendChild(viewEl(v)); scroll(); }
+function showTurn(t) {
+  const el = bubble("bot" + (t.private ? " private" : ""), md(t.reply));
+  (t.followups || []).forEach(showCard);
+  return el;
+}
+
+async function press(value, card) {
+  card.querySelectorAll("button").forEach(b => b.disabled = true);
+  const waiting = (value.action === "agent_continue" || value.action === "clarify_option") ? bubble("bot", "思考中…") : null;
+  try {
+    const r = await api("/app/api/action", {value});
+    toast(r.toast);
+    if (r.card) viewEl(r.card, card);
+    if (waiting) waiting.remove();
+    if (r.turn) showTurn(r.turn);
+  } catch (e) {
+    if (waiting) waiting.remove();
+    toast(e.message); card.querySelectorAll("button").forEach(b => b.disabled = false);
+  }
+}
+
+$("#ask").onsubmit = async ev => {
+  ev.preventDefault();
+  const text = $("#text").value.trim(); if (!text) return;
+  $("#text").value = ""; bubble("me", md(text));
+  const waiting = bubble("bot", "思考中…（复杂的问题可能要一两分钟）");
+  try { const t = await api("/app/api/chat", {text}); waiting.remove(); showTurn(t); }
+  catch (e) { waiting.innerHTML = md("⚠️ " + e.message); }
+  loadNotices();
+};
+$("#text").onkeydown = ev => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); $("#ask").requestSubmit(); } };
+$("#new").onclick = async () => {
+  try { await api("/app/api/new", {}); log.innerHTML = "<p class='hint'>新对话开始了。之前的对话留在会话存档里。</p>"; }
+  catch (e) { toast(e.message); }
+};
+
+async function loadNotices() {
+  try {
+    const r = await api("/app/api/notices");
+    const box = $("#notices"); box.innerHTML = r.items.length ? "" : "<p class='m'>还没有通知。</p>";
+    for (const n of r.items) {
+      const el = document.createElement("div"); el.className = "notice" + (n.read ? "" : " unread");
+      el.innerHTML = "<div class='t'>" + esc(n.kind_name) + (n.project ? " · " + esc(n.project) : "") + "</div>"
+        + "<div>" + esc(n.preview) + "</div><div class='m'>" + esc(n.created_at) + "</div>";
+      el.onclick = async () => {
+        if (n.view) showCard(n.view); else bubble("bot", md(n.preview));
+        if (!n.read) { await api("/app/api/notices/read", {ids:[n.id]}).catch(() => {}); loadNotices(); }
+      };
+      box.appendChild(el);
+    }
+  } catch (e) { /* 通知加载失败不影响对话 */ }
+}
+
+(async () => {
+  try {
+    const me = await api("/app/api/me");
+    $("#who").textContent = me.name || "PM 助理";
+    $("#proj").textContent = me.project ? "· " + me.project : "";
+    if (!me.feishu_bound) $("#bind").innerHTML = "<a href='/app/bind-feishu'>绑定飞书</a>";
+  } catch (e) {}
+  loadNotices();
+})();
+</script>
+</body>
+</html>
