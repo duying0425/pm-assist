@@ -559,94 +559,6 @@ def card_project_rejected_response(name: str, proj_name: str) -> dict:
 
 # ── Merge 确认卡片 ─────────────────────────────────────────────
 
-def build_merge_confirm_card(merges: list[dict], chat_id: str,
-                             saved_count: int = 0) -> dict:
-    elements = []
-    for i, item in enumerate(merges[:10]):
-        keep_id = item.get("keep_id", "")
-        merge_ids = item.get("merge_ids", [])
-        reason = item.get("reason", "")
-        append_text = item.get("append_text", "")
-        append_preview = append_text if len(append_text) <= 70 else append_text[:67] + "…"
-        merge_text = ", ".join(f"#{mid}" for mid in merge_ids)
-
-        elements.append({
-            "tag": "column_set",
-            "flex_mode": "none",
-            "columns": [
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 5,
-                    "elements": [_lark_div(
-                        f"**{i + 1}. 合并到 #{keep_id}**\n"
-                        f"合入：{merge_text}\n"
-                        f"原因：{reason}\n"
-                        f"追加：{append_preview}"
-                    )],
-                },
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 1,
-                    "elements": [{
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "合并"},
-                        "type": "primary",
-                        "value": {
-                            "action": "merge_one",
-                            "chat_id": chat_id,
-                            "index": i,
-                            "saved_count": saved_count,
-                        },
-                    }],
-                },
-            ],
-        })
-
-    title_text = (f"✅ 已合并 {saved_count} 组，还剩 {len(merges)} 组"
-                  if saved_count > 0
-                  else f"🔀 建议合并 {len(merges)} 组信息")
-    elements.extend([
-        {"tag": "hr"},
-        _button_row([
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "✓ 全部合并"},
-                "type": "primary",
-                "value": {"action": "merge_all", "chat_id": chat_id,
-                          "saved_count": saved_count},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "✗ 跳过"},
-                "type": "danger",
-                "value": {"action": "skip_merges", "chat_id": chat_id},
-            },
-        ]),
-    ])
-    header_color = "green" if saved_count > 0 else "blue"
-    return _card(elements, header=_header(title_text, header_color), forward=False)
-
-
-def card_merge_saved_response(count: int) -> dict:
-    return _resp("success", f"已合并 {count} 组信息",
-                 [_md(f"✅ 已合并 {count} 组信息。")])
-
-
-def card_merge_one_saved_response(item: dict, remaining: list[dict],
-                                  chat_id: str, saved_count: int) -> dict:
-    updated = build_merge_confirm_card(remaining, chat_id, saved_count)
-    return {
-        "toast": {"type": "success", "content": f"已合并到 #{item.get('keep_id')}"},
-        "card": {"type": "raw", "data": updated},
-    }
-
-
-def card_merge_skipped_response() -> dict:
-    return _resp("info", "已跳过", [_md("⏭ 已跳过合并建议。")])
-
-
 # ── Risk/Todo 清洗动作确认卡片 ────────────────────────────────
 
 _ACTION_LABELS = {
@@ -655,95 +567,6 @@ _ACTION_LABELS = {
     ("todo", "done"): "完成待办",
     ("todo", "cancel"): "取消待办",
 }
-
-
-def build_action_confirm_card(actions: list[dict], chat_id: str,
-                              saved_count: int = 0) -> dict:
-    elements = []
-    for i, item in enumerate(actions[:10]):
-        kind = item.get("kind", "")
-        action = item.get("action", "")
-        item_id = item.get("id", "")
-        title = item.get("title", "")
-        reason = item.get("reason", "")
-        label = _ACTION_LABELS.get((kind, action), f"{kind}.{action}")
-        prefix = "#T" if kind == "todo" else "#"
-        type_label = item.get("type_label", "")
-        type_tag = f"[{type_label}] " if type_label else ""
-
-        elements.append({
-            "tag": "column_set",
-            "flex_mode": "none",
-            "columns": [
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 5,
-                    "elements": [_lark_div(
-                        f"**{i + 1}. {label}** {type_tag}{prefix}{item_id} {title}\n"
-                        f"原因：{reason}"
-                    )],
-                },
-                {
-                    "tag": "column",
-                    "width": "weighted",
-                    "weight": 1,
-                    "elements": [{
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": label[:4]},
-                        "type": "primary",
-                        "value": {
-                            "action": "review_action_one",
-                            "chat_id": chat_id,
-                            "index": i,
-                            "saved_count": saved_count,
-                        },
-                    }],
-                },
-            ],
-        })
-
-    title_text = (f"✅ 已处理 {saved_count} 项，还剩 {len(actions)} 项"
-                  if saved_count > 0
-                  else f"⚙️ 建议处理 {len(actions)} 项风险/待办")
-    elements.extend([
-        {"tag": "hr"},
-        _button_row([
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "✓ 全部处理"},
-                "type": "primary",
-                "value": {"action": "review_action_all", "chat_id": chat_id,
-                          "saved_count": saved_count},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "✗ 跳过"},
-                "type": "danger",
-                "value": {"action": "skip_review_actions", "chat_id": chat_id},
-            },
-        ]),
-    ])
-    header_color = "green" if saved_count > 0 else "blue"
-    return _card(elements, header=_header(title_text, header_color), forward=False)
-
-
-def card_action_saved_response(count: int) -> dict:
-    return _resp("success", f"已处理 {count} 项",
-                 [_md(f"✅ 已处理 {count} 项风险/待办。")])
-
-
-def card_action_one_saved_response(item: dict, remaining: list[dict],
-                                   chat_id: str, saved_count: int) -> dict:
-    updated = build_action_confirm_card(remaining, chat_id, saved_count)
-    return {
-        "toast": {"type": "success", "content": f"已处理：{item.get('title', '')[:20]}"},
-        "card": {"type": "raw", "data": updated},
-    }
-
-
-def card_action_skipped_response() -> dict:
-    return _resp("info", "已跳过", [_md("⏭ 已跳过风险/待办处理建议。")])
 
 
 # ── 结构化查询卡片 builder ────────────────────────────────────
@@ -771,7 +594,7 @@ _TYPE_TAG = {
 }
 
 
-# ── 建议卡片：待审建议卡（candidates）与洗盘建议卡（pending_commands）共用分组 ──────────
+# ── 建议卡片：待审建议卡（candidates）的分组 ──────────
 
 _SUGGESTION_SECTIONS = [
     ("risk_fact",    "⚠️ 风险 / 问题"),
@@ -784,15 +607,7 @@ _SUGGESTION_SECTIONS = [
     ("person",       "👤 人员与组织"),
     ("profile",      "🗂 项目档案与干系人"),
     ("merge",        "🔀 合并建议"),
-    ("wash_action",  "⚙️ 清洗建议"),
 ]
-
-_REVIEW_ACTION_LABELS = {
-    "close": "关闭风险", "archive": "归档信息",
-    "done": "完成待办", "cancel": "取消待办",
-    "add": "新增待办",
-}
-
 
 _SECTION_KEYS = {key for key, _ in _SUGGESTION_SECTIONS}
 
@@ -811,10 +626,6 @@ def _suggestion_group(item: dict) -> str:
         return "update"
     if kind in ("new_person", "update_person"):
         return "person"
-    if kind == "merge_fact":
-        return "merge"
-    if kind == "review_action":
-        return "wash_action"
     ftype = item.get("type", "knowledge")
     if ftype in ("risk", "issue", "blocker", "dependency"):
         return "risk_fact"
@@ -866,26 +677,6 @@ def _suggestion_row_text(item: dict) -> str:
     if kind == "new_schedule":
         return f"**{item.get('when_text', '')}**{status_tag}\n{item.get('title', '')}\n首次：{item.get('first_run', '')}"
 
-    if kind == "merge_fact":
-        keep_id = item.get("keep_id", "")
-        merge_ids = item.get("merge_ids", [])
-        from_str = "、".join(f"#{mid}" for mid in merge_ids)
-        reason = (item.get("reason") or "")[:50]
-        return f"**合并到 #{keep_id}**{status_tag}  合入 {from_str}\n{reason}"
-
-    if kind == "review_action":
-        sub_kind = item.get("sub_kind", "")
-        action = item.get("action", "")
-        label = _REVIEW_ACTION_LABELS.get(action, action)
-        reason = (item.get("reason") or "")[:50]
-        if sub_kind == "new_todo":
-            owner = item.get("owner", "")
-            due = item.get("due_date", "")
-            meta = "  ".join(filter(None, [owner and f"负责：{owner}", due and f"截止：{due}"]))
-            return f"**{label}**{status_tag} {item.get('title', '')}\n{meta or reason}"
-        prefix = "#T" if sub_kind == "todo" else "#"
-        return f"**{label}** {prefix}{item.get('id', '')}{status_tag}\n{reason}"
-
     if kind == "supersede_fact":
         type_label = _TYPE_LABELS.get(item.get("type", ""), item.get("type", ""))
         return (f"**替代 #{item.get('id', '')} {item.get('entity_title', '')}**{status_tag}\n"
@@ -908,95 +699,6 @@ def _suggestion_row_text(item: dict) -> str:
     prefix = "#T" if kind == "update_todo" else "#"
     reason = "" if item.get("field") == "note" else f"  {item.get('reason', '')[:30]}"
     return f"**{prefix}{item.get('id', '')} {item.get('entity_title', '')}**{status_tag}\n{change_text(item)}{reason}"
-
-
-def build_ai_suggestions_card(items: list[dict], chat_id: str) -> dict:
-    """洗盘建议确认卡片（旧 pending_commands）：按类型分组，实时状态更新，支持逐条/批量保存跳过。"""
-    groups: dict[str, list[tuple[int, dict]]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
-    shown = items[:10]
-    for i, item in enumerate(shown):
-        groups[_suggestion_group(item)].append((i, item))
-    project_names = sorted({item.get("project") for item in shown if item.get("project")})
-    mixed_projects = len(project_names) > 1
-
-    elements: list[dict] = []
-    for group_key, group_title in _SUGGESTION_SECTIONS:
-        group_items = groups[group_key]
-        if not group_items:
-            continue
-        elements.append(_md(f"**{group_title}**"))
-        for idx, item in group_items:
-            row_text = _suggestion_row_text(item)
-            if mixed_projects and item.get("project"):
-                row_text = f"**项目：{item['project']}**\n{row_text}"
-            elements.append({
-                "tag": "column_set",
-                "flex_mode": "none",
-                "columns": [
-                    {
-                        "tag": "column",
-                        "width": "weighted",
-                        "weight": 5,
-                        "elements": [_lark_div(row_text)],
-                    },
-                    {
-                        "tag": "column",
-                        "width": "weighted",
-                        "weight": 1,
-                        "vertical_align": "center",
-                        "elements": [{
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": "详情"},
-                            "type": "default",
-                            "value": {"action": "suggestion_view_detail",
-                                      "chat_id": chat_id, "index": idx},
-                        }],
-                    },
-                ],
-            })
-        elements.append({"tag": "hr"})
-
-    if elements and elements[-1]["tag"] == "hr":
-        elements.pop()
-
-    total = len(items)
-    n_saved = sum(1 for x in items if x.get("status") == "saved")
-    n_skipped = sum(1 for x in items if x.get("status") == "skipped")
-    processed = n_saved + n_skipped
-
-    project_tag = f" · {project_names[0]}" if len(project_names) == 1 else ""
-    if processed >= total and total > 0:
-        title_text = f"✅ 洗盘建议{project_tag}处理完毕（保存 {n_saved} · 跳过 {n_skipped}）"
-        header_color = "green"
-        elements.append({"tag": "hr"})
-        elements.append(_md(
-            f"共处理 {total} 项洗盘建议：保存 {n_saved} 项，跳过 {n_skipped} 项。"
-        ))
-    else:
-        title_text = (
-            f"💡 洗盘建议{project_tag}（已处理 {processed}/{total}）" if processed > 0
-            else f"💡 洗盘建议{project_tag}（{total} 项）"
-        )
-        header_color = "green" if processed > 0 else "blue"
-        elements.extend([
-            {"tag": "hr"},
-            _button_row([
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "全部保存"},
-                    "type": "primary",
-                    "value": {"action": "suggestion_save_all", "chat_id": chat_id},
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "全部跳过"},
-                    "type": "danger",
-                    "value": {"action": "suggestion_skip_all", "chat_id": chat_id},
-                },
-            ]),
-        ])
-
-    return _card(elements, header=_header(title_text, header_color), forward=False)
 
 
 _CANDIDATE_DONE = {"approved": "saved", "ignored": "skipped", "reverted": "skipped"}
@@ -1126,165 +828,6 @@ def build_absorb_card(project: str, status: str, body: str, *, run_id: int, acti
         ])])
     header = _header(f"📚 资料吸收 · {project}（{status}）", _ABSORB_COLORS.get(status, "blue"))
     return _card(elements, header=header, forward=False)
-
-
-def build_suggestion_detail_card(item: dict, chat_id: str, index: int) -> dict:
-    """AI建议详情卡片：显示完整信息，提供保存/跳过/返回操作。"""
-    kind = item.get("kind", "")
-    status = item.get("status", "pending")
-    done = status in ("saved", "skipped")
-
-    if kind == "new_fact":
-        type_label = _TYPE_LABELS.get(item.get("type", ""), item.get("type", ""))
-        prio_icon = _PRIO_ICON.get(item.get("priority", ""), "")
-        prio_label = _PRIO_ZH2.get(item.get("priority", ""), "—")
-        meta = (
-            f"**建议操作**  新增\n"
-            f"**类型**  {type_label}\n"
-            f"**优先级**  {prio_icon} {prio_label}\n"
-            f"**负责人**  {item.get('owner') or '—'}\n"
-            f"**截止**  {item.get('due_date') or '—'}"
-        )
-        elements: list[dict] = [_md(meta)]
-        if item.get("body"):
-            elements.extend([{"tag": "hr"}, _md(item["body"])])
-        header_text = f"新增 [{type_label}] {item.get('title', '')[:40]}"
-        header_color = "blue"
-
-    elif kind == "new_todo":
-        prio_icon = _PRIO_ICON.get(item.get("priority", ""), "")
-        prio_label = _PRIO_ZH2.get(item.get("priority", ""), "—")
-        meta_lines = [
-            f"**建议操作**  新增待办",
-            f"**优先级**  {prio_icon} {prio_label}",
-            f"**负责人**  {item.get('owner') or '—'}",
-            f"**截止**  {item.get('due_date') or '—'}",
-        ]
-        if item.get("source_fact_id"):
-            meta_lines.append(f"**关联风险**  #{item['source_fact_id']}")
-        if item.get("plan_id"):
-            meta_lines.append(f"**挂载里程碑**  #{item['plan_id']}")
-        elements = [_md("\n".join(meta_lines))]
-        if item.get("body"):
-            elements.extend([{"tag": "hr"}, _md(item["body"])])
-        header_text = f"新增待办：{item.get('title', '')[:40]}"
-        header_color = "blue"
-
-    elif kind == "new_schedule":
-        meta = (
-            f"**建议操作**  新增定时任务\n"
-            f"**时间**  {item.get('when_text', '')}\n"
-            f"**首次执行**  {item.get('first_run', '')}\n"
-            f"**到点后让助手执行**  {item.get('prompt', '')}\n\n"
-            "确认后到点会在这个私聊里按当时的权限执行一次对话；发送 /remind list 查看，/remind cancel 编号 取消。"
-        )
-        elements = [_md(meta)]
-        header_text = f"定时任务：{item.get('title', '')[:40]}"
-        header_color = "blue"
-
-    elif kind == "merge_fact":
-        keep_id = item.get("keep_id", "")
-        merge_ids = item.get("merge_ids", [])
-        from_str = "、".join(f"#{mid}" for mid in merge_ids)
-        append_text = item.get("append_text", "")
-        reason = item.get("reason", "")
-        meta = (
-            f"**建议操作**  合并信息\n"
-            f"**保留条目**  #{keep_id}\n"
-            f"**合入条目**  {from_str}\n"
-            f"**原因**  {reason}"
-        )
-        elements: list[dict] = [_md(meta)]
-        if append_text:
-            elements.extend([{"tag": "hr"}, _md(f"**追加内容预览：**\n{append_text}")])
-        header_text = f"合并到 #{keep_id}  ← {from_str}"
-        header_color = "yellow"
-
-    elif kind == "review_action":
-        sub_kind = item.get("sub_kind", "")
-        action = item.get("action", "")
-        label = _REVIEW_ACTION_LABELS.get(action, action)
-        reason = item.get("reason", "")
-        title = item.get("title", "")
-        if sub_kind == "new_todo":
-            parts = [f"**建议操作**  {label}", f"**标题**  {title}"]
-            if item.get("priority"):
-                parts.append(f"**优先级**  {item['priority']}")
-            if item.get("owner"):
-                parts.append(f"**负责人**  {item['owner']}")
-            if item.get("due_date"):
-                parts.append(f"**截止**  {item['due_date']}")
-            if item.get("body"):
-                parts.append(f"**说明**  {item['body']}")
-            parts.append(f"**原因**  {reason}")
-            meta = "\n".join(parts)
-            header_text = f"{label}：{title[:30]}"
-            header_color = "green"
-        else:
-            prefix = "#T" if sub_kind == "todo" else "#"
-            meta = (
-                f"**建议操作**  {label}\n"
-                f"**目标**  {prefix}{item.get('id', '')} {title}\n"
-                f"**原因**  {reason}"
-            )
-            header_text = f"{label}：{prefix}{item.get('id', '')} {title[:30]}"
-            header_color = "red" if action in ("close", "archive") else "blue"
-        elements = [_md(meta)]
-
-    else:  # update_fact / update_todo
-        prefix = "#T" if kind == "update_todo" else "#"
-        entity_title = item.get("entity_title", "")
-        field = item.get("field", "")
-        old_v = item.get("old_value", "—")
-        new_v = item.get("value", "")
-        reason = item.get("reason", "")
-        meta = (
-            f"**建议操作**  更新字段\n"
-            f"**目标**  {prefix}{item.get('id', '')} {entity_title}\n"
-            f"**字段**  {field}\n"
-            f"**当前值**  {old_v}\n"
-            f"**新值**  {new_v}\n"
-            f"**原因**  {reason}"
-        )
-        elements = [_md(meta)]
-        header_text = f"更新 {prefix}{item.get('id', '')} {entity_title[:30]}"
-        header_color = "yellow"
-
-    elements.append({"tag": "hr"})
-    btns: list[dict] = [{
-        "tag": "button",
-        "text": {"tag": "plain_text", "content": "返回清单"},
-        "type": "default",
-        "value": {"action": "suggestion_back_to_list", "chat_id": chat_id},
-    }]
-    if not done:
-        btns.extend([
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "保存"},
-                "type": "primary",
-                "value": {"action": "suggestion_save_one",
-                          "chat_id": chat_id, "index": index},
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "跳过"},
-                "type": "danger",
-                "value": {"action": "suggestion_skip_one",
-                          "chat_id": chat_id, "index": index},
-            },
-        ])
-    else:
-        btns.append({
-            "tag": "button",
-            "text": {"tag": "plain_text",
-                     "content": "已保存" if status == "saved" else "已跳过"},
-            "type": "default",
-            "value": {"action": "suggestion_back_to_list", "chat_id": chat_id},
-        })
-    elements.append(_button_row(btns))
-
-    return _card(elements, header=_header(header_text, header_color), forward=False)
 
 
 def build_risk_list_card(rows: list, status_filter: str = "open") -> dict:

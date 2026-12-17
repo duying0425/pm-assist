@@ -144,7 +144,6 @@ class ClassifyTests(AdoptionCase):
         db.mark_verified("todos", old[:1], f"{day(-2)} 01:00:00")            # 被资料印证过的不算旧
         db.update_todo(self.todos(1, title="做完的")[0], status="done")
         db.add_fact("milestone", "样件", "", project="719")
-        db.add_fact("report", "系统报告", "", project="719")
         db.add_fact("risk", "别的项目", "", project="other")
         self.meeting("周会", day(-3), [("李四", "我方")])
         self.meeting("启动", day(-100), [("李四", "我方")])
@@ -234,8 +233,8 @@ class OfferTests(AdoptionCase):
         self.assertEqual("E", adoption.assess("719", self.now).kind)     # 人写的收尾算数
 
     def morning(self):
-        with (patch.object(main, "_build_and_save_review", AsyncMock(return_value=None)),
-              patch.object(main.ai_client, "generate_project_status", AsyncMock(return_value="正常")),
+        with (patch.object(main.reports, "run_review", AsyncMock(return_value=None)),
+              patch.object(main.reports, "run_status", AsyncMock(return_value=None)),
               patch.object(main.feishu, "send_reply_to_user", AsyncMock()) as report):
             asyncio.run(main._morning_review_and_report())
         return report.await_count

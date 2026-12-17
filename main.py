@@ -32,6 +32,7 @@ import onboarding
 import people
 import project_profile
 import projects
+import reports
 import routing
 import sources
 import trial
@@ -72,183 +73,6 @@ _SCOPE_LABELS = {"dept": "部门", "project": "项目", "client": "客户", "glo
 
 
 _scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
-_REVIEW_MODE_KEY = "nightly_review_mode"
-_REVIEW_MODE_REPORT = "report_only"
-_REVIEW_MODE_DIRECT = "direct_cleanup"
-_REVIEW_MODE_ALIASES = {
-    "report": _REVIEW_MODE_REPORT,
-    "report_only": _REVIEW_MODE_REPORT,
-    "only_report": _REVIEW_MODE_REPORT,
-    "仅报告": _REVIEW_MODE_REPORT,
-    "direct": _REVIEW_MODE_DIRECT,
-    "direct_cleanup": _REVIEW_MODE_DIRECT,
-    "cleanup": _REVIEW_MODE_DIRECT,
-    "直接清洗": _REVIEW_MODE_DIRECT,
-}
-
-
-def _review_mode_label(mode: str) -> str:
-    return "直接清洗" if mode == _REVIEW_MODE_DIRECT else "仅报告"
-
-
-def _review_run_suffix(mode: str, merge_count: int, action_count: int) -> str:
-    """构建洗盘完成提示的后缀，按模式区分是自动执行还是待确认。"""
-    parts = []
-    if merge_count:
-        parts.append(f"{merge_count} 组合并建议")
-    if action_count:
-        parts.append(f"{action_count} 项清洗建议")
-    if not parts:
-        return ""
-    joined = "、".join(parts)
-    if mode == _REVIEW_MODE_DIRECT:
-        return f" 已自动执行 {joined}。"
-    return f" 另发现 {joined}，请在卡片中逐条确认。"
-
-
-def _get_review_mode() -> str:
-    return ai_client.REVIEW_MODE.get()
-
-
-def _normalize_review_mode(value: str) -> str | None:
-    return _REVIEW_MODE_ALIASES.get(value.strip().lower())
-
-
-def _apply_review_commands(report: str, project: str = "") -> list[str]:
-    """direct 模式：自动执行本项目的合并建议和清洗建议，与卡片确认走同一条写入路径。"""
-    results: list[str] = []
-
-    for item in _extract_merge_candidates(report, project):
-        keep_id, merge_ids = item["keep_id"], item["merge_ids"]
-        try:
-            _apply_merge_item({**item, "project": project})
-            results.append(f"已合并 {', '.join(f'#{m}' for m in merge_ids)} → #{keep_id}")
-        except Exception as e:
-            results.append(f"合并失败 #{keep_id}：{e}")
-
-    done_labels = {"new_todo": "已新增待办", "fact": "已归档", "risk": "已关闭风险"}
-    for item in _extract_action_candidates(report, project):
-        what = f" #{item['id']}：{item['title']}" if item.get("id") else f"：{item['title']}"
-        try:
-            _apply_review_action({**item, "project": project})
-            results.append(done_labels[item["kind"]] + what)
-        except Exception as e:
-            results.append(f"跳过{what}（{e}）")
-
-    if not results:
-        results.append("未发现可自动执行的动作。")
-    return results
-
-
-def _extract_merge_candidates(report: str, project: str | None = None) -> list[dict]:
-    """洗盘报告里的合并建议。保留条目和被合并条目都必须属于本项目（同一项目）。"""
-    start_marker = "===MERGE_CANDIDATES_JSON==="
-    end_marker = "===END_MERGE_CANDIDATES_JSON==="
-    start = report.find(start_marker)
-    end = report.find(end_marker)
-    if start < 0 or end < 0 or end <= start:
-        return []
-    raw = report[start + len(start_marker):end].strip()
-    try:
-        payload = json.loads(raw)
-    except Exception:
-        log.warning("failed to parse merge candidates JSON")
-        return []
-
-    candidates = []
-    for item in payload.get("merge_candidates", []):
-        try:
-            keep_id = int(item.get("keep_id"))
-            merge_ids = [int(mid) for mid in item.get("merge_ids", []) if int(mid) != keep_id]
-        except Exception:
-            continue
-        if not merge_ids:
-            continue
-        keep_fact = ledger.scoped("fact", keep_id, project or None)
-        if not keep_fact:
-            continue
-        valid_merge_ids = [mid for mid in merge_ids if ledger.scoped("fact", mid, keep_fact["project"])]
-        if not valid_merge_ids:
-            continue
-        candidates.append({
-            "keep_id": keep_id,
-            "merge_ids": valid_merge_ids,
-            "reason": str(item.get("reason", ""))[:300],
-            "append_text": str(item.get("append_text", ""))[:1000],
-        })
-    return candidates[:10]
-
-
-def _extract_json_section(report: str, start_marker: str, end_marker: str) -> dict:
-    start = report.find(start_marker)
-    end = report.find(end_marker)
-    if start < 0 or end < 0 or end <= start:
-        return {}
-    raw = report[start + len(start_marker):end].strip()
-    try:
-        return json.loads(raw)
-    except Exception:
-        log.warning("failed to parse JSON section %s", start_marker)
-        return {}
-
-
-# 洗盘的清洗动作只针对事项：洗盘的输入（db.get_all_facts_for_review）不含待办，模型给出的待办编号都是猜的。
-_REVIEW_FACT_ACTIONS = {("risk", "close"), ("fact", "archive")}
-
-
-def _extract_action_candidates(report: str, project: str | None = None) -> list[dict]:
-    """洗盘报告里的清洗建议：本项目事项的关闭、归档，以及新增待办。"""
-    payload = _extract_json_section(
-        report,
-        "===ACTION_CANDIDATES_JSON===",
-        "===END_ACTION_CANDIDATES_JSON===",
-    )
-    candidates = []
-    for item in payload.get("action_candidates", []):
-        kind = str(item.get("kind", "")).lower()
-        action = str(item.get("action", "")).lower()
-
-        if kind == "new_todo" and action == "add":
-            title = str(item.get("title", "")).strip()
-            if not title:
-                continue
-            candidates.append({
-                "kind": "new_todo",
-                "id": None,
-                "action": "add",
-                "title": title[:80],
-                "body": str(item.get("body", "")),
-                "priority": str(item.get("priority", "medium")),
-                "owner": str(item.get("owner", "")),
-                "due_date": str(item.get("due_date", "")),
-                "reason": str(item.get("reason", ""))[:300],
-                "type_label": "",
-            })
-            continue
-
-        try:
-            item_id = int(item.get("id"))
-        except Exception:
-            continue
-        if (kind, action) not in _REVIEW_FACT_ACTIONS:
-            continue
-        fact = ledger.scoped("fact", item_id, project or None)
-        if not fact or (kind == "risk" and fact.get("dimension") != "risk"):
-            continue
-        title = fact.get("title", "")
-        type_label = _TYPE_LABELS.get(fact.get("type", ""), fact.get("type", ""))
-
-        candidates.append({
-            "kind": kind,
-            "id": item_id,
-            "action": action,
-            "title": title[:80],
-            "reason": str(item.get("reason", ""))[:300],
-            "type_label": type_label,
-        })
-    return candidates[:10]
-
-
 def _extract_clarify(text: str) -> dict | None:
     """从 AI 回复中解析 ===CLARIFY=== 块，返回 {q, opts} 或 None。"""
     start = text.find("===CLARIFY===")
@@ -298,41 +122,6 @@ def _sanitize_ai_execution_claims(text: str, will_send_card: bool = False) -> st
     )
 
 
-def _strip_merge_candidates_json(report: str) -> str:
-    # 剥除机器可读 JSON 块
-    for start_marker, end_marker in (
-        ("===MERGE_CANDIDATES_JSON===", "===END_MERGE_CANDIDATES_JSON==="),
-        ("===ACTION_CANDIDATES_JSON===", "===END_ACTION_CANDIDATES_JSON==="),
-    ):
-        start = report.find(start_marker)
-        end = report.find(end_marker)
-        if start >= 0 and end > start:
-            report = (report[:start] + report[end + len(end_marker):]).strip()
-    # 剥除"机器可读"章节标题行（避免空标题残留）
-    report = re.sub(r"##\s+[一-十\d]+、?机器可读[^\n]*\n?", "", report)
-    return report.strip()
-
-
-async def _build_and_save_review(mode: str | None = None, project: str = "") -> str | None:
-    facts_text = db.get_all_facts_for_review(project)
-    if not facts_text:
-        log.info("nightly review: no active facts for project=%s", project)
-        return None
-
-    effective_mode = mode or _get_review_mode()
-    report = await ai_client.nightly_review(facts_text)
-    if effective_mode == _REVIEW_MODE_DIRECT:
-        results = _apply_review_commands(report, project)
-        report = (
-            f"{report}\n\n"
-            f"=== 直接清洗执行结果 ===\n"
-            + "\n".join(f"- {r}" for r in results)
-        )
-    db.save_nightly_review(_strip_merge_candidates_json(report), project)
-    log.info("nightly review saved to DB project=%s mode=%s", project, effective_mode)
-    return report
-
-
 def _get_project_pm_ids(project: str) -> set[str]:
     """Active PMs of a project, including PMs for whom it is an additional project."""
     return {user["open_id"] for user in access.project_staff(project) if user["role"] == "pm" and user["open_id"]}
@@ -343,135 +132,62 @@ def _lead_ids(project: str) -> set[str]:
     return {user["open_id"] for user in access.project_staff(project) if user["open_id"]}
 
 
-def _pm_ids_by_project(projects: list[dict]) -> dict[str, set[str]]:
-    return {p["name"]: ids for p in projects if (ids := _get_project_pm_ids(p["name"]))}
-
-
-async def _send_review_to_recipients(recipients: set[str], report: str):
-    for uid in recipients:
-        await feishu.send_reply_to_user(uid, report, FEISHU_APP_ID, FEISHU_APP_SECRET)
-    log.info("review report sent to %d recipients", len(recipients))
-
-
-def _collect_review_suggestion_items(report: str, project: str = "") -> list[dict]:
-    """将洗盘报告中的合并/清洗候选转为 AI 建议卡片 item 格式。"""
-    items: list[dict] = []
-    for c in _extract_merge_candidates(report):
-        merge_ids = c.get("merge_ids", [])
-        items.append({
-            "kind":        "merge_fact",
-            "keep_id":     c.get("keep_id"),
-            "merge_ids":   merge_ids,
-            "reason":      c.get("reason", ""),
-            "append_text": c.get("append_text", ""),
-            "title":       f"合并到 #{c.get('keep_id')}",
-            "project":     project,
-        })
-    for c in _extract_action_candidates(report):
-        items.append({
-            "kind":     "review_action",
-            "sub_kind": c.get("kind"),    # "risk" / "fact" / "todo" / "new_todo"
-            "action":   c.get("action"),  # "close" / "archive" / "done" / "cancel" / "add"
-            "id":       c.get("id"),
-            "title":    c.get("title", ""),
-            "body":     c.get("body", ""),
-            "priority": c.get("priority", ""),
-            "owner":    c.get("owner", ""),
-            "due_date": c.get("due_date", ""),
-            "reason":   c.get("reason", ""),
-            "project":  project,
-        })
-    return items
-
-
-async def _broadcast_suggestion_items(open_ids: set[str], items: list[dict]):
-    """向多个用户各自发送建议确认卡片（每人一份 pending_commands）。"""
-    if not items:
-        return
-    for uid in open_ids:
-        if not uid:
-            continue
-        db.save_pending_commands(uid, items)
-        card = feishu.build_ai_suggestions_card(items, uid)
-        await feishu.send_reply_to_user(uid, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-    log.info("broadcast %d suggestion items to %d users", len(items), len(open_ids))
-
-
-async def _send_review_suggestion_cards(items_by_project: dict[str, list[dict]]):
-    """One 洗盘建议 card per reviewer, limited to the projects they may review.
-
-    The recipients and their projects come from access.review_projects: a PM gets their own
-    projects' suggestions, an admin only the projects they joined (an admin without a bound
-    project gets all active projects). A reviewer with several projects gets one card, as the
-    pending list is kept per chat (pending_commands); every item carries its project, which the
-    card shows when it mixes projects.
-    """
-    per_user: dict[str, list[dict]] = {}
-    for user in db.list_users(status="active"):
-        if not access.is_active_staff(user):
-            continue
-        projects = [p for p in access.review_projects(user) if p in items_by_project]
-        items = [item for p in projects for item in items_by_project[p]]
-        if items:
-            per_user[user["open_id"]] = items
-    for uid, items in per_user.items():
-        await _broadcast_suggestion_items({uid}, items)
-
-
 async def _morning_review_and_report():
-    """每天09:00：按项目逐一洗盘，每个项目一张卡，发给负责该项目的人（_lead_ids）和 NOTIFY_OPEN_IDS。
-    管理员不因为是管理员而收到。
-    洗盘建议卡按 access.review_projects 只发本人可审的项目（PM 的项目 / 管理员加入的项目）。
+    """每天09:00：按项目逐一洗盘和状态汇报（reports，同一份输入），每个项目一张早报卡，
+    发给负责该项目的人（_lead_ids）和 NOTIFY_OPEN_IDS；管理员不因为是管理员而收到。
+    仅报告模式下洗盘提的台账改动随后发给各项目的审核人（待审建议卡）。
     """
     from config import NOTIFY_OPEN_IDS
     try:
-        effective_mode = _get_review_mode()
-
-        leads = {proj["name"]: _lead_ids(proj["name"]) for proj in db.list_projects(active_only=True)}
-
-        # 按项目逐一生成状态汇报 + 洗盘，并保存
-        status_by_project: dict[str, str | None] = {}   # AI 状态汇报文本
-        review_by_project: dict[str, str | None] = {}   # stripped 洗盘文本，供早报卡片使用
-        full_reports: dict[str, str | None] = {}         # 含 JSON 候选，供建议卡片使用
-        for proj in db.list_projects(active_only=True):
-            name = proj["name"]
-            full_report = await _build_and_save_review(effective_mode, name)
-            full_reports[name] = full_report
-            review_by_project[name] = _strip_merge_candidates_json(full_report) if full_report else None
-            try:
-                status_text = await ai_client.generate_project_status(name)
-                db.save_morning_status(status_text, name)
-            except Exception:
-                log.exception("morning status generation failed for project %s", name)
-                status_text = None
-            status_by_project[name] = status_text
-
+        run_mode = reports.mode()
         today = datetime.now().strftime("%m月%d日")
-        for name in status_by_project:
-            recipients = NOTIFY_OPEN_IDS | leads.get(name, set())
+        projects = db.list_projects(active_only=True)
+        results: list[reports.Result | None] = []
+        for proj in projects:
+            name = proj["name"]
+            try:
+                status_text, review_text = await _run_reports(name, run_mode, results)
+            except Exception:
+                log.exception("morning reports failed for project %s", name)
+                status_text = review_text = None
+            recipients = NOTIFY_OPEN_IDS | _lead_ids(name)
             if not recipients:
                 log.warning("morning report for project %s has no recipients", name)
                 continue
-            card = feishu.build_morning_report_card(
-                name, status_by_project[name], review_by_project[name], today, extra=onboarding.report_section(name))
-            for uid in recipients:
-                await feishu.send_reply_to_user(uid, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
+            card = feishu.build_morning_report_card(name, status_text, review_text, today,
+                                                    extra=onboarding.report_section(name))
+            await _send_to(recipients, card)
             await adoption.deliver(name)      # 已有项目的接入卡随早报发，不另外打扰
         # 兜底：没有在用项目时，给 NOTIFY 发一张空卡
-        if not status_by_project:
-            for uid in NOTIFY_OPEN_IDS:
-                await feishu.send_reply_to_user(uid, feishu.build_morning_report_card("", None, None, today),
-                                                FEISHU_APP_ID, FEISHU_APP_SECRET)
-        log.info("morning report sent: %d projects", len(status_by_project))
-
-        if effective_mode != _REVIEW_MODE_DIRECT:
-            # 建议卡片只发本人可审的项目（PM 的项目 / 管理员加入的项目），一人一张、项目混排时每条注明项目
-            await _send_review_suggestion_cards({
-                proj_name: _collect_review_suggestion_items(full_report, proj_name)
-                for proj_name, full_report in full_reports.items() if full_report
-            })
+        if not projects:
+            await _send_to(NOTIFY_OPEN_IDS, feishu.build_morning_report_card("", None, None, today))
+        log.info("morning report sent: %d projects", len(projects))
+        await reports.deliver(results)
     except Exception:
         log.exception("morning review and report error")
+
+
+async def _run_reports(project: str, run_mode: str, results: list) -> tuple[str | None, str | None]:
+    """早报用：洗盘和状态汇报读同一份输入。返回 (状态汇报正文, 洗盘报告正文)，没有或失败的为 None。"""
+    inp = await asyncio.to_thread(reports.build_input, project)
+    if not inp:
+        return None, None
+    review = await reports.run_review(project, run_mode=run_mode, inp=inp)
+    results.append(review)
+    status = await reports.run_status(project, inp=inp)
+    review_text = reports.text(db.get_report(review.report_id)) if review.status == "ok" else None
+    return (status.body if status.status == "ok" else None), review_text
+
+
+async def _send_to(open_ids, message):
+    for uid in open_ids:
+        if uid:
+            await feishu.send_reply_to_user(uid, message, FEISHU_APP_ID, FEISHU_APP_SECRET)
+
+
+def _report_recipients(project: str) -> set[str]:
+    """手动洗盘、状态汇报的收件人：管理员（ADMIN_OPEN_IDS）和项目的 PM。"""
+    return set(ADMIN_OPEN_IDS) | _get_project_pm_ids(project)
 
 
 def _do_db_backup():
@@ -510,6 +226,10 @@ async def _backup_db():
         await asyncio.to_thread(db.prune_agent_traces, agent.TRACE_DAYS.get())
     except Exception:
         log.exception("agent trace pruning error")
+    try:
+        await asyncio.to_thread(reports.prune)
+    except Exception:
+        log.exception("report pruning error")
 
 
 async def _scan_sources():
@@ -841,28 +561,15 @@ async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTask
     return feishu.continuation_response(status)
 
 
-def _save_fact_item(item: dict):
-    """统一保存逻辑：新增或追加更新到已有条目。"""
-    action = item.get("action", "new")
-    project = item.get("project", "默认")
-    if action == "update" and item.get("fact_id"):
-        db.append_to_fact(item["fact_id"], item["content"])
-    else:
-        label = _TYPE_LABELS.get(item["type"], item["type"])
-        db.add_fact(
-            item["type"],
-            f"[{label}] {item['content'][:20]}",
-            item["content"],
-            source="ai",
-            project=project,
-        )
-
-
 _ADMIN_CARD_ACTIONS = {"approve_user", "reject_user", "approve_project", "reject_project"}
-_LEDGER_CARD_ACTIONS = {
+_LEDGER_CARD_ACTIONS = {"clarify_option"}
+# 1.13 以前的洗盘建议卡（pending_commands）和更早的合并、清洗确认卡的按钮：洗盘改动现在进待审建议。
+_RETIRED_CARD_ACTIONS = {
     "merge_one", "merge_all", "skip_merges", "review_action_one", "review_action_all", "skip_review_actions",
-    "suggestion_save_one", "suggestion_skip_one", "suggestion_save_all", "suggestion_skip_all", "clarify_option",
+    "suggestion_save_one", "suggestion_skip_one", "suggestion_save_all", "suggestion_skip_all",
+    "suggestion_view_detail", "suggestion_back_to_list",
 }
+_RETIRED_CARD = {"toast": {"type": "info", "content": "这张卡片已失效：洗盘建议现在在收件箱（/inbox）里逐条处理"}}
 
 
 def _card_refusal(action: str, chat_id: str, actor_open_id: str) -> dict | None:
@@ -895,174 +602,13 @@ async def _handle_card_callback(body: dict) -> dict:
     answer = _module_card(action, value, actor, body.get("open_message_id", ""), body.get("action", {}).get("form_value"))
     if answer:
         return await answer
+    if action in _RETIRED_CARD_ACTIONS:
+        return _RETIRED_CARD
     refusal = _card_refusal(action, chat_id, actor)
     if refusal:
         return refusal
 
-    # ── 合并确认卡片 ──
-    if action == "merge_one":
-        return _card_merge_one(value, chat_id)
-    if action == "merge_all":
-        return _card_merge_all(value, chat_id)
-    if action == "skip_merges":
-        db.clear_pending_merges(chat_id)
-        return feishu.card_merge_skipped_response()
-
-    # ── 风险/待办处理确认卡片 ──
-    if action == "review_action_one":
-        return _card_review_action_one(value, chat_id)
-    if action == "review_action_all":
-        return _card_review_action_all(value, chat_id)
-    if action == "skip_review_actions":
-        db.clear_pending_actions(chat_id)
-        return feishu.card_action_skipped_response()
-
-    # ── AI 建议确认卡片 ──
-    if action == "suggestion_save_one":
-        return _card_suggestion_save_one(value, chat_id, actor)
-    if action == "suggestion_skip_one":
-        return _card_suggestion_skip_one(value, chat_id)
-    if action == "suggestion_save_all":
-        return _card_suggestion_save_all(value, chat_id, actor)
-    if action == "suggestion_skip_all":
-        return _card_suggestion_skip_all(value, chat_id)
-    if action == "suggestion_view_detail":
-        index = int(value.get("index", -1))
-        items = db.get_pending_commands(chat_id)
-        if index < 0 or index >= len(items):
-            return feishu.card_skipped_response()
-        return {
-            "toast": {"type": "info", "content": "已打开详情"},
-            "card": {"type": "raw", "data": feishu.build_suggestion_detail_card(items[index], chat_id, index)},
-        }
-    if action == "suggestion_back_to_list":
-        return {
-            "toast": {"type": "info", "content": "已返回建议清单"},
-            "card": _card_suggestions_update(chat_id),
-        }
-
     return feishu.card_skipped_response()
-
-
-def _save_todo_item(t: dict):
-    db.add_todo(
-        t["title"],
-        body=t.get("body", ""),
-        priority=t.get("priority", "medium"),
-        owner=t.get("owner", ""),
-        due_date=t.get("due_date", ""),
-        project=t.get("project", "默认"),
-        source_fact_id=t.get("source_fact_id"),
-        plan_id=t.get("plan_id"),
-        source="ai",
-    )
-
-
-
-def _apply_merge_item(item: dict):
-    """合并洗盘建议：保留条目须在 item["project"]（旧卡片没有项目时不限），被合并条目须与它同一项目。"""
-    keep_id = int(item["keep_id"])
-    keep = ledger.scoped("fact", keep_id, item.get("project") or None)
-    if not keep:
-        raise ValueError(f"#{keep_id} 在本项目不存在")
-    merge_ids = [mid for mid in (int(m) for m in item.get("merge_ids", []))
-                 if mid != keep_id and ledger.scoped("fact", mid, keep["project"])]
-    if not merge_ids:
-        raise ValueError(f"要合并到 #{keep_id} 的条目在本项目不存在")
-    append_text = item.get("append_text", "").strip()
-    reason = item.get("reason", "").strip()
-    source = ", ".join(f"#{mid}" for mid in merge_ids)
-    addition_parts = [f"合并自 {source}"]
-    if reason:
-        addition_parts.append(f"原因：{reason}")
-    if append_text:
-        addition_parts.append(f"补充：{append_text}")
-    db.append_to_fact(keep_id, "；".join(addition_parts))
-    for mid in merge_ids:
-        if mid != keep_id:
-            db.update_fact(mid, status="archived")
-
-
-def _card_merge_one(value: dict, chat_id: str) -> dict:
-    index = int(value.get("index", -1))
-    saved_count = int(value.get("saved_count", 0))
-    saved, remaining = db.pop_pending_merge(chat_id, index)
-    if saved:
-        _apply_merge_item(saved)
-        saved_count += 1
-        if remaining:
-            return feishu.card_merge_one_saved_response(saved, remaining, chat_id, saved_count)
-        return feishu.card_merge_saved_response(saved_count)
-    return feishu.card_merge_skipped_response()
-
-
-def _card_merge_all(value: dict, chat_id: str) -> dict:
-    prev_saved = int(value.get("saved_count", 0))
-    pending = db.get_pending_merges(chat_id)
-    if pending:
-        for item in pending:
-            _apply_merge_item(item)
-        db.clear_pending_merges(chat_id)
-        return feishu.card_merge_saved_response(prev_saved + len(pending))
-    db.clear_pending_merges(chat_id)
-    return feishu.card_merge_skipped_response()
-
-
-def _apply_review_action(item: dict):
-    kind = item.get("kind")
-    action = item.get("action")
-    if kind == "new_todo" and action == "add":
-        db.add_todo(
-            item.get("title", ""),
-            body=item.get("body", ""),
-            priority=item.get("priority", "") or "medium",
-            owner=item.get("owner", ""),
-            due_date=item.get("due_date", ""),
-            source="ai",
-            project=item.get("project", ""),
-        )
-        return
-    item_id = int(item["id"])
-    # 卡片点击时再按项目核对一次（旧卡片没有项目时不限）
-    scope = item.get("project") or None
-    target = ledger.scoped("todo" if kind == "todo" else "fact", item_id, scope)
-    if not target or (kind == "risk" and target.get("dimension") != "risk"):
-        raise ValueError(f"#{item_id} 在本项目不存在")
-    if kind == "risk" and action == "close":
-        db.update_risk(item_id, status="closed")
-    elif kind == "fact" and action == "archive":
-        db.update_fact(item_id, status="archived")
-    elif kind == "todo" and action == "done":
-        db.update_todo(item_id, status="done")
-    elif kind == "todo" and action == "cancel":
-        db.update_todo(item_id, status="cancelled")
-    else:
-        raise ValueError(f"unsupported review action: {kind}.{action}")
-
-
-def _card_review_action_one(value: dict, chat_id: str) -> dict:
-    index = int(value.get("index", -1))
-    saved_count = int(value.get("saved_count", 0))
-    saved, remaining = db.pop_pending_action(chat_id, index)
-    if saved:
-        _apply_review_action(saved)
-        saved_count += 1
-        if remaining:
-            return feishu.card_action_one_saved_response(saved, remaining, chat_id, saved_count)
-        return feishu.card_action_saved_response(saved_count)
-    return feishu.card_action_skipped_response()
-
-
-def _card_review_action_all(value: dict, chat_id: str) -> dict:
-    prev_saved = int(value.get("saved_count", 0))
-    pending = db.get_pending_actions(chat_id)
-    if pending:
-        for item in pending:
-            _apply_review_action(item)
-        db.clear_pending_actions(chat_id)
-        return feishu.card_action_saved_response(prev_saved + len(pending))
-    db.clear_pending_actions(chat_id)
-    return feishu.card_action_skipped_response()
 
 
 # ── AI 建议（===SUGGESTIONS===）解析与保存 ──────────────────────
@@ -1092,122 +638,6 @@ def _strip_suggestions(text: str) -> str:
     return text
 
 
-def _save_suggestion_item(item: dict, actor: str = "") -> bool:
-    """将旧建议卡（pending_commands：洗盘合并与清洗，及上线前已发出的卡片）中的一条写入数据库。
-
-    台账条目和定时任务交给 ledger，与待审队列共用同一条校验和写入路径。
-    """
-    kind    = item.get("kind", "")
-    project = item.get("project") or ""
-    try:
-        if kind in ledger.kinds():
-            change = ledger.from_proposal(item, project)
-            with db.transaction(write=True) as conn:
-                ledger.apply(change, project=project, actor=actor, conn=conn)
-        elif kind == "merge_fact":
-            _apply_merge_item({
-                "keep_id":     item.get("keep_id"),
-                "merge_ids":   item.get("merge_ids", []),
-                "append_text": item.get("append_text", ""),
-                "reason":      item.get("reason", ""),
-                "project":     project,
-            })
-        elif kind == "review_action":
-            _apply_review_action({
-                "kind":     item.get("sub_kind"),
-                "action":   item.get("action"),
-                "id":       item.get("id"),
-                "title":    item.get("title", ""),
-                "body":     item.get("body", ""),
-                "priority": item.get("priority", ""),
-                "owner":    item.get("owner", ""),
-                "due_date": item.get("due_date", ""),
-                "project":  project,
-            })
-        return True
-    except Exception:
-        log.exception("_save_suggestion_item error kind=%s", kind)
-        return False
-
-
-def _card_suggestions_update(chat_id: str) -> dict:
-    """返回刷新后的 AI 建议卡片 response dict。"""
-    items = db.get_pending_commands(chat_id)
-    return {"type": "raw", "data": feishu.build_ai_suggestions_card(items, chat_id)}
-
-
-def _card_suggestion_save_one(value: dict, chat_id: str, actor: str = "") -> dict:
-    index = int(value.get("index", -1))
-    items = db.get_pending_commands(chat_id)
-    if index < 0 or index >= len(items):
-        return feishu.card_skipped_response()
-    item = items[index]
-    if item.get("status") in ("saved", "skipped"):
-        return {"toast": {"type": "info", "content": "已处理"},
-                "card": _card_suggestions_update(chat_id)}
-    if not _save_suggestion_item(item, actor):
-        return {"toast": {"type": "error", "content": "保存失败，请确认权限或重新查询来源后再生成建议。"}}
-    item["status"] = "saved"
-    items[index] = item
-    db.save_pending_commands(chat_id, items)
-    return {
-        "toast": {"type": "success", "content": f"已保存：{item.get('title', '')[:20]}"},
-        "card": {"type": "raw", "data": feishu.build_ai_suggestions_card(items, chat_id)},
-    }
-
-
-def _card_suggestion_skip_one(value: dict, chat_id: str) -> dict:
-    index = int(value.get("index", -1))
-    items = db.get_pending_commands(chat_id)
-    if index < 0 or index >= len(items):
-        return feishu.card_skipped_response()
-    item = items[index]
-    if item.get("status") in ("saved", "skipped"):
-        return {"toast": {"type": "info", "content": "已处理"},
-                "card": _card_suggestions_update(chat_id)}
-    item["status"] = "skipped"
-    items[index] = item
-    db.save_pending_commands(chat_id, items)
-    return {
-        "toast": {"type": "info", "content": f"已跳过：{item.get('title', '')[:20]}"},
-        "card": {"type": "raw", "data": feishu.build_ai_suggestions_card(items, chat_id)},
-    }
-
-
-def _card_suggestion_save_all(value: dict, chat_id: str, actor: str = "") -> dict:
-    items = db.get_pending_commands(chat_id)
-    n_saved, n_failed = 0, 0
-    for item in items:
-        if item.get("status") not in ("saved", "skipped"):
-            if _save_suggestion_item(item, actor):
-                item["status"] = "saved"
-                n_saved += 1
-            else:
-                n_failed += 1
-    db.save_pending_commands(chat_id, items)
-    toast = ({"type": "error", "content": f"已保存 {n_saved} 项，{n_failed} 项失败，请确认权限或重新查询来源。"}
-             if n_failed else {"type": "success", "content": f"已全部保存（{n_saved} 项）"})
-    return {
-        "toast": toast,
-        "card": {"type": "raw", "data": feishu.build_ai_suggestions_card(items, chat_id)},
-    }
-
-
-def _card_suggestion_skip_all(value: dict, chat_id: str) -> dict:
-    items = db.get_pending_commands(chat_id)
-    n_skipped = 0
-    for i, item in enumerate(items):
-        if item.get("status") not in ("saved", "skipped"):
-            item["status"] = "skipped"
-            items[i] = item
-            n_skipped += 1
-    db.save_pending_commands(chat_id, items)
-    return {
-        "toast": {"type": "info", "content": f"已全部跳过（{n_skipped} 项）"},
-        "card": {"type": "raw", "data": feishu.build_ai_suggestions_card(items, chat_id)},
-    }
-
-
 async def _handle_card_trigger(event: dict) -> dict:
     try:
         value = event.get("action", {}).get("value", {})
@@ -1220,6 +650,8 @@ async def _handle_card_trigger(event: dict) -> dict:
         answer = _module_card(action, value, actor, message_id, event.get("action", {}).get("form_value"))
         if answer:
             return await answer
+        if action in _RETIRED_CARD_ACTIONS:
+            return _RETIRED_CARD
         refusal = _card_refusal(action, chat_id, actor)
         if refusal:
             return refusal
@@ -1348,24 +780,6 @@ async def _handle_card_trigger(event: dict) -> dict:
             log.info("rejected project %s by %s name=%s", proj_name, open_id, name)
             return feishu.card_project_rejected_response(name, proj_name)
 
-        # ── 合并确认卡片 ──
-        if action == "merge_one":
-            return _card_merge_one(value, chat_id)
-        if action == "merge_all":
-            return _card_merge_all(value, chat_id)
-        if action == "skip_merges":
-            db.clear_pending_merges(chat_id)
-            return feishu.card_merge_skipped_response()
-
-        # ── 风险/待办处理确认卡片 ──
-        if action == "review_action_one":
-            return _card_review_action_one(value, chat_id)
-        if action == "review_action_all":
-            return _card_review_action_all(value, chat_id)
-        if action == "skip_review_actions":
-            db.clear_pending_actions(chat_id)
-            return feishu.card_action_skipped_response()
-
         if action == "clarify_option":
             option_text  = value.get("text", "")
             chat_id      = value.get("chat_id", "")
@@ -1434,30 +848,6 @@ async def _handle_card_trigger(event: dict) -> dict:
             return {"toast": {"type": "info", "content": f"已加载里程碑 #{mid} 详情"},
                     "card": {"type": "raw", "data": detail}}
 
-        # ── AI 建议确认卡片 ──
-        if action == "suggestion_save_one":
-            return _card_suggestion_save_one(value, chat_id, actor)
-        if action == "suggestion_skip_one":
-            return _card_suggestion_skip_one(value, chat_id)
-        if action == "suggestion_save_all":
-            return _card_suggestion_save_all(value, chat_id, actor)
-        if action == "suggestion_skip_all":
-            return _card_suggestion_skip_all(value, chat_id)
-        if action == "suggestion_view_detail":
-            index = int(value.get("index", -1))
-            items = db.get_pending_commands(chat_id)
-            if index < 0 or index >= len(items):
-                return feishu.card_skipped_response()
-            return {
-                "toast": {"type": "info", "content": "已打开详情"},
-                "card": {"type": "raw", "data": feishu.build_suggestion_detail_card(items[index], chat_id, index)},
-            }
-        if action == "suggestion_back_to_list":
-            return {
-                "toast": {"type": "info", "content": "已返回建议清单"},
-                "card": _card_suggestions_update(chat_id),
-            }
-
         return feishu.card_skipped_response()
     except Exception:
         log.exception("handle_card_trigger error")
@@ -1513,9 +903,7 @@ async def _handle_bot_menu(event: dict):
             all_chat_ids.append(open_id)  # 兼容旧存量 / P2P
             for cid in all_chat_ids:
                 db.clear_history(cid)
-                db.clear_pending(cid)
-                db.clear_pending_todos(cid)
-                db.clear_pending_commands(cid)
+                db.clear_pending_clarify(cid)
             await send("对话历史已清除。")
             return
 
@@ -1550,9 +938,8 @@ async def _handle_bot_menu(event: dict):
                 return
             today = datetime.now().strftime("%m月%d日")
             query_project = project
-            status_text = db.get_latest_morning_status(query_project)
-            review = db.get_latest_nightly_review(query_project)
-            review_text = _strip_merge_candidates_json(review) if review else None
+            status_text = reports.text(reports.latest(query_project, reports.STATUS))
+            review_text = reports.text(reports.latest(query_project, reports.REVIEW))
             card = feishu.build_morning_report_card(query_project or "", status_text, review_text, today,
                                                     extra=onboarding.report_section(query_project))
             await send(card)
@@ -1564,11 +951,8 @@ async def _handle_bot_menu(event: dict):
                 await send("此功能仅限项目经理PM和管理员使用。")
                 return
             await send("开始 AI 洗盘，完成后会发送报告。")
-            result = await _handle_review_run(
-                "/review run",
-                project=project,
-                user_role=user_role,
-            )
+            result = await _handle_review_run("/review run", project=project, user_role=user_role,
+                                              requested_by=open_id)
             await send(result)
             return
 
@@ -1578,10 +962,7 @@ async def _handle_bot_menu(event: dict):
                 await send("此功能仅限项目经理PM和管理员使用。")
                 return
             await send("开始生成项目状态汇报，完成后会发送结果。")
-            result = await _handle_status_run(
-                project=project,
-                user_role=user_role,
-            )
+            result = await _handle_status_run(project=project, user_role=user_role, requested_by=open_id)
             await send(result)
             return
 
@@ -1689,95 +1070,21 @@ def _normalized_confirm_text(text: str) -> str:
     return re.sub(r"[\s。.!！?？]+", "", text.strip().lower())
 
 
-def _has_pending_confirmation(chat_id: str) -> bool:
-    return any((
-        db.get_pending(chat_id),
-        db.get_pending_todos(chat_id),
-        db.get_pending_commands(chat_id),
-        db.get_pending_merges(chat_id),
-        db.get_pending_actions(chat_id),
-    ))
-
-
-def _clear_all_pending_confirmations(chat_id: str):
-    db.clear_pending(chat_id)
-    db.clear_pending_todos(chat_id)
-    db.clear_pending_commands(chat_id)
-    db.clear_pending_merges(chat_id)
-    db.clear_pending_actions(chat_id)
-
-
 async def _handle_text_confirmation(chat_id: str, text: str, actor: str = "") -> bool:
+    """打字「保存」/「跳过」：处理本会话最新一张待审建议卡上还没处理的改动。"""
     normalized = _normalized_confirm_text(text)
     if normalized not in _CONFIRM_SAVE_TEXTS and normalized not in _CONFIRM_SKIP_TEXTS:
         return False
-
-    # 待审队列中本会话最新一张卡（对话建议）；旧的 pending_notes 只剩洗盘和旧提取
-    queued = await asyncio.to_thread(
-        candidates.confirm_text, chat_id, actor, approve=normalized in _CONFIRM_SAVE_TEXTS)
-
-    if normalized in _CONFIRM_SKIP_TEXTS:
-        if _has_pending_confirmation(chat_id) or queued:
-            _clear_all_pending_confirmations(chat_id)
-            await feishu.send_reply(chat_id, "已跳过当前待确认项。", FEISHU_APP_ID, FEISHU_APP_SECRET)
-        else:
-            await feishu.send_reply(chat_id, "当前没有待确认项。", FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return True
-
-    fact_items = db.get_pending(chat_id)
-    todo_items = db.get_pending_todos(chat_id)
-    command_items = db.get_pending_commands(chat_id)
-    merge_items = db.get_pending_merges(chat_id)
-    action_items = db.get_pending_actions(chat_id)
-
-    if not any((fact_items, todo_items, command_items, merge_items, action_items, queued)):
-        await feishu.send_reply(chat_id, "当前没有待确认项；需要保存时请点击确认卡片，或先发具体内容。", FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return True
-
-    saved_parts: list[str] = []
-    n_saved, unsaved = queued or (0, 0)
-    for item in fact_items:
-        _save_fact_item(item)
-    if fact_items:
-        db.clear_pending(chat_id)
-        saved_parts.append(f"知识库 {len(fact_items)} 条")
-
-    for item in todo_items:
-        _save_todo_item(item)
-    if todo_items:
-        db.clear_pending_todos(chat_id)
-        saved_parts.append(f"待办 {len(todo_items)} 条")
-
-    pending = [item for item in command_items if item.get("status") not in ("saved", "skipped")]
-    for item in pending:
-        if not item.get("meeting_item_id") and _save_suggestion_item(item, actor):
-            item["status"] = "saved"
-            n_saved += 1
-    remaining = [item for item in pending if item.get("status") != "saved"]
-    unsaved += len(remaining)
-    if remaining:
-        db.save_pending_commands(chat_id, command_items)
-    elif pending:
-        db.clear_pending_commands(chat_id)
-    if n_saved:
-        saved_parts.append(f"建议 {n_saved} 项")
-
-    for item in merge_items:
-        _apply_merge_item(item)
-    if merge_items:
-        db.clear_pending_merges(chat_id)
-        saved_parts.append(f"合并 {len(merge_items)} 组")
-
-    for item in action_items:
-        _apply_review_action(item)
-    if action_items:
-        db.clear_pending_actions(chat_id)
-        saved_parts.append(f"处理建议 {len(action_items)} 项")
-
-    message = "已确认：" + "、".join(saved_parts) if saved_parts else ""
-    if unsaved:
-        message = "\n".join(filter(None, [message, "剩余建议请在确认卡片上操作。"]))
-    message = message or "当前没有待确认项。"
+    approve = normalized in _CONFIRM_SAVE_TEXTS
+    queued = await asyncio.to_thread(candidates.confirm_text, chat_id, actor, approve=approve)
+    if not queued:
+        message = ("当前没有待确认项；需要保存时请点击确认卡片，或先发具体内容。" if approve else "当前没有待确认项。")
+    elif not approve:
+        message = "已跳过当前待确认项。"
+    else:
+        n_saved, unsaved = queued
+        message = "\n".join(filter(None, [n_saved and f"已确认：建议 {n_saved} 项",
+                                          unsaved and "剩余建议请在确认卡片上操作。"])) or "当前没有待确认项。"
     await feishu.send_reply(chat_id, message, FEISHU_APP_ID, FEISHU_APP_SECRET)
     return True
 
@@ -2409,7 +1716,6 @@ def _handle_leave(sender_open_id: str, user: dict) -> str:
         projects.leave(sender_open_id, project)
         return f"✅ 已退出项目「{project}」，当前项目切换为「{others[0]}」。你仍在：{'、'.join(others)}。"
     db.update_user(sender_open_id, project="", role="member")
-    name = user.get("name", sender_open_id[:8])
     return (f"✅ 已退出项目「{project}」。\n"
             f"角色已变更为普通成员，AI 对话仍可继续使用。\n"
             f"如需加入新项目，发 /start 查看可用项目列表。")
@@ -2475,7 +1781,7 @@ def _handle_todo(text: str, project: str | None = "默认") -> str:
         field = parts[2].lower()
         allowed_fields = {"title", "body", "priority", "owner", "due_date"}
         if field not in allowed_fields:
-            return f"可更新字段：title|body|priority|owner|due_date"
+            return "可更新字段：title|body|priority|owner|due_date"
         value = " ".join(parts[3:]) if len(parts) > 3 else ""
         if not value:
             return "请提供要更新的值"
@@ -2557,171 +1863,98 @@ async def _handle_admin_fact_decompose(text: str, chat_id: str = "", requested_b
     return "\n".join(lines)
 
 
-async def _run_review_and_broadcast(mode: str | None = None, project: str = "") -> tuple[str | None, int, int]:
-    """单项目洗盘并广播报告给管理员 + 该项目 PM。
-    返回 (full_report, merge_count, action_count)。
-    """
-    effective_mode = mode or _get_review_mode()
-    report = await _build_and_save_review(effective_mode, project)
-    if not report:
-        return None, 0, 0
-    proj_pm_ids = _get_project_pm_ids(project)
-    recipients = set(ADMIN_OPEN_IDS) | proj_pm_ids
-    await _send_review_to_recipients(recipients, _strip_merge_candidates_json(report))
-    review_items = _collect_review_suggestion_items(report, project)
-    merge_count  = sum(1 for x in review_items if x["kind"] == "merge_fact")
-    action_count = sum(1 for x in review_items if x["kind"] == "review_action")
-    if effective_mode != _REVIEW_MODE_DIRECT:
-        await _send_review_suggestion_cards({project: review_items})
-    return report, merge_count, action_count
+def _review_mode_arg(args: list[str]) -> tuple[str | None, str]:
+    """`/review run [模式]` 的模式参数：返回 (模式, 错误提示)。"""
+    if not args:
+        return reports.mode(), ""
+    run_mode = reports.normalize_mode(args[0])
+    return (run_mode, "") if run_mode else (None, "模式只能是 report/仅报告 或 direct/直接清洗")
 
 
-async def _run_review_all_projects(mode: str | None = None) -> list[tuple[str, str | None, int, int]]:
-    """管理员：遍历所有活跃项目逐一洗盘。
-    建议卡片按 access.review_projects 只发本人可审的项目。
-    返回 [(project_name, report, merge_count, action_count), ...]。
-    """
-    effective_mode = mode or _get_review_mode()
-    projects = db.list_projects(active_only=True)
-
-    pm_by_project = _pm_ids_by_project(projects)
-
-    results: list[tuple[str, str | None, int, int]] = []
-    items_by_project: dict[str, list[dict]] = {}
-
-    for proj in projects:
-        name = proj["name"]
-        report = await _build_and_save_review(effective_mode, name)
-        if not report:
-            results.append((name, None, 0, 0))
-            continue
-
-        proj_pm_ids = pm_by_project.get(name, set())
-        recipients = set(ADMIN_OPEN_IDS) | proj_pm_ids
-        await _send_review_to_recipients(recipients, _strip_merge_candidates_json(report))
-
-        items = _collect_review_suggestion_items(report, name)
-        merge_count  = sum(1 for x in items if x["kind"] == "merge_fact")
-        action_count = sum(1 for x in items if x["kind"] == "review_action")
-        results.append((name, report, merge_count, action_count))
-
-        if effective_mode != _REVIEW_MODE_DIRECT and items:
-            items_by_project[name] = items
-
-    # 建议卡片发本人可审的项目（PM 的项目 / 管理员加入的项目），一人一张、项目混排时每条注明项目
-    if effective_mode != _REVIEW_MODE_DIRECT:
-        await _send_review_suggestion_cards(items_by_project)
-
-    return results
+async def _review_projects(names: list[str], run_mode: str, requested_by: str = "") -> list[tuple[str, object]]:
+    """手动洗盘：逐个项目洗盘，报告发给管理员和项目 PM，仅报告模式下改动建议发给审核人。"""
+    done = []
+    for name in names:
+        result = await reports.run_review(name, run_mode=run_mode, trigger="manual", requested_by=requested_by)
+        if result and result.status == "ok":
+            body = reports.text(db.get_report(result.report_id))
+            await _send_to(_report_recipients(name), f"🤖 「{name}」AI 洗盘报告（{reports.mode_label(run_mode)}）\n\n{body}")
+        done.append((name, result))
+    await reports.deliver([r for _, r in done])
+    return done
 
 
-def _review_all_summary(results: list[tuple[str, str | None, int, int]], mode: str) -> str:
-    done = [r[0] for r in results if r[1] is not None]
-    if not done:
-        return "当前没有 active 项目信息条目，未生成洗盘报告。"
-    total_merge  = sum(r[2] for r in results)
-    total_action = sum(r[3] for r in results)
-    suffix = _review_run_suffix(mode, total_merge, total_action)
-    return (
-        f"✓ 已完成 AI 洗盘（{_review_mode_label(mode)}），"
-        f"共 {len(done)} 个项目：{'、'.join(done)}，"
-        f"报告已发送给各项目相关人员。{suffix}"
-    )
+def _review_summary(done: list[tuple[str, object]], run_mode: str, *, single: bool = False) -> str:
+    ok = [(name, r) for name, r in done if r and r.status == "ok"]
+    failed = [name for name, r in done if r and r.status == "failed"]
+    if not ok and not failed:
+        return (f"项目「{done[0][0]}」当前没有在用的事项或待办，未生成洗盘报告。" if single and done
+                else "当前没有在用的事项或待办，未生成洗盘报告。")
+    lines = []
+    if ok:
+        names = "、".join(name for name, _ in ok)
+        lines.append(f"✓ 已完成「{names}」AI 洗盘（{reports.mode_label(run_mode)}），报告已发送给相关人员。")
+    queued = sum(len(r.queued or []) for _, r in ok)
+    applied = sum(r.applied for _, r in ok)
+    unapplied = sum(len(r.failed or []) for _, r in ok)
+    if run_mode == reports.MODE_DIRECT and queued:
+        lines.append(f"已自动入库 {applied} 条台账改动，可在收件箱（/inbox）撤回"
+                     + (f"；{unapplied} 条没能入库，留在待审建议里" if unapplied else "") + "。")
+    elif queued:
+        lines.append(f"另提出 {queued} 条台账改动，已发到待审建议，请在卡片或收件箱（/inbox）逐条处理。")
+    if failed:
+        lines.append(f"「{'、'.join(failed)}」洗盘失败，请稍后重试。")
+    return "\n".join(lines)
 
 
-async def _handle_review_run(text: str, project: str | None = None, user_role: str = "pm") -> str:
-    """PM/管理员均可用：/review run [report|direct]"""
-    mode_args = text.split()[2:]  # 跳过 /review run
-    mode = _get_review_mode()
-    if mode_args:
-        requested = _normalize_review_mode(mode_args[0])
-        if not requested:
-            return "模式只能是 report/仅报告 或 direct/直接清洗"
-        mode = requested
-
+async def _handle_review_run(text: str, project: str | None = None, user_role: str = "pm",
+                             requested_by: str = "") -> str:
+    """PM/管理员均可用：/review run [report|direct]。PM 洗当前项目，管理员洗所有活跃项目。"""
+    run_mode, error = _review_mode_arg(text.split()[2:])
+    if error:
+        return error
     if user_role == "super_admin":
-        results = await _run_review_all_projects(mode)
-        return _review_all_summary(results, mode)
-    else:
-        if not project:
-            return "您当前未绑定项目，无法执行洗盘。请先绑定项目或联系管理员。"
-        report, merge_count, action_count = await _run_review_and_broadcast(mode, project)
-        if not report:
-            return f"项目「{project}」当前没有 active 信息条目，未生成洗盘报告。"
-        suffix = _review_run_suffix(mode, merge_count, action_count)
-        return f"✓ 已完成「{project}」AI 洗盘（{_review_mode_label(mode)}），报告已发送给相关人员。{suffix}"
+        names = [p["name"] for p in db.list_projects(active_only=True)]
+        return _review_summary(await _review_projects(names, run_mode, requested_by), run_mode)
+    if not project:
+        return "您当前未绑定项目，无法执行洗盘。请先绑定项目或联系管理员。"
+    return _review_summary(await _review_projects([project], run_mode, requested_by), run_mode, single=True)
 
 
-async def _handle_admin_review_run(text: str, chat_id: str = "") -> str:
+async def _handle_admin_review_run(text: str, chat_id: str = "", requested_by: str = "") -> str:
     # text 形如 "/admin review run" 或 "/admin review run report"
-    mode_args = text.split()[3:]  # 跳过 /admin review run
-    mode = _get_review_mode()
-    if mode_args:
-        requested = _normalize_review_mode(mode_args[0])
-        if not requested:
-            return "模式只能是 report/仅报告 或 direct/直接清洗"
-        mode = requested
-
-    results = await _run_review_all_projects(mode)
-    return _review_all_summary(results, mode).replace("AI 洗盘", "手动 AI 洗盘", 1)
+    run_mode, error = _review_mode_arg(text.split()[3:])
+    if error:
+        return error
+    names = [p["name"] for p in db.list_projects(active_only=True)]
+    return _review_summary(await _review_projects(names, run_mode, requested_by), run_mode).replace(
+        "AI 洗盘", "手动 AI 洗盘", 1)
 
 
-async def _run_status_single(project: str) -> str | None:
-    """单项目状态汇报：生成并保存，返回状态文本（失败返回 None）。"""
-    try:
-        status_text = await ai_client.generate_project_status(project)
-        db.save_morning_status(status_text, project)
-        return status_text
-    except Exception:
-        log.exception("status generation failed for project %s", project)
-        return None
+async def _status_projects(names: list[str], requested_by: str = "") -> list[str]:
+    """手动状态汇报：逐个项目生成，卡片发给管理员和项目 PM。返回生成了的项目。"""
+    done = []
+    today = datetime.now().strftime("%m月%d日")
+    for name in names:
+        result = await reports.run_status(name, trigger="manual", requested_by=requested_by)
+        if result and result.status == "ok":
+            await _send_to(_report_recipients(name), feishu.build_morning_report_card(name, result.body, None, today))
+            done.append(name)
+    return done
 
 
-async def _run_status_all_projects() -> list[tuple[str, str | None]]:
-    """管理员：遍历所有活跃项目逐一生成状态汇报。
-    返回 [(project_name, status_text_or_None), ...]。
-    """
-    results: list[tuple[str, str | None]] = []
-    for proj in db.list_projects(active_only=True):
-        name = proj["name"]
-        status_text = await _run_status_single(name)
-        proj_pm_ids = _get_project_pm_ids(name)
-        recipients = set(ADMIN_OPEN_IDS) | proj_pm_ids
-        if status_text:
-            card = feishu.build_morning_report_card(
-                name, status_text, None, datetime.now().strftime("%m月%d日")
-            )
-            for uid in recipients:
-                await feishu.send_reply_to_user(uid, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        results.append((name, status_text))
-    return results
-
-
-async def _handle_status_run(project: str | None = None, user_role: str = "pm") -> str:
+async def _handle_status_run(project: str | None = None, user_role: str = "pm", requested_by: str = "") -> str:
     """PM/管理员均可用：/status run"""
     if user_role == "super_admin":
-        results = await _run_status_all_projects()
-        done = [name for name, txt in results if txt]
+        done = await _status_projects([p["name"] for p in db.list_projects(active_only=True)], requested_by)
         if not done:
             return "当前没有活跃项目，未生成状态汇报。"
-        return (
-            f"✓ 已完成项目状态汇报，共 {len(done)} 个项目：{'、'.join(done)}，"
-            "结果已发送给各项目相关人员。"
-        )
-    else:
-        if not project:
-            return "您当前未绑定项目，无法生成状态汇报。请先绑定项目或联系管理员。"
-        status_text = await _run_status_single(project)
-        if not status_text:
-            return f"项目「{project}」状态汇报生成失败，请稍后重试。"
-        proj_pm_ids = _get_project_pm_ids(project)
-        recipients = set(ADMIN_OPEN_IDS) | proj_pm_ids
-        card = feishu.build_morning_report_card(
-            project, status_text, None, datetime.now().strftime("%m月%d日")
-        )
-        for uid in recipients:
-            await feishu.send_reply_to_user(uid, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return f"✓ 已完成「{project}」状态汇报，结果已发送给相关人员。"
+        return f"✓ 已完成项目状态汇报，共 {len(done)} 个项目：{'、'.join(done)}，结果已发送给各项目相关人员。"
+    if not project:
+        return "您当前未绑定项目，无法生成状态汇报。请先绑定项目或联系管理员。"
+    if not await _status_projects([project], requested_by):
+        return f"项目「{project}」没有在用的事项或待办，或状态汇报生成失败，请稍后重试。"
+    return f"✓ 已完成「{project}」状态汇报，结果已发送给相关人员。"
 
 
 async def _handle_admin_user_approve_reject(text: str) -> str:
@@ -2772,21 +2005,21 @@ async def _handle_admin_user_approve_reject(text: str) -> str:
         return f"✓ 已拒绝 {name} 的申请，已发送通知"
 
 
-def _handle_admin_review(args: list[str]) -> str:
+def _handle_admin_review(args: list[str], actor: str = "") -> str:
     sub = args[0].lower() if args else ""
-    current = _get_review_mode()
+    current = reports.mode()
 
     if sub in ("", "status"):
-        return f"当前 AI 洗盘模式：{_review_mode_label(current)}\n\n{_ADMIN_REVIEW_HELP}"
+        return f"当前 AI 洗盘模式：{reports.mode_label(current)}\n\n{_ADMIN_REVIEW_HELP}"
 
     if sub == "mode":
         if len(args) < 2:
-            return f"当前 AI 洗盘模式：{_review_mode_label(current)}"
-        mode = _normalize_review_mode(args[1])
-        if not mode:
+            return f"当前 AI 洗盘模式：{reports.mode_label(current)}"
+        run_mode = reports.normalize_mode(args[1])
+        if not run_mode:
             return "模式只能是 report/仅报告 或 direct/直接清洗"
-        db.set_setting(_REVIEW_MODE_KEY, mode)
-        return f"✓ 已设置 AI 洗盘模式：{_review_mode_label(mode)}"
+        db.set_setting(reports.MODE.key, run_mode, actor=actor)
+        return f"✓ 已设置 AI 洗盘模式：{reports.mode_label(run_mode)}"
 
     return _ADMIN_REVIEW_HELP
 
@@ -2869,7 +2102,7 @@ def _handle_admin(text: str, sender_open_id: str = "",
         return meetings.reindex_message(meetings.reindex())
 
     if cmd == "review":
-        return _handle_admin_review(admin_args)
+        return _handle_admin_review(admin_args, sender_open_id)
 
     if cmd == "stats":
         return _handle_admin_stats()
@@ -3279,7 +2512,7 @@ def _handle_admin_project(args: list[str], sender_open_id: str = "", chat_id: st
         lines = []
         for r in rows:
             status = "✓" if r["active"] else "✗"
-            bound = f"（已绑群聊）" if r["name"] in bindings else ""
+            bound = "（已绑群聊）" if r["name"] in bindings else ""
             desc = f"（{r['description']}）" if r["description"] else ""
             aliases = f" [别名：{r['aliases']}]" if r.get("aliases") else ""
             lines.append(f"#{r['id']} {status} {r['name']}{desc}{aliases}{bound}")
@@ -3448,8 +2681,9 @@ _TODO_HELP = (
 _REVIEW_HELP = (
     "**AI 洗盘**\n\n"
     "- `/review` 或 `/review help` 查看用法\n"
-    "- `/review run [report|direct]` 立即洗盘。省略模式沿用当前设置，"
-    "`report` 仅报告，`direct` 直接清洗。PM 执行当前项目，管理员执行所有活跃项目\n"
+    "- `/review run [report|direct]` 立即洗盘。省略模式沿用当前设置。"
+    "`report` 仅报告：报告里的台账改动进待审建议，由 PM 逐条入库；`direct` 直接清洗：改动直接入库，"
+    "可在收件箱（/inbox）撤回。PM 执行当前项目，管理员执行所有活跃项目\n"
     "- `report` 也可写作 `report_only`、`only_report` 或 `仅报告`，"
     "`direct` 也可写作 `direct_cleanup`、`cleanup` 或 `直接清洗`"
 )
@@ -3604,7 +2838,6 @@ async def _cmd_project(inv: commands.Invocation):
 
 def _clear_chat(chat_id: str):
     db.clear_history(chat_id)
-    _clear_all_pending_confirmations(chat_id)
     db.clear_pending_clarify(chat_id)
 
 
@@ -3641,7 +2874,7 @@ async def _cmd_todo(inv: commands.Invocation):
 async def _cmd_review(inv: commands.Invocation):
     if inv.args[:1] and inv.args[0].lower() == "run":
         await feishu.send_reply(inv.chat_id, "开始 AI 洗盘，完成后会发送报告。", FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return await _handle_review_run(inv.text, project=inv.project, user_role=inv.role)
+        return await _handle_review_run(inv.text, project=inv.project, user_role=inv.role, requested_by=inv.open_id)
     return _REVIEW_HELP
 
 
@@ -3650,7 +2883,7 @@ async def _cmd_review(inv: commands.Invocation):
 async def _cmd_status(inv: commands.Invocation):
     if inv.args[:1] and inv.args[0].lower() == "run":
         await feishu.send_reply(inv.chat_id, "开始生成项目状态汇报，完成后会发送结果。", FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return await _handle_status_run(project=inv.project, user_role=inv.role)
+        return await _handle_status_run(project=inv.project, user_role=inv.role, requested_by=inv.open_id)
     return _STATUS_HELP
 
 
@@ -3742,7 +2975,7 @@ async def _cmd_admin(inv: commands.Invocation):
         return await _handle_admin_fact_decompose(inv.text, chat_id=inv.chat_id, requested_by=inv.open_id)
     if head == ["review", "run"]:
         await feishu.send_reply(inv.chat_id, "开始 AI 洗盘，完成后会发送报告。", FEISHU_APP_ID, FEISHU_APP_SECRET)
-        return await _handle_admin_review_run(inv.text, chat_id=inv.chat_id)
+        return await _handle_admin_review_run(inv.text, chat_id=inv.chat_id, requested_by=inv.open_id)
     if head in (["user", "approve"], ["user", "reject"]) and len(inv.args) > 2:
         return await _handle_admin_user_approve_reject(inv.text)
     return _handle_admin(inv.text, inv.open_id, inv.project, inv.chat_id)

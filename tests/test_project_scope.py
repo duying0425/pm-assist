@@ -9,14 +9,7 @@ from support import db, main, setup_world
 import access
 import agent_tools
 import ledger
-
-
-def _report(merges=(), actions=()) -> str:
-    return ("报告正文\n===MERGE_CANDIDATES_JSON===\n"
-            + json.dumps({"merge_candidates": list(merges)}, ensure_ascii=False)
-            + "\n===END_MERGE_CANDIDATES_JSON===\n===ACTION_CANDIDATES_JSON===\n"
-            + json.dumps({"action_candidates": list(actions)}, ensure_ascii=False)
-            + "\n===END_ACTION_CANDIDATES_JSON===")
+import reports
 
 
 class ScopedLookupTests(unittest.TestCase):
@@ -84,47 +77,28 @@ class CommandScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"已关闭 #{self.risk}", await self.send(f"/risk close {self.risk}", who="admin"))
 
 
-class ReviewScopeTests(unittest.TestCase):
+class ReviewScopeTests(unittest.IsolatedAsyncioTestCase):
+    """洗盘直接清洗只动本项目的条目（改动走待审建议和台账校验，详见 test_reports）。"""
     def setUp(self):
         setup_world(self)
         self.keep = db.add_fact("risk", "本项目风险", "", project="719")
         self.dup = db.add_fact("risk", "本项目重复风险", "", project="719")
         self.theirs = db.add_fact("risk", "他项目风险", "", project="other")
-        self.todo = db.add_todo("本项目待办", project="719")
+        self.their_todo = db.add_todo("他项目待办", project="other")
 
-    def test_candidates_only_cover_this_projects_facts(self):
-        report = _report(
-            merges=[{"keep_id": self.keep, "merge_ids": [self.dup, self.theirs]},
-                    {"keep_id": self.theirs, "merge_ids": [self.dup]}],
-            actions=[{"kind": "risk", "id": self.theirs, "action": "close"},
-                     {"kind": "fact", "id": self.dup, "action": "archive"},
-                     {"kind": "todo", "id": self.todo, "action": "done"},
-                     {"kind": "new_todo", "action": "add", "title": "跟进"}])
-        merges = main._extract_merge_candidates(report, "719")
-        self.assertEqual([(self.keep, [self.dup])], [(m["keep_id"], m["merge_ids"]) for m in merges])
-        actions = main._extract_action_candidates(report, "719")
-        self.assertEqual([("fact", self.dup), ("new_todo", None)], [(a["kind"], a["id"]) for a in actions])
-
-    def test_direct_cleanup_never_touches_other_projects_or_todos(self):
-        report = _report(
-            merges=[{"keep_id": self.keep, "merge_ids": [self.theirs]}],
-            actions=[{"kind": "risk", "id": self.theirs, "action": "close"},
-                     {"kind": "todo", "id": self.todo, "action": "cancel"},
-                     {"kind": "risk", "id": self.dup, "action": "close"}])
-        results = main._apply_review_commands(report, "719")
-        self.assertEqual([f"已关闭风险 #{self.dup}：本项目重复风险"], results)
+    async def test_direct_cleanup_never_touches_other_projects(self):
+        changes = [{"kind": "merge_fact", "keep_id": self.keep, "merge_ids": [self.theirs]},
+                   {"kind": "merge_fact", "keep_id": self.theirs, "merge_ids": [self.dup]},
+                   {"kind": "update_fact", "id": self.theirs, "field": "status", "value": "resolved"},
+                   {"kind": "update_todo", "id": self.their_todo, "field": "status", "value": "cancelled"},
+                   {"kind": "update_fact", "id": self.dup, "field": "status", "value": "resolved"}]
+        parsed = {"summary": "", "report": "正文", "changes": changes}
+        with patch.object(reports.ai_client, "review_project", AsyncMock(return_value=(parsed, {}))):
+            result = await reports.run_review("719", run_mode=reports.MODE_DIRECT)
+        self.assertEqual((1, 4), (result.applied, len(result.dropped)))
         self.assertEqual("active", db.get_fact(self.theirs)["status"])
-        self.assertEqual("open", db.get_todo(self.todo)["status"])
+        self.assertEqual("open", db.get_todo(self.their_todo)["status"])
         self.assertEqual("resolved", db.get_fact(self.dup)["status"])
-
-    def test_card_click_checks_project_again(self):
-        with self.assertRaises(ValueError):
-            main._apply_review_action({"kind": "risk", "action": "close", "id": self.theirs, "project": "719"})
-        with self.assertRaises(ValueError):
-            main._apply_merge_item({"keep_id": self.keep, "merge_ids": [self.theirs], "project": "719"})
-        self.assertEqual("active", db.get_fact(self.theirs)["status"])
-        main._apply_merge_item({"keep_id": self.keep, "merge_ids": [self.dup], "project": "719"})
-        self.assertEqual("archived", db.get_fact(self.dup)["status"])
 
 
 class GroupChatTests(unittest.IsolatedAsyncioTestCase):

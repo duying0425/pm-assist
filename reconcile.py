@@ -75,7 +75,7 @@ class _Known:
 def _known(project: str, now: datetime) -> list[_Known]:
     rows = [(table, row) for table, listed in (("todos", db.list_todos(status=None, project=project)),
                                                ("facts", db.list_facts(status=None, project=project)))
-            for row in map(dict, listed) if row.get("type") != "report"]
+            for row in map(dict, listed)]
     found = [_Known(f"{_PREFIX[table]}{row['id']}", row["title"], row.get("owner") or "", str(row.get("due_date") or "")[:10],
                     row["status"], table, row["id"]) for table, row in rows]
     since = (now - timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d %H:%M:%S")

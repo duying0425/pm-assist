@@ -73,7 +73,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 类型 `int` / `float` / `bool` / `choice`（`choices=((值, 名称), …)`）/ `text`（可带 `check=` 格式检查，如 `settings.hour_range`）/ `lines`（多行清单，每行一条，读出来是字符串元组，最多 20 行、每行 200 字，配置页用多行输入框）。声明有误（类型、默认值越界、同名不同义）在导入时就报错。分组顺序见 `settings.GROUP_ORDER`，新分组排在后面。
 - 读取用 `X.get()`，不要再直接 `db.get_setting("键", "默认")`。库里的值类型不对时记一次日志并回落到默认值；数字越界照用（直接写库的测试和排障值），范围只在后台修改时检查。
 - 写入：后台 `PATCH /admin/api/settings/{key}`（`settings.update`）校验后写库；`DELETE` 恢复默认（删掉这一行）；`GET /admin/api/settings/history` 看修改记录。`db.set_setting(key, value, actor=)` / `db.delete_setting` 在同一事务里写 `setting_changes`，飞书命令（如 `/admin review mode`）改的也有记录，修改人显示为「命令或系统」。接口只给库里仍是 active 的 super_admin（`web_admin.active_admin`）。
-- 守护测试 `tests/test_settings.py`：代码里直接 `get_setting` / `set_setting` 的键必须已声明，字面默认值必须与声明一致。`main.py` 的洗盘模式、历史条数和轨迹保留天数已改走注册表（声明在 `ai_client.py` / `agent.py`）；`/admin review mode` 仍直接写库，修改记录里显示为「命令或系统」。
+- 守护测试 `tests/test_settings.py`：代码里直接 `get_setting` / `set_setting` 的键必须已声明，字面默认值必须与声明一致。`main.py` 的洗盘模式、历史条数和轨迹保留天数已改走注册表（洗盘参数声明在 `reports.py`，其余在 `agent.py`）；`/admin review mode` 仍直接写库，修改记录里显示为「命令或系统」。
 - 只放运行时可调、改错了不会泄密的参数；密钥、管理员名单留在 `.env`，提示词随版本走回放测试。各功能的后台缺口盘点与补齐顺序见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」（2026-12-09）。
 
 ## 服务管理规范
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.12.1`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.13.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -143,7 +143,9 @@ pm-assist/
 ├── similarity.py    # 标题相似度（不调模型）
 ├── absorb.py        # 温故知新 2b 知新：吸收前确认卡、带着记忆读改动段落、旧不盖新、冲突回源、台账缺口、用量上限
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
-├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘(nightly_review) + 状态汇报 + 分解(decompose_risk)
+├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘和状态汇报的模型调用 + 分解(decompose_risk)
+├── reports.py       # 洗盘和状态汇报：输入、运行记录 project_reports、改动进待审建议（docs/项目自动化/洗盘.md）
+├── migrate.py       # 表结构迁移的列表和回退（python migrate.py list | down <名字>）
 ├── skills/          # 按需加载的工作方法（Markdown）
 ├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow] [--fill]）；已有项目分类（python -m evals.adoption 备份库，不调模型）
 ├── feishu.py        # 飞书 API：send_reply/send_reply_to_user（统一出口）、所有卡片 builder、卡片响应格式
@@ -298,7 +300,11 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **workspace_jobs**：后台任务（含父子依赖、租约、`notified` 推送标记）。`workspace_selections` 自 v1.8.0 起不再读写，保留供回退。
 
-**pending_notes**（TTL 30 分钟）：`chat_id(PRIMARY KEY) / items_json / created_at`。同一张表用 key 前缀存四种 pending：AI建议/todo确认/洗盘合并/洗盘清洗。
+**pending_notes**（TTL 30 分钟，`pending_ttl`）：`chat_id(PRIMARY KEY) / items_json / created_at`。v1.13.0 起只存 AI 追问（澄清问题）；洗盘建议改走待审建议。
+
+**project_reports**（v1.13.0）：洗盘和状态汇报的运行记录，字段和迁移见 `docs/项目自动化/洗盘.md`。旧的 `facts.type=report/morning_status` 由迁移搬来后删除。
+
+**schema_migrations**（v1.13.0）：`name / applied_at`。`init_db` 执行 `db.MIGRATIONS` 里没做过的迁移；每个迁移有 down，`python migrate.py down <名字>` 回退。
 
 **processed_events**：`event_id(PRIMARY KEY) / created_at`，飞书事件去重。
 
@@ -348,7 +354,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - `db.get_meeting* / list_meeting* / set_meeting_route` → 会议查询、写入与重建使用，可在同一事务中传入连接。归属更新集中写入分拣历史。
 
 **四层上下文**：
-- `get_full_context(project)` → 返回结构化 dict（dept_assumptions / project_assumptions / risks / schedule / decisions / references / todos）；v1.8.0 起只用于洗盘、状态汇报和 `agent_context=full` 回退
+- `get_full_context(project)` → 返回结构化 dict（dept_assumptions / project_assumptions / risks / schedule / decisions / references / todos）；v1.8.0 起只用于 `agent_context=full` 回退（洗盘和状态汇报 v1.13.0 起改读 `db.review_rows`）
 - `get_assumptions_context(project)` → Layer 0/1 预设假设，每轮对话注入
 - `get_context_overview(project, dimensions)` → 台账概况（各维度数量、近期里程碑、待办逾期和到期数），每轮对话注入
 - `query_todos(...)` / `query_facts(...)` → Agent 查询工具的 SQL，返回 `{total, items}`
@@ -374,21 +380,12 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - `/admin stats` 输出末行：「会话：X 个会话 / Y 条消息」（全局汇总）
 - `get_system_stats(projects=None)` → Web 后台概览；给项目清单（PM）时只统计这些项目，`conv_chat_count` / `conv_msg_count` 为 None（会话数是全局的，不给 PM）
 
-**洗盘相关**：
-- `save_nightly_review(content, project)` / `get_latest_nightly_review(project=None)` → 按项目存取洗盘报告；`project=None` 时返回全局最新一条（兜底）
-- `get_all_facts_for_review(project)` → 指定项目的 active 非 report facts，供 AI 分析
-- `get_setting(key, default)` / `set_setting(key, value)` → 系统配置读写
-
-**洗盘边界**：
-- 洗盘对象是 `facts` 表，不包含 `todos`、`assumptions`、`org_units`
-- 洗盘**必须带 project**：每次洗盘只处理一个项目的数据，报告按项目分开存储（`facts.project` = 项目名，旧存量 `project='system'` 自然失效）
-- 报告结构：六节纯自然语言（建议归档/合并/状态更新/潜在风险/建议新增待办/数据健康总结）+ 两节机器可读 JSON（`===MERGE_CANDIDATES_JSON===` / `===ACTION_CANDIDATES_JSON===`）
-- `report_only` 模式：发送报告 + 弹出确认卡片，人工操作，不自动执行任何数据变更
-- `direct` 模式：从 `merge_candidates` / `action_candidates` JSON 自动执行本项目的合并和动作，与确认卡片走同一条写入路径（`_apply_merge_item` / `_apply_review_action`），不发确认卡片
-- 合法动作：`(risk,close)` / `(fact,archive)` / `(new_todo,add)`；不执行 delete、正文改写。洗盘输入不含待办，不再接受 `(todo,done)` / `(todo,cancel)`（模型给的待办编号只能是猜的）；上线前已发出的卡片里的待办动作仍按项目核对后执行
-- 所有编号都经 `ledger.scoped` 按本项目核对：提取候选时、自动执行时、卡片点击时各核一次；合并的保留条目和被合并条目须在同一项目
-- 管理员触发洗盘 → 遍历所有活跃项目逐一洗，各项目报告独立发送；PM 触发洗盘 → 仅洗自己绑定的项目（未绑定项目则报错）
-- 建议卡片：只发本人可审的项目（`access.review_projects`：PM 的当前和另外加入的项目；管理员只收自己加入的项目，未绑定项目的管理员收全部），一人一张；项目混排时每条注明项目，单项目卡的标题带项目名
+**洗盘**（详见 `docs/项目自动化/洗盘.md`）：
+- 代码在 `reports.py`：`build_input` / `run_review` / `run_status` / `deliver` / `latest` / `text`；数据在 `project_reports`（`db.add_report` / `update_report` / `list_reports` / `prune_reports`），输入取自 `db.review_rows(project)`
+- 每次只洗一个项目；输入是项目档案（report 栏目）+ 在用事项（F 编号）+ 进行中待办（T 编号），超出 `review_input_chars` 截断并在报告里注明
+- 改动建议进待审建议（origin `review`，origin_ref `report:<id>`），每条经 `ledger` 按本项目校验，编号前缀和项目不对的丢弃；可提的改动见 `reports.CHANGE_KINDS`（含新增的台账操作 `merge_fact`）
+- `report_only`：改动等 PM 在审核卡或收件箱逐条入库；`direct_cleanup`：系统以 `system:review` 自动入库，可在收件箱撤回
+- 管理员触发洗盘 → 遍历所有活跃项目；PM 触发 → 只洗当前项目
 
 ## AI 上下文注入顺序（agent.build_system）
 
@@ -510,9 +507,9 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /note [内容]   快速记录笔记到知识库
 
 # AI 洗盘
-/review run                      按当前模式立即洗盘，发送给所有管理员和 PM
-/review run report               临时按仅报告模式执行一次（弹卡片）
-/review run direct               临时按直接执行模式执行一次（自动清洗）
+/review run                      按当前模式立即洗盘，报告发给项目的 PM 和管理员
+/review run report               临时按仅报告模式执行一次（改动进待审建议）
+/review run direct               临时按直接清洗执行一次（改动自动入库，可在收件箱撤回）
 
 # 项目状态汇报
 /status run                      立即生成项目状态汇报，结果发送给所有管理员和 PM
@@ -648,7 +645,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - `NOTIFY_OPEN_IDS`：收全部项目的早报，无管理权限
 - `INGEST_KEYS`：统一收件密钥，格式 `渠道:上传人open_id:密钥`，多项逗号分隔。格式错误项启动时跳过并只记录位置，不打印密钥。密钥对应的上传人必须是 active 的 `pm` 或 `super_admin`。
 - `INTAKE_STORE_DIR` 是统一收件的托管原件目录，默认 `<仓库>/data/intake`。原件按 `<kind>/<YYYY-MM>/<来源编号>-<哈希前 8 位>.<扩展名>` 存放。托管来源保存相对路径，读取兼容已有绝对路径。
-- APScheduler 早报：每个项目一张，发给负责该项目的人（`main._lead_ids`，即 `access.project_staff`：项目的 PM 和自己加入了该项目的管理员）和 `NOTIFY_OPEN_IDS`；管理员不因为是管理员而收到（2026-12-15 定）；随早报的洗盘建议卡按 `access.review_projects` 只发本人可审的项目
+- APScheduler 早报：每个项目一张，发给负责该项目的人（`main._lead_ids`，即 `access.project_staff`：项目的 PM 和自己加入了该项目的管理员）和 `NOTIFY_OPEN_IDS`；管理员不因为是管理员而收到（2026-12-15 定）；洗盘提的改动和其他待审建议一样推给项目的人（`access.project_reviewers`），负责多个项目的人收一张合并卡，未绑定项目的管理员在收件箱里看
 - 手动 `/review run` 发送给 `.env ADMIN_OPEN_IDS` + 数据库中 active 的 `super_admin` 和 `pm`
 - 获取 open_id：让对方发一条消息，从 `logs/app.log` 找 `sender=ou_xxx`
 
@@ -683,18 +680,14 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 **通用规范**：
 - 卡片发送：`send_reply(chat_id, card_dict)` / `send_reply_to_user(open_id, card_dict)` 统一出口
 - 卡片原地更新：`update_message_card(message_id, card)` → `PATCH /im/v1/messages/{id}`（须含 `update_multi:true`，勿用 `/body` 子路径）
-- pending 存储：对话建议和分解建议（待审建议）→`candidates` 表（30 天有效，见卡片 20）；洗盘建议→`pending_commands`；洗盘合并→`pending_merges`；洗盘清洗→`pending_actions`；TTL=30分钟
+- pending 存储：对话建议、分解建议和洗盘改动（待审建议）→`candidates` 表（30 天有效，见卡片 20）；AI 追问→`pending_notes`（TTL 30 分钟）。v1.13.0 删掉的旧洗盘卡（2、3、5、6）按钮点了只提示去收件箱
 
 **卡片一览**：
 
 | # | 用途 | Builder | 触发方式 |
 |---|------|---------|---------|
 | 1 | 通用 Markdown 文本 / 占位 | `build_md_card(text, title, color)` `build_thinking_card()` | AI回复/命令响应/思考中占位 |
-| 2 | 洗盘建议确认（列表，标题「洗盘建议」） | `build_ai_suggestions_card(items, chat_id)` | 洗盘报告的合并/清洗建议（`pending_commands`，第 4 阶段并入待审建议）；对话建议和 decompose 已改走卡片20 |
-| 3 | 洗盘建议详情 | `build_suggestion_detail_card(item, chat_id, index)` | 卡片2点击"详情" |
 | 4 | 注册审批 | `build_approval_card(open_id, name, role, project)` | 用户 /join 申请 |
-| 5 | 洗盘合并建议 | `build_merge_confirm_card(merges, chat_id)` | 解析到 `===MERGE_CANDIDATES_JSON===` |
-| 6 | 洗盘动作建议 | `build_action_confirm_card(actions, chat_id)` | 解析到 `===ACTION_CANDIDATES_JSON===` |
 | 7 | Fact 详情（通用只读） | `build_fact_show_card(fact)` | `view_fact_detail` action |
 | 8 | 风险列表 | `build_risk_list_card(rows)` | `/risk list` |
 | 9 | 风险详情 | `build_risk_show_card(fact, open_todos)` | 卡片8点击"详情" / `/risk show`；底部含「🔗 在后台编辑」链接 |
@@ -770,7 +763,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 收件箱 | `/inbox`，列出本人可审的全部待审建议 | `candidates.command` / `inbox_card` |
 | 待办 | 已入库的台账待办，带 #T 编号，`/todo list` 查看 | `todos` 表 |
 | 行动项 | 会议纪要里的一条分工。先作为待审建议送审，入库后成为待办，并回填 `meeting_items.todo_id` | `meeting_items(kind=action)` |
-| 洗盘建议 | 洗盘报告的合并/清洗建议，暂不进收件箱（第 4 阶段并入待审建议） | `pending_commands` 等，卡片2、5、6 |
+| 洗盘报告 | 每天或手动对一个项目的台账体检报告；提出的改动是普通的待审建议 | `project_reports`，`reports.py` |
 | 启动清单 | 新项目要补齐的几项（档案、干系人、工作区等）和完成比例「就绪度」；用户自己的叫「上手清单」 | `onboarding.step`，卡片22 |
 | 建档问题 / 待答问题 | 助手为补清单缺口提的问题，带 Q 编号 | `assistant_questions` |
 | 接入 / 接入卡 | 把启动清单上线前就有的项目接进启动流程 | `adoption.py`，卡片25 |

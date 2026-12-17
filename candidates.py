@@ -147,7 +147,8 @@ def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict],
     return feishu.build_candidates_card(db.get_candidates(ids))
 
 
-def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = False) -> tuple[list[int], list[str]]:
+def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = False,
+          origin_ref: str = "") -> tuple[list[int], list[str]]:
     """Queue a background source's proposals for a project now (absorption calls this after reading).
 
     Returns (new candidate ids, reasons for the ones not queued). A change seen before in any state is not
@@ -157,7 +158,7 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
     for item in proposals:
         try:
             with db.transaction(write=True) as conn:
-                candidate_id, _ = _insert(conn, project, origin, item, revive=revive)
+                candidate_id, _ = _insert(conn, project, origin, item, revive=revive, origin_ref=origin_ref)
         except ValueError as exc:
             dropped.append(str(exc))
             continue
@@ -213,12 +214,24 @@ def review(candidate_id: int, actor: str, *, approve: bool, amend: dict | None =
 
     `amend` holds payload values the reviewer changed on the card; the result is validated like any proposal."""
     user = db.get_user(actor) if actor else None
+    return _decide(candidate_id, actor, approve=approve, amend=amend,
+                   allowed=lambda c: access.can_review(user, c["project"], c["target_type"], c["payload"]))
+
+
+def auto_approve(ids: list[int], actor: str) -> list[dict]:
+    """Approve changes a scheduled job decided by itself (the daily review in 直接清洗 mode), recorded under `actor`
+    (e.g. "system:review"). Same checks, record and undo as a person's approval; only the permission check differs."""
+    return [_decide(candidate_id, actor, approve=True, allowed=lambda c: True) for candidate_id in ids]
+
+
+def _decide(candidate_id: int, actor: str, *, approve: bool, allowed: Callable[[dict], bool],
+            amend: dict | None = None) -> dict:
     try:
         with db.transaction(write=True) as conn:
             candidate = db.get_candidate(candidate_id, conn=conn)
             if not candidate:
                 return {"ok": False, "status": "", "message": "找不到这条建议，可能已被删除"}
-            if not access.can_review(user, candidate["project"], candidate["target_type"], candidate["payload"]):
+            if not allowed(candidate):
                 return {"ok": False, "status": candidate["status"],
                         "message": f"无权限：你不能处理项目「{candidate['project'] or '本会话'}」的这条建议"}
             if _stale(candidate):
@@ -364,54 +377,70 @@ def _quiet(hour: int) -> bool:
 
 
 async def push(now: datetime | None = None) -> int:
-    """Send background changes nobody has seen yet to each project's reviewers; returns cards sent.
+    """Send background changes nobody has seen yet to each project's reviewers, one card per reviewer;
+    returns how many projects had changes delivered.
 
     A project gets at most one push per `candidate_push_gap_hours` (default 4), none in quiet hours
     (`candidate_quiet_hours`, default 21-8 Beijing time); what arrives meanwhile goes into the next card.
     """
-    import config
-    import feishu
-
     now = now or _now()
     if quiet_now(now):
         return 0
     gap = timedelta(hours=PUSH_GAP.get())
-    sent = 0
+    due: dict[str, list[dict]] = {}
     for project in db.projects_with_unpushed_candidates():
         last = db.last_candidate_push(project)
         if last and now - _parse(last) < gap:
             continue
         fresh = [c for c in db.list_candidates(projects=[project], background=True, unpushed=True)
                  if not _stale(c, now)]
-        if not fresh:
-            continue
-        # Each reviewer gets the changes they may approve: project changes go to the project's staff,
-        # organization changes (people) to the admins.
-        recipients: dict[str, tuple[dict, list[dict]]] = {}
+        if fresh:
+            due[project] = fresh
+    return await _send_to_reviewers(due, now)
+
+
+async def deliver(ids: list[int]) -> int:
+    """Send these queued changes to their reviewers now, outside the push rhythm (a run that has just finished,
+    like the morning review); marks them pushed. Returns how many projects got cards."""
+    now = _now()
+    by_project: dict[str, list[dict]] = {}
+    for candidate in await asyncio.to_thread(db.get_candidates, ids):
+        if candidate["status"] == "pending" and not _stale(candidate, now):
+            by_project.setdefault(candidate["project"], []).append(candidate)
+    return await _send_to_reviewers(by_project, now)
+
+
+async def _send_to_reviewers(by_project: dict[str, list[dict]], now: datetime) -> int:
+    """One card per reviewer with the changes they may approve, across all the given projects (someone who
+    reviews several projects gets one card): project changes go to the project's staff, organization changes
+    (people) to the admins. Marks what was delivered as pushed; returns how many projects had something delivered."""
+    import config
+    import feishu
+
+    recipients: dict[str, tuple[dict, list[dict]]] = {}
+    for project, fresh in by_project.items():
+        reached = False
         for candidate in fresh:
             for user in access.reviewers(project, candidate["target_type"], candidate["payload"]):
                 if access.can_review(user, project, candidate["target_type"], candidate["payload"]):
                     recipients.setdefault(user["open_id"], (user, []))[1].append(candidate)
-        if not recipients:
+                    reached = True
+        if not reached:
             log.warning("candidates waiting but project has no reviewer project=%s", project)
-            continue
-        waiting = db.list_candidates(projects=[project])
-        delivered: set[int] = set()
-        for open_id, (user, items) in recipients.items():
-            shown = items[:PAGE]
-            shown_ids = {c["id"] for c in shown}
-            others = sum(1 for c in waiting if c["id"] not in shown_ids
-                         and access.can_review(user, project, c["target_type"], c["payload"]))
-            card = feishu.build_candidates_card(shown, remaining=others)
-            try:
-                await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
-                delivered.update(c["id"] for c in items)
-            except Exception:
-                log.exception("candidate card failed project=%s recipient=%s", project, open_id)
-        if delivered:
-            db.mark_candidates_pushed(sorted(delivered), _stamp(now))
-            sent += 1
-    return sent
+    delivered: set[int] = set()
+    for open_id, (user, items) in recipients.items():
+        shown = items[:PAGE]
+        shown_ids = {c["id"] for c in shown}
+        others = sum(1 for c in reviewable(user) if c["id"] not in shown_ids and not _stale(c, now))
+        card = feishu.build_candidates_card(shown, remaining=others)
+        try:
+            await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+            delivered.update(c["id"] for c in items)
+        except Exception:
+            log.exception("candidate card failed recipient=%s projects=%s", open_id, sorted(by_project))
+    if delivered:
+        db.mark_candidates_pushed(sorted(delivered), _stamp(now))
+    return len({c["project"] for items in by_project.values() for c in items if c["id"] in delivered})
 
 
 async def send_to(open_id: str, ids: list[int]) -> bool:

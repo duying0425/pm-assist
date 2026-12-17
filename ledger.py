@@ -1,11 +1,12 @@
 """Ledger write targets: the one place that checks and writes AI-proposed ledger changes.
 
 A proposal has the shape the model tools produce: `kind` is new_fact, new_todo, update_fact, update_todo,
-supersede_fact, new_person, update_person, new_schedule, update_profile (project_profile.py) or link_person
+supersede_fact, merge_fact, new_person, update_person, new_schedule, update_profile (project_profile.py) or link_person
 (stakeholders.py). `from_proposal` turns it into a `Change` whose payload is the cleaned proposal (it keeps `kind`,
 so cards can render it), and `apply` writes it inside the caller's transaction. Each target type registers
 validate / apply / fingerprint / similar once. The chat tools, the review queue (candidates.py) and the older
-suggestion cards all go through here, and so do the changes absorption (absorb.py) finds in project materials.
+suggestion cards all go through here, and so do the changes absorption (absorb.py) and the daily review (reports.py)
+find.
 See docs/项目自动化/温故知新.md sections 4.2 and 10.
 
 Validation is idempotent: a payload that passed `from_proposal` passes again unchanged, so the queue re-checks
@@ -148,7 +149,12 @@ def _new_entry(raw: dict, *, default_priority: str) -> dict:
 
 def _existing(target_type: str, raw: dict, project: str) -> dict:
     """The fact or todo a change refers to; it must belong to the project."""
-    value = str(raw.get("id") or "").strip().lstrip("#").upper().removeprefix("T").removeprefix("F")
+    text = str(raw.get("id") or "").strip().lstrip("#").upper()
+    own, other = ("T", "F") if target_type == "todo" else ("F", "T")
+    if text.startswith(other):   # #T 是待办、#F 是事项：用错了不能悄悄改到另一张表的同号条目
+        raise ValueError(f"id={raw.get('id')} 是{'事项' if other == 'F' else '待办'}编号，"
+                         f"这里要{'待办（T）' if own == 'T' else '事项'}编号")
+    value = text.removeprefix(own)
     if not value:
         raise ValueError("缺少 id（先用查询工具确认）")
     if not value.isdecimal() or len(value) > 18:
@@ -314,6 +320,8 @@ def _todo_similar(op: str, payload: dict, project: str) -> dict | None:
 def _fact_validate(op: str, raw: dict, project: str) -> dict:
     if op == "update":
         return _update("fact", raw, project)
+    if op == "merge":
+        return _merge_validate(raw, project)
     clean = _new_entry(raw, default_priority="")
     if raw.get("type") not in FACT_TYPES:
         raise ValueError("type 取值：" + "、".join(FACT_TYPES))
@@ -330,6 +338,8 @@ def _fact_validate(op: str, raw: dict, project: str) -> dict:
 def _fact_apply(op: str, payload: dict, *, project: str, actor: str, conn) -> int:
     if op == "update":
         return _apply_update("facts", payload, conn)
+    if op == "merge":
+        return _merge_apply(payload, conn)
     body = payload.get("body", "")
     if op == "supersede":
         body = (body + "\n" if body else "") + f"（替代 #{payload['id']}「{payload['entity_title']}」）"
@@ -345,6 +355,8 @@ def _fact_apply(op: str, payload: dict, *, project: str, actor: str, conn) -> in
 def _fact_fingerprint(op: str, payload: dict) -> str:
     if op == "update":
         return _update_fingerprint("fact", payload)
+    if op == "merge":
+        return f"fact:merge:{payload['id']}:{','.join(map(str, sorted(payload['merge_ids'])))}"
     if op == "supersede":
         return f"fact:supersede:{payload['id']}:{digest(payload['title'])}"
     return f"fact:add:{payload['type']}:{digest(payload['title'])}"
@@ -353,10 +365,57 @@ def _fact_fingerprint(op: str, payload: dict) -> str:
 def _fact_similar(op: str, payload: dict, project: str) -> dict | None:
     if op == "update":
         return _unchanged("fact", payload)
-    if op == "supersede":
+    if op in ("supersede", "merge"):
         return None
     found = db.find_active_fact_by_title(project, payload["type"], payload["title"])
     return {"ref": f"#{found['id']}", "note": "已有同名的在用事项"} if found else None
+
+
+# 合并：同一件事记成了几条。保留一条（keep_id），其余归档并注明合到哪条；保留条目末尾追加来源和补充内容。
+
+def _merge_validate(raw: dict, project: str) -> dict:
+    keep = _existing("fact", {"id": raw.get("keep_id") or raw.get("id")}, project)
+    if keep["status"] != "active":
+        raise ValueError(f"#{keep['id']} 已不在用，不能作为保留条目")
+    merged, titles = [], []
+    for value in raw.get("merge_ids") or []:
+        fact = _existing("fact", {"id": value}, project)
+        if fact["id"] != keep["id"] and fact["id"] not in merged and fact["status"] == "active":
+            merged.append(fact["id"])
+            titles.append(fact["title"])
+    if not merged:
+        raise ValueError("merge_ids 里没有本项目在用、可以合并的事项")
+    append = str(raw.get("append_text") or "").strip()[:1000]
+    sources = "、".join(f"#{m}" for m in merged)
+    return {"id": keep["id"], "keep_id": keep["id"], "merge_ids": merged, "entity_title": keep["title"],
+            "merged_titles": titles, "append_text": append,
+            "headline": f"合并到 #{keep['id']} {keep['title'][:30]}",
+            "detail": f"合入 {sources}，被合入的归档" + (f"；补充：{append[:60]}" if append else ""),
+            "section": "merge"}
+
+
+def _merge_apply(payload: dict, conn) -> int:
+    keep_id = payload["id"]
+    note = f"合并自 {'、'.join(f'#{m}' for m in payload['merge_ids'])}"
+    if payload.get("reason"):
+        note += f"；原因：{payload['reason']}"
+    if payload.get("append_text"):
+        note += f"；补充：{payload['append_text']}"
+    db.append_note("facts", keep_id, note, conn=conn)
+    for merged_id in payload["merge_ids"]:
+        db.update_fact(merged_id, status="archived", conn=conn)
+        db.append_note("facts", merged_id, f"已合并到 #{keep_id}「{payload['entity_title']}」", conn=conn)
+    return keep_id
+
+
+def _undo_fact(op: str, payload: dict, *, project: str, target_id: int | None, actor: str, conn) -> None:
+    if op != "merge":
+        return _undo_entry("fact")(op, payload, project=project, target_id=target_id, actor=actor, conn=conn)
+    rows = [db.get_fact(m, conn=conn) for m in payload["merge_ids"]]
+    if any(not row or row["status"] != "archived" for row in rows):
+        raise ValueError(CHANGED_SINCE)
+    for merged_id in payload["merge_ids"]:   # 追加的说明留着，只把被合入的恢复在用
+        db.update_fact(merged_id, status="active", conn=conn)
 
 
 # ── person（组织结构里的人员；只由管理员确认，见 access.can_review）──────────
@@ -497,8 +556,9 @@ def _schedule_fingerprint(op: str, payload: dict) -> str:
 
 register(Target("todo", {"new_todo": "add", "update_todo": "update"},
                 _todo_validate, _todo_apply, _todo_fingerprint, _todo_similar, undo=_undo_entry("todo")))
-register(Target("fact", {"new_fact": "add", "update_fact": "update", "supersede_fact": "supersede"},
-                _fact_validate, _fact_apply, _fact_fingerprint, _fact_similar, undo=_undo_entry("fact")))
+register(Target("fact", {"new_fact": "add", "update_fact": "update", "supersede_fact": "supersede",
+                         "merge_fact": "merge"},
+                _fact_validate, _fact_apply, _fact_fingerprint, _fact_similar, undo=_undo_fact))
 register(Target("person", {"new_person": "add", "update_person": "update"},
                 _person_validate, _person_apply, _person_fingerprint, needs_project=False))
 register(Target("schedule", {"new_schedule": "add"}, _schedule_validate, _schedule_apply, _schedule_fingerprint,
