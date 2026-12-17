@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 
 from support import db, main
 from intake_support import IntakeTestCase, meeting_doc
+import background
 import config
 import feishu
 import intake
@@ -172,11 +173,10 @@ class IntakeTests(IntakeTestCase):
             )
         self.assertEqual("sorting", response.json()["status"])
         model.assert_awaited_once()
-        self.receipt_send.assert_not_called()
+        self.assertEqual([], self.receipts())
         self.receipt_update.assert_not_called()
         self.assertTrue(self.dm_send.await_args_list)
-        self.assertTrue(all(call.args[1]["header"]["title"]["content"] == "会议待分拣"
-                            for call in self.dm_send.await_args_list))
+        self.assertEqual({"会议待分拣"}, {self.title(card) for _, card in self.sent()})
         db.set_setting("intake_receipt", "1")
         self.assertTrue(intake.receipt_enabled())
 
@@ -195,14 +195,13 @@ class IntakeTests(IntakeTestCase):
                 }),
             },
         })
+        await background.drain()
         download.assert_awaited_once()
-        reply.assert_not_awaited()
-        self.receipt_send.assert_awaited_once()
-        self.assertEqual(("private-chat", "chat_id"), (
-            self.receipt_send.await_args.args[0], self.receipt_send.await_args.kwargs["receive_id_type"],
-        ))
-        self.assertEqual("会议登记回执 · M1", self.receipt_send.await_args.args[1]["header"]["title"]["content"])
-        self.assertEqual("manual", db.list_meeting_sources(1)[0]["channel"])
+        reply.assert_not_awaited()          # the receipt says it all; no extra text reply
+        self.assertEqual([("pm", "会议登记回执 · M1")], [(who, self.title(card)) for who, card in self.sent("登记回执")])
+        # The channel is the producer the header names; how it arrived is the transport.
+        self.assertEqual(("doubao", "feishu_dm"), (db.list_meeting_sources(1)[0]["channel"],
+                                                   db.list_meeting_sources(1)[0]["transport"]))
 
 
     def test_store_retry_overwrites_orphaned_original(self):
@@ -266,13 +265,12 @@ class IntakeTests(IntakeTestCase):
             pending = self.send_note("未归类的试验记录")
             self.assertEqual(("sorting", "N2"), (pending["status"], pending["item_id"]))
             model.assert_awaited_once()
-            receipts = [call.args[1]["header"]["title"]["content"] for call in self.receipt_send.await_args_list]
+            receipts = [self.title(card) for card in self.receipts()]
             self.assertEqual(["试验记录登记回执 · N1", "试验记录登记回执 · N2"], receipts)
-            updated = self.receipt_update.await_args.args[1]
-            self.assertEqual("试验记录登记回执 · N2", updated["header"]["title"]["content"])
+            _, updated = self.updated()
+            self.assertEqual("试验记录登记回执 · N2", self.title(updated))
             self.assertIn("请在「试验记录待分拣」卡片上选择项目", json.dumps(updated, ensure_ascii=False))
-            cards = [call.args[1] for call in self.dm_send.await_args_list]
-            card = next(card for card in cards if card["header"]["title"]["content"] == "试验记录待分拣")
+            card = self.sorting_cards()[0]
             button = next(
                 child["value"]
                 for row in card["body"]["elements"] for column in row.get("columns", [])
@@ -317,7 +315,7 @@ class NoteHandler:
     def parse(self, document):
         return Note(document.header["title"])
 
-    def receive(self, note, *, channel, uploader, project, dry_run, origin):
+    def receive(self, note, *, channel, uploader, project, dry_run, origin, transport=""):
         decision = routing.route(routing.RoutingInput(title=note.title, explicit_project=project), uploader)
         if dry_run:
             return intake.IntakeReport(title=note.title, project=decision.project or None, routing=decision.evidence())

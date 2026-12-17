@@ -16,6 +16,7 @@ import people
 import project_profile
 import roster
 import settings
+import views
 
 log = logging.getLogger(__name__)
 MODEL_ROUTING_TIMEOUT = 60
@@ -251,7 +252,7 @@ def people_view(item: RoutingInput, scope: list[str], uploader: str, *, conn=Non
         status = index.resolve(mention.name).status
         if status != "none":
             named.append({"name": clean(mention.name).strip()[:MODEL_NAME_CHARS],
-                          "role": _ROLE_TEXT.get(mention.role, mention.role),
+                          "role": _ROLE_TEXT.get(mention.presence, mention.presence),
                           "side": clean(mention.side).strip()[:MODEL_NAME_CHARS],
                           "known": "已登记" if status in ("exact", "ambiguous") else "未登记"})
     hints, counts = (), ()
@@ -423,42 +424,170 @@ def _assignment(item: dict, target: str) -> tuple[Route, str]:
     return Route(target, routed_by="manual", reason=f"待分拣卡片选择项目 {target}"), f"已归入项目「{target}」"
 
 
-def handle_assign(value: dict, actor_open_id: str) -> dict:
-    import feishu
+# ── 资料登记回执、待分拣卡、分拣结果（视图，飞书和网页共用） ──
 
-    respond = feishu.card_intake_assignment_response
+def _summary_lines(item: dict, label: str) -> list[str]:
+    return [f"**{label}编号**  {item.get('item_id') or '（试运行）'}",
+            f"**标题**  {item.get('title') or '（未填写）'}",
+            f"**日期**  {(item.get('start') or '（未填写）')[:10]}"]
+
+
+def _movable(item: dict, kind: str) -> bool:
+    return bool(item.get("id") and item.get("item_id") and item.get("status") == "active"
+                and hasattr(intake.handler_for(kind), "move"))
+
+
+def receipt_view(item: dict, kind: str, evidence: dict, next_step: str = "", *, choosing: list[str] | None = None,
+                 note: str = "") -> dict:
+    """登记回执。分拣完成后用它原地更新：项目和依据取最新数据，next_step 说明后续动作。
+
+    已归入的资料带「改到其他项目」按钮；choosing 给出时列出可改去的项目（点了之后的那一步）。"""
+    label = item.get("label") or kind
+    routed_by = evidence.get("routed_by", "")
+    missing = item.get("missing") or []
+    warnings = item.get("warnings") or []
+    reason_suffix = f"：{evidence['reason']}" if evidence.get("reason") else ""
+    lines = [
+        *_summary_lines(item, label),
+        f"**项目**  {project_label(item)}",
+        f"**分拣依据**  {method_label(routed_by, label, '待模型分拣')}{reason_suffix}",
+        f"**缺失项**  {'、'.join(missing) if missing else '无'}",
+    ]
+    if item.get("count_text"):
+        lines.insert(-1, f"**内容计数**  {item['count_text']}")
+    if next_step:
+        lines.append(f"**下一步**  {next_step}")
+    if note:
+        lines.append(note)
+    if warnings:
+        lines.append("**告警**\n" + "\n".join(f"- {w}" for w in warnings[:10]))
+        if len(warnings) > 10:
+            lines.append(f"另有 {len(warnings) - 10} 条告警{item.get('warning_hint', '')}。")
+    base = {"kind": kind, "id": item.get("id")}
+    if choosing is not None:
+        buttons = [views.button(name, {"action": "intake_move", **base, "target": name}, "primary")
+                   for name in choosing]
+        buttons.append(views.button("取消", {"action": "intake_move", **base, "target": ""}))
+        rows = [views.actions(buttons[i:i + 2]) for i in range(0, len(buttons), 2)]
+    elif _movable(item, kind):
+        rows = [views.actions([views.button("改到其他项目", {"action": "intake_move", **base})])]
+    else:
+        rows = []
+    return views.card(f"{label}登记回执 · {item.get('item_id') or ''}",
+                      [views.text("\n\n".join(lines)), *rows],
+                      tone="yellow" if is_pending(item) else "green")
+
+
+def sorting_view(item: dict, kind: str, projects: list[dict], reason: str = "", *,
+                 people: list[dict] | tuple = (), total: int = 0, clues: str = "") -> dict:
+    """待分拣卡。people / total / clues 来自 people_view：资料里的人（未登记的注明，列不下时写总人数），
+    以及参会人指向哪些项目（只在按参会人分拣为「只给模型线索」或「可直接归入」时有）。"""
+    label = item.get("label") or kind
+    orgs = item.get("participant_orgs") or []
+    summary = (item.get("summary") or "（无摘要）").strip()
+    if len(summary) > 300:
+        summary = summary[:300] + "…"
+    people = list(people)
+    names = "、".join(p["name"] + ("（未登记）" if p.get("known") == "未登记" else "") for p in people)
+    details = [
+        *_summary_lines(item, label),
+        *([f"**参会人**  {names}" + (f" 等 {total} 人" if total > len(people) else "")] if names else []),
+        *([f"**参与方单位**  {'、'.join(orgs)}"] if orgs else []),
+        *([f"**参会人线索**  {clues}"] if clues else []),
+        f"**摘要片段**\n{summary}",
+        f"**分拣理由**\n{reason or item['routing'].get('reason') or '规则和模型均未能确定项目'}",
+        "「忽略」：与工作无关的资料直接丢弃，不出现在列表和检索中，原件仍保留。",
+    ]
+    choices = [(p["name"], "primary") for p in projects] + [("忽略", "danger")]
+    buttons = [views.button(target, {"action": "intake_assign", "kind": kind, "id": item["id"], "target": target},
+                            style) for target, style in choices]
+    return views.card(f"{label}待分拣", [views.text("\n\n".join(details)), views.divider(),
+                                         *(views.actions(buttons[i:i + 2]) for i in range(0, len(buttons), 2))],
+                      tone="yellow")
+
+
+def _respond(item: dict | None, message: str, *, toast_type: str = "success") -> dict:
+    """分拣结果：卡片换成处理结果。"""
+    if item is None:
+        return {"toast": {"type": "error", "content": message}}
+    label = item["label"]
+    view = views.card(f"{label}分拣结果", [views.text(
+        f"**{item['item_id']} {item['title'] or f'未命名{label}'}**\n\n"
+        f"处理结果：{project_label(item)}\n\n{message}")], tone="green" if toast_type == "success" else "yellow")
+    return {"toast": {"type": toast_type, "content": message[:60]}, "card": {"type": "raw", "data": view}}
+
+
+def _card_target(value: dict):
+    """按钮带的资料类型和编号 → (handler, 编号, 错误)。"""
     handler = intake.handler_for(value.get("kind", ""))
     if handler is None:
-        return respond(None, "暂不支持的资料类型")
-    label = handler.label
+        return None, None, "暂不支持的资料类型"
     try:
         raw_id = value.get("id", "")
         item_id = handler.parse_card_id(raw_id) if hasattr(handler, "parse_card_id") else int(str(raw_id))
     except ValueError:
-        return respond(None, f"{label}编号无效")
+        return handler, None, f"{handler.label}编号无效"
+    return handler, item_id, ""
+
+
+def handle_assign(value: dict, actor_open_id: str) -> dict:
+    handler, item_id, error = _card_target(value)
+    if error:
+        return _respond(None, error)
+    label = handler.label
     item = handler.card(item_id)
     if not item:
-        return respond(None, f"{label}不存在或已删除")
+        return _respond(None, f"{label}不存在或已删除")
     actor = db.get_user(actor_open_id)
     is_uploader = access.is_active_staff(actor) and item["uploader"] == actor_open_id
     projects, deciders = sorting_scope(item)
     personal_of_other = item["visibility"] == "personal" and not is_uploader
     if actor_open_id not in deciders or not access.is_active_staff(actor) or personal_of_other:
-        return respond(None, "无权限：只有上传人可以分拣自己上传的资料")
+        return _respond(None, "无权限：只有上传人可以分拣自己上传的资料")
     target = str(value.get("target") or "").strip()
     if target != "忽略" and target not in {p["name"] for p in projects}:
-        return respond(None, f"不能归入「{target}」：只能选择你自己的项目或忽略")
+        return _respond(None, f"不能归入「{target}」：只能选择你自己的项目或忽略")
     if is_pending(item):
         decision, message = _assignment(item, target)
         updated = handler.apply_route(item_id, decision=decision, actor=actor_open_id, only_unassigned=True)
         if updated:
-            return respond(updated, message)
+            return _respond(updated, message)
         item = handler.card(item_id)
         if not item or (item["visibility"] == "personal" and not is_uploader):
-            return respond(None, f"{label}已不可访问")
+            return _respond(None, f"{label}已不可访问")
     current = "忽略" if item["status"] == "archived" else project_label(item)
     if current != target:
         message = f"已由其他操作处理为「{current}」，本次重复点击未产生变更"
     else:
         message = f"已处理为「{current}」，重复点击已忽略"
-    return respond(item, message, toast_type="info")
+    return _respond(item, message, toast_type="info")
+
+
+def handle_move(value: dict, actor_open_id: str) -> dict:
+    """回执卡上的「改到其他项目」：第一下列出可去的项目，再点项目才移动。"""
+    handler, item_id, error = _card_target(value)
+    if error or not hasattr(handler, "move"):
+        return {"toast": {"type": "error", "content": error or "这类资料不能在卡片上改项目"}}
+    actor = db.get_user(actor_open_id)
+    item = handler.card(item_id, visible_to=actor) if actor else None
+    if not item or not access.is_active_staff(actor):
+        return {"toast": {"type": "error", "content": f"无权限：找不到可访问的{handler.label}"}}
+    kind = value.get("kind", "")
+    evidence = item.get("routing") or {}
+    if "target" not in value:
+        current = item["project"] if item["visibility"] == "project" else ""
+        options = [name for name in access.intake_projects(actor) if name != current]
+        view = receipt_view(item, kind, evidence, choosing=options, note="**改到哪个项目？**")
+        return {"toast": {"type": "info", "content": "选择要改去的项目"}, "card": {"type": "raw", "data": view}}
+    target = str(value.get("target") or "").strip()
+    if not target:
+        return {"toast": {"type": "info", "content": "已取消"},
+                "card": {"type": "raw", "data": receipt_view(item, kind, evidence)}}
+    try:
+        result = handler.move(actor, item_id, target, how="回执卡")
+    except ValueError as exc:
+        return {"toast": {"type": "error", "content": str(exc)[:60]}}
+    moved = result["item"]
+    view = receipt_view(moved, kind, moved.get("routing") or {}, note=result["message"])
+    return {"toast": {"type": "success" if result["changed"] else "info", "content": result["message"][:60]},
+            "card": {"type": "raw", "data": view}}

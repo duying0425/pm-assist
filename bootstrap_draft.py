@@ -237,7 +237,7 @@ def from_meetings(project: str, index: people.NameIndex, today: date, days: int 
     for row in rows:
         present = set()
         for mention in row["people"]:
-            if mention.role == "owner":    # 只是行动项负责人，不一定到会
+            if mention.presence == "owner":    # 只是行动项负责人，不一定到会
                 continue
             identity = _identify(index, mention.name, facts.unclear)
             if identity:

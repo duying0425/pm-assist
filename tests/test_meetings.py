@@ -384,7 +384,6 @@ class MeetingsTests(IntakeTestCase):
                 self.assertEqual(files_before, list(self.store.rglob("*.md")))
                 self.assertIn(first["meeting_id"], logs.output[0])
                 self.assertIn(f"'source_id': {first['source_id']}", logs.output[0])
-        self.receipt_send.assert_not_called()
         self.dm_send.assert_not_called()
 
 

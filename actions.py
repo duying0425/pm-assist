@@ -21,6 +21,7 @@ Handler = Callable[[dict, str, str, "dict | None"], dict]
 
 MODULES: dict[str, Handler] = {
     "intake_assign": lambda value, actor, message_id, form: routing.handle_assign(value, actor),
+    "intake_move": lambda value, actor, message_id, form: routing.handle_move(value, actor),
     "candidate_": lambda value, actor, message_id, form: candidates.handle_card(value, actor),
     "absorb_": lambda value, actor, message_id, form: absorb.handle_card(value, actor, message_id),
     "onboarding_": lambda value, actor, message_id, form: onboarding.handle_card(value, form, actor),
@@ -32,7 +33,7 @@ MODULES: dict[str, Handler] = {
 }
 
 # 卡片已经是视图（views.py）的模块：网页端能画、能点。其余模块的卡片仍是飞书卡片，只在飞书里操作。
-VIEW_PREFIXES = ("candidate_", "absorb_")
+VIEW_PREFIXES = ("candidate_", "absorb_", "intake_")
 
 
 def handler(action) -> Handler | None:

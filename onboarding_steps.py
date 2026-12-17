@@ -345,7 +345,7 @@ def _check_meeting(project: str) -> Status:
 
 
 step("first_meeting", subject="project", label="第一份会议纪要", weight=1, check=_check_meeting,
-     hint=lambda project: "把一份最近的会议纪要转发给我，或用豆包上传")
+     hint=lambda project: "私聊发我一份按 pm-meeting/1 格式写的会议纪要（.md 文件），或用豆包上传")
 _field_step("glossary", na_option="没有专门的简称")
 
 

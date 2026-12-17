@@ -152,15 +152,6 @@ class AccountTests(unittest.TestCase):
             asyncio.run(notify.CHANNELS["feishu"](key, "hi"))
         self.assertEqual("ou_zhao", send.await_args.args[0])
 
-    def test_intake_receipt_goes_to_the_bound_feishu_id(self):
-        key = self.neutral()
-        with patch("feishu.send_card_return_id", AsyncMock(return_value="om_1")) as send:
-            self.assertEqual("", asyncio.run(intake._send_receipt(intake.Receipt(key, "open_id"), {})))
-            send.assert_not_called()
-            accounts.bind_feishu(key, "ou_zhao")
-            self.assertEqual("om_1", asyncio.run(intake._send_receipt(intake.Receipt(key, "open_id"), {})))
-        self.assertEqual("ou_zhao", send.await_args.args[0])
-
     def test_migration_reverts(self):
         key = self.neutral()
         self.with_password(key)

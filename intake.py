@@ -25,12 +25,14 @@ import os
 import tempfile
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
 import yaml
 
 import access
+import background
 import notify
 import settings
 
@@ -41,7 +43,6 @@ RECEIPT = settings.define(
 MAX_BYTES = 2 * 1024 * 1024
 OFFLINE_REASON = "未连接台账，项目分拣未执行"
 _handlers: dict[str, object] = {}
-_tasks: set[asyncio.Task] = set()
 
 
 class IntakeError(RuntimeError):
@@ -202,14 +203,16 @@ def _dispatch(text: str):
     return handler, parsed, parsed.to_report()
 
 
-def receive(text: str, *, channel: str, uploader: dict, project: str | None = None,
-            dry_run: bool = False, origin: str | dict = "managed") -> IntakeReport:
+def receive(text: str, *, channel: str | None, uploader: dict, project: str | None = None,
+            dry_run: bool = False, origin: str | dict = "managed", transport: str = "") -> IntakeReport:
+    """登记一份资料。channel 是产出工具（接入密钥定的，或 None 表示按文件头）；transport 是送达方式
+    （api / feishu_dm / mcp / web），只做记录。"""
     handler, parsed, report = _dispatch(text)
     if handler is None:
         return report
     if not report.errors:
         report = handler.receive(parsed, channel=channel, uploader=uploader, project=project,
-                                 dry_run=dry_run, origin=origin)
+                                 dry_run=dry_run, origin=origin, transport=transport)
     report.kind = handler.kind
     report.id_alias = getattr(handler, "id_alias", "")
     report.uploader = uploader["open_id"]
@@ -278,41 +281,14 @@ def needs_sorting(report: IntakeReport) -> bool:
 
 
 SORTING_IN_PROGRESS = "模型分拣中，结果会更新到本卡片"
-
-
-@dataclass
-class Receipt:
-    """Where a receipt went, so the sorting outcome can update it in place."""
-    receive_id: str
-    id_type: str  # "open_id" | "chat_id"
-    message_id: str = ""
-
-
-async def _send_receipt(receipt: Receipt, card: dict) -> str:
-    import accounts
-    import config
-    import feishu
-
-    receive_id = receipt.receive_id
-    if receipt.id_type == "open_id":               # 账号编号 → 飞书 open_id（没绑飞书就不发回执）
-        receive_id = accounts.feishu_id(receive_id) or ""
-        if not receive_id:
-            return ""
-    try:
-        return await feishu.send_card_return_id(
-            receive_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET,
-            receive_id_type=receipt.id_type,
-        )
-    except Exception:
-        log.exception("intake receipt failed receiver=%s", receipt.receive_id)
-        return ""
+RESUME_WITHIN_DAYS = 7          # 重启后补跑最近几天里没发出待分拣卡的资料
 
 
 def _correction_hint(item: dict) -> str:
     import routing
 
     if (item.get("routing") or {}).get("routed_by") in routing.CORRECTABLE and item.get("move_hint"):
-        return f"如需调整请用 {item['move_hint']}"
+        return f"如需调整请点「改到其他项目」或用 {item['move_hint']}"
     return ""
 
 
@@ -326,9 +302,8 @@ def _sorted_next_step(item: dict, *, pending: bool, recipients: set[str], delive
     return _correction_hint(item)
 
 
-async def finish_sorting(kind: str, item_id: int, *, receipt: Receipt | None = None) -> dict:
-    import config
-    import feishu
+async def finish_sorting(kind: str, item_id: int, *, receipt: int | None = None) -> dict:
+    """模型分拣；还定不下来就给能分拣的人发待分拣卡。receipt 是登记回执的发件箱编号，结果改写到回执上。"""
     import routing
 
     handler = handler_for(kind)
@@ -340,52 +315,56 @@ async def finish_sorting(kind: str, item_id: int, *, receipt: Receipt | None = N
         # Clues only among the uploader's own projects; admins deciding for a departed uploader get names only.
         scope = [p["name"] for p in projects] if item.get("uploader") in recipients else []
         view = await asyncio.to_thread(routing.people_view, handler.routing_input(item), scope, item.get("uploader", ""))
-        card = feishu.build_intake_sorting_card(item, kind, projects, item["routing"].get("reason", ""),
-                                                people=view.people, total=view.total,
-                                                clues=view.clues())
+        card = routing.sorting_view(item, kind, projects, item["routing"].get("reason", ""),
+                                    people=view.people, total=view.total, clues=view.clues())
         delivered = len(await notify.push_many(recipients, card, kind="intake"))
+    if item and hasattr(handler, "sorting_notified"):
+        await asyncio.to_thread(handler.sorting_notified, item_id)
     if receipt and item:
         next_step = _sorted_next_step(item, pending=pending, recipients=recipients, delivered=delivered)
-        card = feishu.build_intake_receipt_card(item, kind, item["routing"], next_step)
-        updated = False
-        if receipt.message_id:
-            try:
-                updated = await feishu.update_message_card(
-                    receipt.message_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET,
-                )
-            except Exception:
-                log.exception("intake receipt update failed message=%s", receipt.message_id)
-        if not updated:
-            # The first receipt is missing or cannot be edited; send the outcome as a new receipt.
-            log.warning("intake receipt not updated in place message=%s kind=%s item=%s",
-                        receipt.message_id or "-", kind, item_id)
-            await _send_receipt(receipt, card)
+        await notify.update(receipt, routing.receipt_view(item, kind, item["routing"], next_step))
     return result
 
 
-async def after_receive(report: IntakeReport, *, chat_id: str | None = None) -> None:
-    import feishu
+async def after_receive(report: IntakeReport) -> None:
+    """登记以后：给上传人发回执（经发件箱），需要时接着分拣。"""
+    import routing
 
     if report.errors or report.status in ("duplicate", "checked") or not report.card:
         return
     sorting = needs_sorting(report)
     receipt = None
     if receipt_enabled():
-        receipt = (Receipt(chat_id, "chat_id") if chat_id is not None
-                   else Receipt(report.uploader, "open_id"))
-        card = feishu.build_intake_receipt_card(
-            report.card, report.kind, report.routing,
-            SORTING_IN_PROGRESS if sorting else _correction_hint(report.card),
-        )
-        receipt.message_id = await _send_receipt(receipt, card)
+        view = routing.receipt_view(report.card, report.kind, report.routing,
+                                    SORTING_IN_PROGRESS if sorting else _correction_hint(report.card))
+        receipt = await notify.push(report.uploader, view, kind="intake", project=report.card.get("project") or "")
     if sorting:
-        work = finish_sorting(report.kind, report.card["id"], receipt=receipt)
-        if chat_id is None:
-            await work
-        else:
-            task = asyncio.create_task(work)
-            _tasks.add(task)
-            task.add_done_callback(_tasks.discard)
+        await finish_sorting(report.kind, report.card["id"], receipt=receipt)
+
+
+async def resume_sorting() -> int:
+    """服务启动时：最近登记、待分拣但卡没发出去的资料（上次重启打断了分拣）重新分拣。返回补跑数。"""
+    import routing
+
+    since = (datetime.now() - timedelta(days=RESUME_WITHIN_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    done = 0
+    for kind, handler in list(_handlers.items()):
+        if not hasattr(handler, "awaiting_sorting_notice"):
+            continue
+        for item_id in await asyncio.to_thread(handler.awaiting_sorting_notice, since):
+            try:
+                await finish_sorting(handler.kind, item_id)
+            except Exception:
+                log.exception("resume sorting failed kind=%s item=%s", handler.kind, item_id)
+                continue
+            item = handler.card(item_id)
+            if item and receipt_enabled():
+                # 原回执停在「分拣中」（编号没存下来，改不了），结果另发一张。
+                await notify.push(item["uploader"], routing.receipt_view(
+                    item, handler.kind, item["routing"], _correction_hint(item)), kind="intake",
+                    project=item.get("project") or "")
+            done += 1
+    return done
 
 
 def _validation_message(report: IntakeReport, label: str) -> str:
@@ -397,48 +376,96 @@ def _validation_message(report: IntakeReport, label: str) -> str:
             f"- **{error.get('field', '格式')}**：{error.get('message', '')}；"
             f"修改方法：{error.get('fix', '')}"
         )
+    if not label:                          # 连资料类型都认不出：说清楚收什么
+        lines.append(f"{_ACCEPTED}，模板见 PM 手册。")
     return "\n".join(lines)
 
 
+TRANSPORTS = ("api", "feishu_dm", "mcp", "web")
+
+
+@dataclass
+class Submitted:
+    """一次投递的结果：report 给接口原样返回，message 给人看（私聊、MCP、网页）。"""
+    report: IntakeReport
+    message: str
+    status_code: int = 200
+
+
+def submit(content: bytes | str, *, uploader: dict, transport: str, channel: str | None = None,
+           project: str | None = None, dry_run: bool = False) -> Submitted:
+    """所有投递入口（接口、飞书私聊发文件、MCP、网页）共用：校验大小和编码、登记、记日志，
+    正式登记成功后在后台发回执和分拣。同步函数，放在线程里调。"""
+    if transport not in TRANSPORTS:
+        raise ValueError(f"transport {transport!r}")
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    if len(raw) > MAX_BYTES:
+        return Submitted(IntakeReport(detail="资料超过 2 MB"), "资料超过 2 MB，无法登记。请缩小后重试。", 413)
+    try:
+        text = raw.decode("utf-8-sig") if isinstance(content, bytes) else content
+    except UnicodeDecodeError:
+        return Submitted(IntakeReport(detail="不是有效的 UTF-8 文本"),
+                         "文件不是有效的 UTF-8 Markdown（支持 UTF-8 BOM），请转换编码后重试。", 422)
+    report = receive(text, channel=channel, uploader=uploader, project=project, dry_run=dry_run,
+                     transport=transport)
+    handler = handler_for(report.kind)
+    label = handler.label if handler else ""
+    if report.errors:
+        return Submitted(report, _validation_message(report, label), 422)
+    log_received(report, f"{transport}/{channel or 'header'}", len(raw))
+    if report.status == "duplicate":
+        return Submitted(report, f"这份资料已登记过，{label}编号 {report.item_id}。")
+    if dry_run:
+        return Submitted(report, f"试运行通过：{label}可以登记，项目 {report.project or '待分拣'}。")
+    background.spawn(after_receive(report), name=f"intake {report.item_id}")
+    receipt = "，回执稍后发给你" if receipt_enabled() else ""
+    return Submitted(report, f"已登记{label} {report.item_id}，项目 {report.project or '待分拣'}{receipt}。")
+
+
+_ACCEPTED = "只接收按 pm-meeting/1 格式写的 Markdown（.md）资料文件"
+
+
 async def receive_file(message: dict, payload: dict, uploader: dict) -> None:
+    """飞书私聊里收到文件：每种情况都回一句话，说清楚收了没有、为什么。"""
     import config
     import feishu
 
-    if message.get("chat_type") != "p2p" or not access.is_active_staff(uploader):
+    chat_id = message.get("chat_id", "")
+    app = (config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+
+    async def say(text: str) -> None:
+        try:
+            await feishu.send_reply(chat_id, text, *app)
+        except Exception:
+            log.exception("intake reply failed chat=%s", chat_id)
+
+    if message.get("chat_type") != "p2p":
+        await say("资料文件请私聊发给我，群里发的文件不登记。")
+        return
+    if not access.is_active_staff(uploader):
+        await say("只有项目经理（PM）和管理员可以登记资料文件，这个文件没有登记。")
         return
     file_name = str(payload.get("file_name") or payload.get("name") or "")
     if not file_name.lower().endswith(".md"):
+        await say(f"「{file_name or '这个文件'}」没有登记：{_ACCEPTED}。")
         return
-    chat_id = message.get("chat_id", "")
-    app = (config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
     try:
         content = await feishu.download_message_resource(
             message.get("message_id", ""), str(payload.get("file_key") or ""), *app,
         )
-        if len(content) > MAX_BYTES:
-            await feishu.send_reply(chat_id, "Markdown 资料超过 2 MB，无法登记。请缩小文件后重试。", *app)
-            return
-        try:
-            markdown = content.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            await feishu.send_reply(
-                chat_id, "文件不是有效的 UTF-8 Markdown（支持 UTF-8 BOM），请转换编码后重试。", *app,
-            )
-            return
-        report = await asyncio.to_thread(receive, markdown, channel="manual", uploader=uploader)
-        log_received(report, "manual", len(content))
-        handler = handler_for(report.kind)
-        if report.errors:
-            await feishu.send_reply(chat_id, _validation_message(report, handler.label if handler else ""), *app)
-        elif report.status == "duplicate":
-            await feishu.send_reply(chat_id, f"该文件已登记过，{handler.label}编号 {report.item_id}。", *app)
-        else:
-            await after_receive(report, chat_id=chat_id)
     except Exception as exc:
-        message_text = str(exc)
-        if "im:resource" not in message_text:
-            message_text += "。如下载阶段失败，请确认飞书应用已开通 im:resource 权限"
-        await feishu.send_reply(chat_id, f"无法接收资料文件：{message_text}", *app)
+        log.exception("intake download failed message=%s", message.get("message_id", ""))
+        hint = "" if "im:resource" in str(exc) else "（请确认飞书应用已开通 im:resource 权限）"
+        await say(f"文件下载失败，没有登记{hint}：{exc}")
+        return
+    try:
+        result = await asyncio.to_thread(submit, content, uploader=uploader, transport="feishu_dm")
+    except Exception:
+        log.exception("intake failed file=%s uploader=%s", file_name, uploader.get("open_id", ""))
+        await say("登记时出错了，文件没有登记。请联系管理员查看服务日志。")
+        return
+    if result.status_code != 200 or result.report.status == "duplicate" or not receipt_enabled():
+        await say(result.message)
 
 
 def log_received(report: IntakeReport, channel: str, size: int) -> None:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -302,6 +303,17 @@ def withdraw(ids: list[int]) -> None:
         for candidate in db.get_candidates(ids, conn=conn):
             if candidate["status"] == "pending":
                 db.finish_candidate(conn, candidate["id"], "expired", reviewer="")
+
+
+def withdraw_from(origin: str, origin_ref: str, *, keep_project: str = "", conn=None) -> int:
+    """资料换了归属（会议改到别的项目、被忽略）：它在其他项目里还没人审的建议收回（记为过期）。
+    keep_project 里的保留。返回收回的条数。"""
+    with nullcontext(conn) if conn is not None else db.transaction(write=True) as conn:
+        stale = [c["id"] for c in db.pending_candidates_from(conn, origin, origin_ref)
+                 if not keep_project or c["project"] != keep_project]
+        for candidate_id in stale:
+            db.finish_candidate(conn, candidate_id, "expired", reviewer="")
+    return len(stale)
 
 
 def handle_card(value: dict, actor: str) -> dict:

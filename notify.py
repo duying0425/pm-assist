@@ -153,6 +153,44 @@ async def push_many(open_ids, content: str | dict, *, kind: str, project: str = 
     return [i for i in await asyncio.gather(*(one(o) for o in targets)) if i]
 
 
+async def _feishu_update(ref: str, content: str | dict) -> bool:
+    import config
+    import feishu
+    if not isinstance(content, dict):
+        return False                       # 文字消息不能改，只能另发
+    return await feishu.update_message_card(ref, content, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+
+
+async def _web_update(ref: str, content: str | dict) -> bool:
+    return True                            # 网页通知列表读的就是发件箱里的内容
+
+
+UPDATERS = {"feishu": _feishu_update, "web": _web_update}
+
+
+async def update(outbox_id: int | None, content: str | dict) -> int | None:
+    """把已推送的一条换成新内容（比如回执在分拣完成后改写）。
+
+    渠道能原地改就改；改不了（消息已撤回、文字消息、渠道不支持）就把新内容作为新的一条推送。
+    还没发出去的直接换内容，等重试时发新的。返回现在显示新内容的发件箱编号。"""
+    row = await asyncio.to_thread(db.get_outbox, outbox_id) if outbox_id else None
+    if row is None:
+        return None
+    await asyncio.to_thread(db.replace_outbox_content, outbox_id, _pack(content), preview(content))
+    if row["status"] != "sent":
+        return outbox_id
+    change = UPDATERS.get(row["channel"])
+    try:
+        changed = bool(change and await change(row["ref"], content)) if row["ref"] or row["channel"] == "web" else False
+    except Exception:
+        log.exception("outbox %s update failed", outbox_id)
+        changed = False
+    if changed:
+        return outbox_id
+    log.warning("outbox %s not updated in place, sending the new content again", outbox_id)
+    return await push(row["open_id"], content, kind=row["kind"], project=row["project"], channel=row["channel"])
+
+
 async def retry_due() -> int:
     """定时任务：补发到了时间的失败推送。返回补发成功的条数。"""
     rows = await asyncio.to_thread(db.due_outbox, _stamp(_now()))
