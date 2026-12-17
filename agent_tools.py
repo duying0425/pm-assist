@@ -7,7 +7,6 @@ paths, dates, sizes, IDs, totals and hints for narrowing the query.
 """
 from __future__ import annotations
 
-import re
 import time
 
 import access
@@ -17,6 +16,7 @@ import db
 import ledger
 import meetings
 import onboarding
+import ops
 import people
 import workspace
 
@@ -298,9 +298,39 @@ def _brief(row, keys, body_chars):
     return item
 
 
+def _ledger_query(name: str, args: dict, ctx: Ctx, keys: tuple, body_chars: tuple, prefix: str) -> dict:
+    """query_todos 和 query_facts 共用：调操作层，把结果裁成给模型看的摘要，记下编号和用到的项目。"""
+    principal = ops.Principal(_current_user(ctx), "agent", ctx.chat_type, ctx.project, ctx.chat_id)
+    result = ops.call(name, args, principal)
+    single = "id" in args
+    items = [_brief(r, keys, body_chars[0] if single else body_chars[1]) for r in result["items"]]
+    for item in items:
+        item["ref"] = f"{prefix}{item['id']}"
+        ctx.ids.add(item["ref"])
+    projects = result["projects"] if isinstance(result["projects"], list) else []
+    ctx.projects_used.update(projects)
+    _trace(ctx, f"query_{name.split('.')[0]}s(" +
+           ",".join(f"{k}={v}" for k, v in args.items() if k != "project") +
+           f") → {result['total']} 条：" + " ".join(i["ref"] for i in items[:20]))
+    out = {"project": "、".join(projects) or "全部项目", "total": result["total"], "returned": len(items),
+           "items": items}
+    if result.get("not_searched"):
+        out["not_searched"] = result["not_searched"]
+        out["scope_note"] = "只查了上面的项目；用户还负责 not_searched 里的项目，需要时传 scope=all 或 project。"
+    if result["total"] > len(items):
+        out["hint"] = "还有更多记录，可加过滤条件或增大 limit。"
+    elif not items:
+        out["hint"] = "没有符合条件的记录。可放宽状态（status=all）、负责人、日期或关键词。"
+    return out
+
+
+_SCOPE = {"type": "string", "enum": ["current", "all"],
+          "description": "current=当前项目（默认）；all=用户负责的全部项目。群聊里只查本群项目。"}
+
+
 @tool("query_todos",
       "查询项目待办（todos 表），可按 ID、负责人、状态、截止日期、更新时间、关键词、来源事项或里程碑过滤。"
-      "返回 items（含 id、title、status、priority、owner、due_date、来源）和 total。"
+      "返回 items（含 id、title、status、priority、owner、due_date、来源）、total 和查了哪些项目。"
       "“我的待办”用当前用户姓名作为 owner；“上周完成的”用 status=done 加 updated_from/updated_to。"
       "查某周的会议行动项时，用同一 owner 加调用 find_meetings；行动项 todo 字段已有 #T 编号时与台账去重。",
       {"id": {"type": "integer"}, "status": {"type": "string", "enum": ["open", "done", "cancelled", "all"]},
@@ -309,91 +339,32 @@ def _brief(row, keys, body_chars):
        "due_from": _DATE, "due_to": _DATE, "updated_from": _DATE, "updated_to": _DATE,
        "source_fact_id": {"type": "integer"}, "plan_id": {"type": "integer"},
        "sort": {"type": "string", "enum": ["priority", "due", "updated", "created"]},
-       "limit": {"type": "integer", "description": "默认 30，最多 100"}, "project": _PROJECT},
+       "limit": {"type": "integer", "description": "默认 30，最多 100"}, "project": _PROJECT, "scope": _SCOPE},
       offer=_ledger_pm, limit=24000)
 def query_todos(args, ctx):
-    project = resolve_project(ctx, args.get("project"))
-    single = "id" in args
-    result = db.query_todos(project, ids=[args["id"]] if single else None,
-                            status="all" if single else args.get("status", "open"),
-                            owner=people.names_for(args.get("owner")), keyword=args.get("keyword", ""),
-                            due_from=_day(args.get("due_from"), "due_from"), due_to=_day(args.get("due_to"), "due_to"),
-                            updated_from=_day(args.get("updated_from"), "updated_from"),
-                            updated_to=_day(args.get("updated_to"), "updated_to"),
-                            source_fact_id=args.get("source_fact_id"), plan_id=args.get("plan_id"),
-                            sort=args.get("sort", "priority"), limit=max(1, min(100, args.get("limit", 30))))
-    keys = ("id", "title", "status", "priority", "owner", "due_date", "project", "source_fact_id",
-            "source_fact_title", "plan_id", "plan_title", "source", "created_at", "updated_at")
-    items = [_brief(r, keys, 3000 if single else 300) for r in result["items"]]
-    for item in items:
-        item["ref"] = f"#T{item['id']}"
-        ctx.ids.add(item["ref"])
-    if project:
-        ctx.projects_used.add(project)
-    _trace(ctx, "query_todos(" + ",".join(f"{k}={v}" for k, v in args.items() if k != "project") +
-           f") → {result['total']} 条：" + " ".join(i["ref"] for i in items[:20]))
-    out = {"project": project or "全部项目", "total": result["total"], "returned": len(items), "items": items}
-    if result["total"] > len(items):
-        out["hint"] = "还有更多记录，可加过滤条件或增大 limit。"
-    if not items:
-        out["hint"] = "没有符合条件的待办。可放宽状态（status=all）、负责人或日期条件。"
-    if single and not items:
-        raise ToolError("not_found", f"当前项目没有待办 #{args['id']}。")
-    return out
+    args = {**args, "limit": max(1, min(100, args.get("limit", 30)))}
+    return _ledger_query("todo.query", args, ctx, (
+        "id", "title", "status", "priority", "owner", "due_date", "project", "source_fact_id",
+        "source_fact_title", "plan_id", "plan_title", "source", "created_at", "updated_at"), (3000, 300), "#T")
 
 
 @tool("query_facts",
       "查询项目事项台账（facts 表：风险、问题、阻塞、依赖、里程碑、决策、流程、人员、客户、组织、知识），"
       "可按 ID、类型、维度、状态、负责人、关键词、截止或更新时间过滤。返回 items（含 id、type、title、status、priority、"
-      "owner、due_date、body 摘要）和 total。查一条的完整正文时传 id。",
+      "owner、due_date、body 摘要）、total 和查了哪些项目。查一条的完整正文时传 id。",
       {"id": {"type": "integer"}, "type": {"type": "string", "enum": FACT_TYPES},
        "dimension": {"type": "string", "enum": DIMENSIONS},
        "status": {"type": "string", "enum": ["active", "resolved", "archived", "all"]},
        "owner": {"type": "string"}, "keyword": {"type": "string"},
        "due_from": _DATE, "due_to": _DATE, "updated_from": _DATE, "updated_to": _DATE,
        "sort": {"type": "string", "enum": ["priority", "due", "updated", "created"]},
-       "limit": {"type": "integer", "description": "默认 30，最多 100"}, "project": _PROJECT},
+       "limit": {"type": "integer", "description": "默认 30，最多 100"}, "project": _PROJECT, "scope": _SCOPE},
       limit=24000)
 def query_facts(args, ctx):
-    user = _current_user(ctx)
-    project = resolve_project(ctx, args.get("project"), user=user)
-    dimensions = [args["dimension"]] if args.get("dimension") else None
-    types = [args["type"]] if args.get("type") else None
-    allowed = access.fact_dimensions(user, ctx.chat_type)
-    if allowed:
-        asked = set(dimensions or []) | {db.TYPE_TO_DIMENSION.get(t, "scope") for t in types or []}
-        if asked - set(allowed):
-            who = "群聊里" if ctx.chat_type == "group" else "项目成员"
-            raise ToolError("no_permission", f"{who}只能查询里程碑、人员、相关方和知识类信息。",
-                            "风险、决策和待办请项目经理私聊查询。" if ctx.chat_type == "group"
-                            else "风险、决策和待办请联系项目经理。")
-        dimensions = dimensions or list(allowed)
-    single = "id" in args
-    result = db.query_facts(project, ids=[args["id"]] if single else None, types=types, dimensions=dimensions,
-                            status="all" if single else args.get("status", "active"), owner=people.names_for(args.get("owner")),
-                            keyword=args.get("keyword", ""), due_from=_day(args.get("due_from"), "due_from"),
-                            due_to=_day(args.get("due_to"), "due_to"),
-                            updated_from=_day(args.get("updated_from"), "updated_from"),
-                            updated_to=_day(args.get("updated_to"), "updated_to"),
-                            sort=args.get("sort", "priority"), limit=max(1, min(100, args.get("limit", 30))))
-    keys = ("id", "type", "dimension", "title", "status", "priority", "owner", "due_date", "project",
-            "source", "created_at", "updated_at")
-    items = [_brief(r, keys, 4000 if single else 500) for r in result["items"]]
-    for item in items:
-        item["ref"] = f"#{item['id']}"
-        ctx.ids.add(item["ref"])
-    if project:
-        ctx.projects_used.add(project)
-    _trace(ctx, "query_facts(" + ",".join(f"{k}={v}" for k, v in args.items() if k != "project") +
-           f") → {result['total']} 条：" + " ".join(i["ref"] for i in items[:20]))
-    if single and not items:
-        raise ToolError("not_found", f"当前项目没有事项 #{args['id']}。")
-    out = {"project": project or "全部项目", "total": result["total"], "returned": len(items), "items": items}
-    if result["total"] > len(items):
-        out["hint"] = "还有更多记录，可加过滤条件或增大 limit。"
-    elif not items:
-        out["hint"] = "没有符合条件的事项。可放宽状态（status=all）或换关键词。"
-    return out
+    args = {**args, "limit": max(1, min(100, args.get("limit", 30)))}
+    return _ledger_query("fact.query", args, ctx, (
+        "id", "type", "dimension", "title", "status", "priority", "owner", "due_date", "project",
+        "source", "created_at", "updated_at"), (4000, 500), "#")
 
 
 @tool("find_meetings",

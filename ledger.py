@@ -147,6 +147,30 @@ def _new_entry(raw: dict, *, default_priority: str) -> dict:
     return clean
 
 
+EDIT_FIELDS = {"todo": ("title", "body", "priority", "owner", "due_date", "status"),
+               "fact": ("type", "title", "body", "priority", "owner", "due_date", "status")}
+
+
+def clean_edit(target_type: str, data: dict, *, creating: bool = False) -> dict:
+    """人手改台账（命令、后台）时的字段检查：比模型建议多了标题、正文和事项类型，其余规则相同。"""
+    clean = {key: data[key] for key in EDIT_FIELDS[target_type] if key in data and data[key] is not None}
+    for key in ("title", "body", "owner"):
+        if key in clean:
+            clean[key] = str(clean[key]).strip()
+    if "title" in clean or creating:
+        if not clean.get("title"):
+            raise ValueError("标题不能为空。")
+    if "type" in clean and clean["type"] not in FACT_TYPES:
+        raise ValueError("类型只能是：" + "、".join(FACT_TYPES))
+    if clean.get("priority") not in (None, "", *PRIORITIES):
+        raise ValueError("priority 只能是 high、medium、low")
+    if "status" in clean and clean["status"] not in STATUSES[target_type]:
+        raise ValueError("status 只能是 " + "、".join(STATUSES[target_type]))
+    if clean.get("due_date"):
+        clean["due_date"] = _day(clean["due_date"], "due_date")
+    return clean
+
+
 def _existing(target_type: str, raw: dict, project: str) -> dict:
     """The fact or todo a change refers to; it must belong to the project."""
     text = str(raw.get("id") or "").strip().lstrip("#").upper()

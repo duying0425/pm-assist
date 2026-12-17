@@ -31,6 +31,7 @@ from openai import OpenAIError
 import access
 import db
 import onboarding
+import ops
 import project_profile
 import settings
 import workspace
@@ -95,10 +96,7 @@ class Budget:
         return budget
 
 
-class ToolError(Exception):
-    def __init__(self, code: str, message: str, hint: str = ""):
-        super().__init__(message)
-        self.code, self.message, self.hint = code, message, hint
+ToolError = ops.OpError   # a tool refusal is an operation refusal: code, message, hint
 
 
 # ── 每轮对话的运行上下文 ────────────────────────────────────────────
@@ -205,58 +203,6 @@ class Call:
     tool: Tool | None = None
 
 
-def _coerce(value, schema, name):
-    kind = schema.get("type")
-    if kind == "integer":
-        if isinstance(value, bool):
-            raise ToolError("invalid_argument", f"参数 {name} 应为整数。")
-        if isinstance(value, str) and re.fullmatch(r"\s*#?T?\d{1,18}\s*", value):
-            value = int(re.sub(r"\D", "", value))
-        if not isinstance(value, int):
-            raise ToolError("invalid_argument", f"参数 {name} 应为整数，收到 {value!r}。")
-        return value
-    if kind == "boolean":
-        if isinstance(value, str) and value.lower() in ("true", "false"):
-            return value.lower() == "true"
-        if not isinstance(value, bool):
-            raise ToolError("invalid_argument", f"参数 {name} 应为 true 或 false。")
-        return value
-    if kind == "string":
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            value = str(value)
-        if not isinstance(value, str):
-            raise ToolError("invalid_argument", f"参数 {name} 应为字符串。")
-        if "enum" in schema and value not in schema["enum"]:
-            raise ToolError("invalid_argument", f"参数 {name} 的取值 {value!r} 无效。",
-                            "可选值：" + "、".join(schema["enum"]))
-        if len(value) > schema.get("maxLength", 4000):
-            raise ToolError("invalid_argument", f"参数 {name} 过长。")
-        return value
-    if kind == "object":
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except ValueError:
-                pass
-        if not isinstance(value, dict):
-            raise ToolError("invalid_argument", f"参数 {name} 应为 JSON 对象。")
-        return value
-    if kind == "array":
-        if isinstance(value, str):
-            try:
-                parsed = json.loads(value)
-                value = parsed if isinstance(parsed, list) else [value]
-            except ValueError:
-                value = [value]
-        if not isinstance(value, list):
-            raise ToolError("invalid_argument", f"参数 {name} 应为数组。")
-        if len(value) > schema.get("maxItems", 50):
-            raise ToolError("invalid_argument", f"参数 {name} 最多 {schema.get('maxItems', 50)} 项。")
-        item_schema = schema.get("items", {})
-        return [_coerce(v, item_schema, f"{name}[{i}]") if item_schema.get("type") else v for i, v in enumerate(value)]
-    return value
-
-
 def hook_parse_args(call: Call, ctx: Ctx):
     """Tolerant argument handling: unknown fields are dropped with a warning, types are coerced,
     and every error names the field so the model can correct itself."""
@@ -266,17 +212,7 @@ def hook_parse_args(call: Call, ctx: Ctx):
         raise ToolError("invalid_json", "参数不是合法的 JSON。", "按工具定义重新生成参数对象。")
     if not isinstance(args, dict):
         raise ToolError("invalid_json", "参数应为 JSON 对象。")
-    schema = call.tool.params
-    for key in list(args):
-        if key not in schema:
-            call.warnings.append(f"已忽略未知参数 {key}")
-            args.pop(key)
-        elif args[key] is None or args[key] == "" and schema[key].get("type") != "string":
-            args.pop(key)
-    for key in call.tool.required:
-        if key not in args or args[key] in ("", []):
-            raise ToolError("invalid_argument", f"缺少必填参数 {key}。")
-    call.args = {k: _coerce(v, schema[k], k) for k, v in args.items()}
+    call.args = ops.coerce_args(args, call.tool, call.warnings)
 
 
 def hook_budget(call: Call, ctx: Ctx):
