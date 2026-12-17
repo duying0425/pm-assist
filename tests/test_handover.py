@@ -12,6 +12,7 @@ import access
 import candidates
 import db
 import handover
+import ops
 import onboarding
 import project_profile
 import sources
@@ -307,3 +308,28 @@ class ScheduleTests(HandoverCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperationTests(HandoverCase):
+    """交接是三个操作：命令和卡片走它们，以后 MCP、Web 也只调它们。"""
+
+    def test_plan_then_execute_is_audited_and_only_runs_once(self):
+        admin = ops.Principal(db.get_user("admin"), "web")
+        todo = ops.call("handover.plan", {"project": "719", "to": "佟海鹏"}, admin)
+        self.assertEqual(("tong", "pm"), (todo["to"], todo["from"]))
+        self.assertFalse(db.list_op_log(project="719"), "plan 什么都不改")
+        done = ops.call("handover.execute", {**{k: todo[k] for k in ("project", "to", "from", "issued")}, "keep": False},
+                        admin)
+        self.assertEqual("佟海鹏", done["to_name"])
+        self.assertEqual(["handover.execute"], [row["op"] for row in db.list_op_log(project="719")])
+        with self.assertRaises(ops.OpError) as again:
+            ops.call("handover.execute", {**{k: todo[k] for k in ("project", "to", "from", "issued")}}, admin)
+        self.assertIn("已经完成", again.exception.message)
+
+    def test_only_the_outgoing_pm_or_an_admin_may_execute(self):
+        todo = ops.call("handover.plan", {"project": "719", "to": "佟海鹏"}, ops.Principal(db.get_user("admin"), "web"))
+        with self.assertRaises(ops.OpError) as refused:
+            ops.call("handover.execute", {k: todo[k] for k in ("project", "to", "from", "issued")},
+                     ops.Principal(db.get_user("tong"), "web"))
+        self.assertEqual("no_permission", refused.exception.code)
+        self.assertEqual(["pm"], [u["open_id"] for u in access.project_staff("719")])

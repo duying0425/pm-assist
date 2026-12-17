@@ -1,7 +1,7 @@
 """冷启动 P5d「试用期与渐进信任」：按样本结束、自动顺延、挂起和降级不算、结论卡、信任建议卡。"""
 import json
 import unittest
-from datetime import date, timedelta
+from datetime import timedelta
 from unittest.mock import patch
 
 from support import bind
@@ -13,7 +13,6 @@ import db
 import onboarding
 import routing
 import settings
-import trial
 import trust
 
 
@@ -43,11 +42,11 @@ class TrialCase(OnboardingCase):
         return [(who, card) for who, title, card in self.sent if words in title]
 
     def mark(self, project="719"):
-        return db.get_onboarding_mark("project", project, trial.STEP)
+        return db.get_onboarding_mark("project", project, trust.TRIAL_STEP)
 
     def press(self, action, who="pm", now=None, project="719"):
         with patch.object(onboarding, "_now", lambda at=None: at or now or noon(8)):
-            return trial.handle_card({"action": f"trial_{action}", "project": project}, who)
+            return trust.handle_trial_card({"action": f"trial_{action}", "project": project}, who)
 
 
 class TrialTests(TrialCase):
@@ -61,10 +60,10 @@ class TrialTests(TrialCase):
     def test_ends_by_samples_not_by_calendar(self):
         self.review(approved=12, ignored=7)
         self.assertEqual([], self.cards(noon(20)))                 # 天数早够了，还差一条
-        self.assertEqual("已审 19/20 条，还差 1 条", trial._detail("719", noon(20)))
+        self.assertEqual("已审 19/20 条，还差 1 条", trust._trial_detail("719", noon(20)))
         self.review(approved=1, days=2)
         self.assertEqual([], self.cards(noon(6)))                  # 条数够了，还不满 7 天
-        self.assertIn("还差 1 天", trial._detail("719", noon(6)))
+        self.assertIn("还差 1 天", trust._trial_detail("719", noon(6)))
         sent = self.cards(noon(7))
         self.assertEqual(["pm"], [who for who, _ in sent])
         self.assertIn("采纳率 65%", sent[0][1])
@@ -82,7 +81,7 @@ class TrialTests(TrialCase):
         self.assertEqual([], self.cards(noon(5)))
         self.push(noon(7))                                         # 第 6 天结束时挂起到期
         self.assertEqual(1, len(onboarding.spans("719", onboarding.PAUSED)))
-        self.assertLess(trial.state("719", noon(8)).days, 3)
+        self.assertLess(trust.trial_state("719", noon(8)).days, 3)
         self.assertEqual([], self.cards(noon(11)))
         self.assertEqual(1, len(self.cards(noon(13))))
 
@@ -92,7 +91,7 @@ class TrialTests(TrialCase):
         self.assertEqual([], self.cards(noon(8)))                  # 降级期间不出结论
         onboarding.close_span("719", bootstrap.DEGRADED, noon(3, 10))
         self.review(approved=20, days=4)
-        current = trial.state("719", noon(8))
+        current = trust.trial_state("719", noon(8))
         self.assertEqual((20, 100, 6), (current.tally.reviewed, current.tally.percent, current.days))
 
     def test_too_few_samples_after_the_longest_period_asks_what_to_do(self):
@@ -113,7 +112,7 @@ class TrialTests(TrialCase):
             self.assertIn(words, card)
         self.press("again")
         self.assertEqual(("on", 2), (self.mark()["state"], self.mark()["count"]))
-        self.assertEqual(0, trial.state("719", noon(9)).tally.reviewed)
+        self.assertEqual(0, trust.trial_state("719", noon(9)).tally.reviewed)
 
     def test_choices_take_effect_once_and_only_for_those_in_charge(self):
         self.review(approved=20)
@@ -125,7 +124,7 @@ class TrialTests(TrialCase):
         self.assertEqual(("auto", "confirm"), (absorb.MODE.get(project="719"), absorb.MODE.get()))   # 只改本项目
         self.assertEqual("done", self.mark()["state"])
         self.assertIn("已经结束", self.press("keep")["toast"]["content"])
-        self.assertIn("已经结束", trial.command("719"))
+        self.assertIn("已经结束", trust.trial_command("719"))
 
     def test_stage_and_confirm_card_say_how_far_it_is(self):
         onboarding.mark("719", "bootstrap", "na", "pm")
@@ -136,10 +135,10 @@ class TrialTests(TrialCase):
             self.assertEqual("试用期", view["stage"])
             self.assertIn("已审", view["stage_detail"])
             self.assertIn("已审", text_of(onboarding.command(db.get_user("pm"), "/onboarding 719")))
-            self.assertIn("近 7 天审了", trial._confirm_note("719"))
+            self.assertIn("近 7 天审了", trust._confirm_note("719"))
             self.assertIn("还没到下结论的时候", text_of(onboarding.command(db.get_user("pm"), "/onboarding trial 719")))
         self.press("keep")
-        self.assertEqual("", trial._confirm_note("719"))
+        self.assertEqual("", trust._confirm_note("719"))
         self.assertNotEqual("试用期", onboarding.overview("719")["stage"])
 
 

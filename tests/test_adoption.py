@@ -25,7 +25,7 @@ import onboarding
 import project_profile
 import settings
 import sources
-import trial
+import trust
 
 TODAY = date(2026, 12, 9)
 
@@ -485,9 +485,9 @@ class PathTests(AdoptionCase):
             candidates.review(number, "pm", approve=number != ids[0])
         _, card = self.offered()
         self.ok(self.press("go", {}, card))
-        mark = db.get_onboarding_mark("project", "719", trial.STEP)
+        mark = db.get_onboarding_mark("project", "719", trust.TRIAL_STEP)
         self.assertEqual(("on", db.get_candidate(ids[0])["created_at"]), (mark["state"], mark["note"]))
-        self.assertEqual(95, trial.state("719", self.now + timedelta(days=30)).tally.percent)
+        self.assertEqual(95, trust.trial_state("719", self.now + timedelta(days=30)).tally.percent)
 
 
 class CheckupTests(AdoptionCase):
