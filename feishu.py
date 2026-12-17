@@ -315,13 +315,25 @@ async def update_message_card(message_id: str, card: dict, app_id: str, app_secr
     card = render(card) if views.is_view(card) else card
     update_card = {**card, "config": {**card.get("config", {}), "update_multi": True}}
     token = await get_tenant_token(app_id, app_secret)
-    async with httpx.AsyncClient() as client:
-        resp = await client.patch(
-            f"{FEISHU_BASE}/im/v1/messages/{message_id}",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"content": _dumps(update_card)},
-        )
-        return resp.status_code == 200
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.patch(
+                f"{FEISHU_BASE}/im/v1/messages/{message_id}",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"content": _dumps(update_card)},
+            )
+    except httpx.HTTPError as exc:
+        log.warning("update card %s failed: %s", message_id, exc)
+        return False
+    # 飞书业务错误（卡片超长、消息已撤回、频率限制……）也可能是 HTTP 200，要看 code
+    try:
+        code = resp.json().get("code", 0)
+    except ValueError:
+        code = None
+    if resp.status_code != 200 or code != 0:
+        log.warning("update card %s failed: http=%s code=%s %s", message_id, resp.status_code, code, resp.text[:200])
+        return False
+    return True
 
 
 
@@ -399,7 +411,7 @@ def card_operator(payload: dict) -> str:
 
 def build_approval_card(open_id: str, name: str, role: str, project: str, *, joining: bool = False) -> dict:
     """构建审批卡片（发给管理员）：新用户注册，或已注册的人再加入一个项目（joining）。"""
-    _ROLE_ZH = {"pm": "项目经理 PM", "member": "普通成员"}
+    _ROLE_ZH = access.ROLE_NAMES
     role_zh = _ROLE_ZH.get(role, role)
     elements = [
         {
@@ -443,7 +455,7 @@ def build_approval_card(open_id: str, name: str, role: str, project: str, *, joi
 
 
 def card_approved_response(name: str, role: str, project: str) -> dict:
-    _ROLE_ZH = {"pm": "项目经理 PM", "member": "普通成员"}
+    _ROLE_ZH = access.ROLE_NAMES
     return _resp("success", f"已批准 {name}",
                  [_md(f"✅ 已批准 **{name}** 以「{_ROLE_ZH.get(role, role)}」身份加入「{project}」")])
 
@@ -966,7 +978,7 @@ def build_user_info_card(user: dict,
     - members 不为 None   → PM 视图（自己 + 项目成员）
     - 否则                → 普通成员视图（仅自己）
     """
-    _ROLE_ZH = {"super_admin": "管理员", "pm": "项目经理", "member": "普通成员"}
+    _ROLE_ZH = access.ROLE_NAMES
     _STATUS_ICON = {"active": "✓", "pending": "⏳", "rejected": "✗", "inactive": "—"}
 
     role = user.get("role", "member")

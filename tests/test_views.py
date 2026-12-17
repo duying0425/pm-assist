@@ -81,9 +81,9 @@ class CandidateViewTests(unittest.TestCase):
 
     def test_card_callback_answers_feishu_with_a_card(self):
         items = self.queue("供应商延期")
-        result = asyncio.run(main._answer_in_time(
-            lambda: candidates.handle_card({"action": "candidate_ignore", "id": items[0]["id"],
-                                            "ids": [items[0]["id"]]}, "pm"), "om_1"))
+        result = asyncio.run(main._handle_card_trigger({
+            "operator": {"open_id": "pm"}, "context": {"open_message_id": "om_1"},
+            "action": {"value": {"action": "candidate_ignore", "id": items[0]["id"], "ids": [items[0]["id"]]}}}))
         card = result["card"]["data"]
         self.assertEqual("raw", result["card"]["type"])
         self.assertIn("header", card)

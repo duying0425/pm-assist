@@ -14,6 +14,7 @@ from fnmatch import fnmatchcase
 import heapq
 import io
 import json
+import marks
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -36,7 +37,7 @@ NODE = "nas"
 SHANGHAI = timezone(timedelta(hours=8), "Asia/Shanghai")
 LOCAL_EXCERPT = "【项目文件本地摘录】"
 LOCAL_NAMES = "【项目目录检索】"
-FILE_SOURCE = "项目文件来源："
+FILE_SOURCE = marks.FILE_SOURCE
 PAGE_CHARS = 3000
 MODEL_CHARS = 48000
 TEXT_BYTES = 20 * 1024 * 1024

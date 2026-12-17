@@ -36,6 +36,7 @@ KINDS = {
     "onboarding": "项目启动",
     "schedule": "定时任务",
     "service": "服务通知",
+    "card_update": "卡片改写",            # notify.replace：改已发的卡片，不列在通知里
 }
 
 RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
@@ -102,16 +103,31 @@ def preview(content: str | dict, limit: int = 500) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-async def _attempt(row: dict) -> bool:
-    """发一次；成功记 sent，失败安排下一次重试或记 failed。返回是否发出。"""
+async def _deliver(row: dict) -> str:
+    """按记录发一次：普通推送交给渠道发新消息；notify.replace 的记录（content 带 replace）改那条已发的消息。
+    返回渠道给的消息引用；失败抛异常。"""
+    target = (row.get("content") or {}).get("replace")
+    if target:
+        change = UPDATERS.get(row["channel"])
+        if change is None:
+            raise LookupError(f"渠道 {row['channel']} 不能改已发的消息")
+        if not await change(target, _unpack(row["content"])):
+            raise RuntimeError("渠道没有改成")
+        return target
     send = CHANNELS.get(row["channel"])
-    attempts = row["attempts"] + 1
     if send is None:
-        await asyncio.to_thread(db.update_outbox, row["id"], status="failed", attempts=attempts,
-                                error=f"没有渠道 {row['channel']}")
-        return False
+        raise LookupError(f"没有渠道 {row['channel']}")
+    return await send(row["open_id"], _unpack(row["content"]))
+
+
+async def _attempt(row: dict) -> bool:
+    """发一次；成功记 sent，失败安排下一次重试或记 failed（渠道不存在时直接 failed）。返回是否发出。"""
+    attempts = row["attempts"] + 1
     try:
-        ref = await send(row["open_id"], _unpack(row["content"]))
+        ref = await _deliver(row)
+    except LookupError as exc:
+        await asyncio.to_thread(db.update_outbox, row["id"], status="failed", attempts=attempts, error=str(exc))
+        return False
     except Exception as exc:
         now = _now()
         created = datetime.strptime(row["created_at"], "%Y-%m-%d %H:%M:%S") if row.get("created_at") else now
@@ -189,6 +205,22 @@ async def update(outbox_id: int | None, content: str | dict) -> int | None:
         return outbox_id
     log.warning("outbox %s not updated in place, sending the new content again", outbox_id)
     return await push(row["open_id"], content, kind=row["kind"], project=row["project"], channel=row["channel"])
+
+
+async def replace(open_id: str, ref: str, content: str | dict, *, channel: str = DEFAULT_CHANNEL,
+                  project: str = "") -> int | None:
+    """把已发出的一条消息（渠道的消息引用 ref，比如飞书卡片的 message_id）改成新内容。
+
+    和 push 一样先记进发件箱再改；改失败（网络、飞书报错）按 RETRY_DELAYS 重试。
+    卡片按钮处理超时后的结果（actions.py）走这里。open_id 是触发它的人，只用来记账。"""
+    if not ref:
+        return None
+    stored = {**_pack(content), "replace": ref}
+    outbox_id = await asyncio.to_thread(db.add_outbox, open_id or "-", stored, kind="card_update",
+                                        project=project or "", preview=preview(content), channel=channel,
+                                        created_at=_stamp(_now()))
+    await _attempt(await asyncio.to_thread(db.get_outbox, outbox_id))
+    return outbox_id
 
 
 async def retry_due() -> int:

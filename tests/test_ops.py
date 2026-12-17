@@ -4,6 +4,7 @@ import unittest
 
 from support import setup_world
 import db
+import ledger_cards
 import main
 import ops
 
@@ -122,11 +123,11 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual(("笔记", "[风险]供货慢"), (note["title"], note["body"]))
 
     def test_detail_buttons_show_the_card_to_whoever_got_it(self):
-        risk = main._detail_view("view_risk_detail", {"id": self.risk})
+        risk = ledger_cards.detail({"action": "view_risk_detail", "id": self.risk}, "member", "", None)
         self.assertIn(f"#T{self.todo}", str(risk["card"]))
-        missing = main._detail_view("view_milestone_detail", {"id": self.risk})  # 不是里程碑
+        missing = ledger_cards.detail({"action": "view_milestone_detail", "id": self.risk}, "member", "", None)  # 不是里程碑
         self.assertEqual("error", missing["toast"]["type"])
-        todo = main._detail_view("view_todo_detail", {"id": self.todo})
+        todo = ledger_cards.detail({"action": "view_todo_detail", "id": self.todo}, "member", "", None)
         self.assertIn("供应风险", str(todo["card"]))
 
     def test_todo_command_round_trip(self):

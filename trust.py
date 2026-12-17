@@ -270,7 +270,7 @@ _TRIAL_ENDINGS = {"auto": "资料吸收已改为每天自动提取。提出的�
 
 
 def handle_trial_card(value: dict, actor: str) -> dict:
-    """trial_* 按钮（main 经 _answer_in_time 在线程里调）。"""
+    """trial_* 按钮（actions.respond 在线程里调）。"""
     action, project = str(value.get("action") or "").removeprefix("trial_"), str(value.get("project") or "")
     if not access.can_manage_project(db.get_user(actor) if actor else None, project):
         return onboarding._toast("只有项目的 PM 和管理员可以操作。", False)
@@ -456,7 +456,7 @@ def card(item: Capability, project: str, advice: Advice) -> dict:
 
 
 def handle_card(value: dict, actor: str) -> dict:
-    """trust_* 按钮（main 经 _answer_in_time 在线程里调）。"""
+    """trust_* 按钮（actions.respond 在线程里调）。"""
     item, project = _CAPABILITIES.get(str(value.get("key") or "")), str(value.get("project") or "")
     user = db.get_user(actor) if actor else None
     if not item or item.per_project != bool(project):

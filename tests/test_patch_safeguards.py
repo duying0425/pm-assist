@@ -4,6 +4,7 @@ import shutil
 from support import db, main
 from intake_support import IntakeTestCase, meeting_doc
 import intake
+import ledger_cards
 import meetings
 
 
@@ -72,7 +73,7 @@ class CardGateTests(IntakeTestCase):
                     body = {"action": {"value": value}}
                     body.update({"operator": {"open_id": actor}} if route == "trigger" else {"open_id": actor})
                     handler = main._handle_card_trigger if route == "trigger" else main._handle_card_callback
-                    self.assertIs(main._RETIRED_CARD, await handler(body))
+                    self.assertEqual(ledger_cards.RETIRED_ANSWER, await handler(body))
 
 
 class RoutingHistoryTimeTests(IntakeTestCase):

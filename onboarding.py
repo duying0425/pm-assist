@@ -1107,7 +1107,7 @@ def _rows(numbers) -> list[dict]:
 
 
 def handle_card(value: dict, form: dict | None, actor: str) -> dict:
-    """onboarding_* 按钮（main 经 _answer_in_time 在线程里调）。处理后按当前状态重画原卡。"""
+    """onboarding_* 按钮（actions.respond 在线程里调）。处理后按当前状态重画原卡。"""
     action = str(value.get("action") or "").removeprefix("onboarding_")
     if action in ("answer", "skip", "undo"):
         question_id = _number(value.get("q"))

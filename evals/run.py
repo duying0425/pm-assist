@@ -45,6 +45,7 @@ import agent  # noqa: E402
 import config  # noqa: E402
 import db  # noqa: E402
 import intake  # noqa: E402
+import marks  # noqa: E402
 import meetings  # noqa: E402
 import workspace  # noqa: E402
 from openai import AsyncOpenAI  # noqa: E402
@@ -247,6 +248,14 @@ def check(expect: dict, turn: dict, previous: dict | None) -> list[str]:
     for name in expect.get("tools_all", []):
         if name not in tools:
             failures.append(f"未调用 {name}")
+    for name in expect.get("tools_none", []):
+        if name in tools:
+            failures.append(f"调用了不该用的 {name}")
+    style = agent.reply_style(marks.strip(answer)[0])
+    if "max_questions" in expect and style["questions"] > expect["max_questions"]:
+        failures.append(f"答复里问了 {style['questions']} 个问题，超过 {expect['max_questions']} 个")
+    if expect.get("no_pronoun") and style["pronouns"]:
+        failures.append("性别不明时用了「他」「她」")
     for name, parts in expect.get("args_include", {}).items():
         args = [c["args"] for c in calls if c["tool"] == name]
         if not any(all(p in a for p in parts) for a in args):

@@ -741,7 +741,7 @@ _BUTTONS = {"pick": ("pick", "waiting"), "decline": ("pick", "waiting"), "draft"
 
 
 def handle_card(value: dict, form: dict | None, actor: str) -> dict:
-    """bootstrap_* 按钮（main 经 _answer_in_time 在线程里调）。form 是表单里填的和选的。"""
+    """bootstrap_* 按钮（actions.respond 在线程里调）。form 是表单里填的和选的。"""
     import bootstrap_cards
 
     action = str(value.get("action") or "").removeprefix("bootstrap_")

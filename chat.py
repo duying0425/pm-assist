@@ -18,6 +18,7 @@ import agent
 import ai_client
 import candidates
 import db
+import marks
 import memory
 import onboarding
 import views
@@ -188,7 +189,7 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
                        if isinstance(item, dict) and "meeting_item_id" not in item]
     clean = strip_suggestions(clean)
     if result and result.memory_notes:
-        clean = clean.rstrip() + "\n\n" + "\n".join(result.memory_notes)
+        clean = clean.rstrip() + "\n\n" + marks.MEMORY + "\n" + "\n".join(result.memory_notes)
     staff = role in ("pm", "super_admin")
 
     # 历史保存用户看到的答复和工具轨迹（不含工具正文）；/clear 之后迟到的答复不写入
@@ -199,18 +200,23 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
                        trace=result.trace, after_id=question_id)
         log.info("agent turn=%s chat=%s rounds_trace=%d proposals=%d clarify=%s",
                  result.turn_id, chat_id, len(result.trace.splitlines()), len(suggestions), bool(clarify))
-    turn = Turn(reply=sanitize_execution_claims(clean, will_send_card=bool(suggestions) and staff),
-                private=bool(result and result.used_files), ok=bool(result))
+    submitted = candidates.Submitted(None)
+    if suggestions and staff:
+        suggestion_project = (result.proposal_project if result and result.proposals else None) or project
+        submitted = await asyncio.to_thread(
+            candidates.submit_turn, chat_id, suggestion_project or "", user.get("open_id", ""), suggestions,
+            direct=bool(result and result.from_user) and chat_type == "p2p")
+        log.info("queued suggestions chat_id=%s raw=%d card=%s stored=%d", chat_id, len(suggestions),
+                 bool(submitted.view), submitted.stored)
+    # 全部直接入库时答复说"已加入"是真的；还有待审的才提醒没入库
+    reply_text = clean if submitted.stored and not submitted.pending else sanitize_execution_claims(
+        clean, will_send_card=bool(submitted.pending))
+    turn = Turn(reply=reply_text, private=bool(result and result.used_files), ok=bool(result))
 
     if result and result.continuation:
         turn.followups.append(continuation_view(**result.continuation))
-    if suggestions and staff:
-        suggestion_project = (result.proposal_project if result and result.proposals else None) or project
-        view = await asyncio.to_thread(candidates.submit, chat_id, suggestion_project or "",
-                                       user.get("open_id", ""), suggestions)
-        log.info("queued suggestions chat_id=%s raw=%d card=%s", chat_id, len(suggestions), bool(view))
-        if view:
-            turn.followups.append(view)
+    if submitted.view:
+        turn.followups.append(submitted.view)
     if clarify and staff and clarify.get("q"):
         db.save_pending_clarify(chat_id, clarify["q"], context=ai_text)
         turn.followups.append(clarify_view(clarify["q"], clarify.get("opts") or [], chat_id,
