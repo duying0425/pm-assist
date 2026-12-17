@@ -97,13 +97,10 @@ class AdminScopeTests(unittest.TestCase):
         rows = {a["title"]: a["id"] for a in self.call("GET", "/assumptions")}
         self.assertEqual({"部门铁律", "719 约定"}, set(rows))
         self.call("POST", "/assumptions", 403, json={"title": "x", "scope": "dept"})
-        self.call("POST", "/assumptions", 403, json={"title": "x", "scope": "project", "scope_ref": "other"})
         self.call("PATCH", f"/assumptions/{rows['部门铁律']}", 403, json={"title": "改"})
-        self.call("PATCH", f"/assumptions/{rows['719 约定']}", 403, json={"scope": "global"})
-        self.call("POST", "/assumptions", json={"title": "交付节奏", "scope": "project", "scope_ref": "719"})
-        self.call("PATCH", f"/assumptions/{rows['719 约定']}", json={"title": "719 新约定"})
-        self.call("DELETE", f"/assumptions/{rows['719 约定']}")
-        self.assertEqual(0, db.get_assumption(rows["719 约定"])["active"])
+        # 项目范围的预设已并入项目档案「项目背景」：谁都不能再在预设页加或改
+        self.call("POST", "/assumptions", 400, json={"title": "交付节奏", "scope": "project", "scope_ref": "719"})
+        self.call("PATCH", f"/assumptions/{rows['719 约定']}", 400, json={"title": "719 新约定"})
         self.assertEqual("部门铁律", db.get_assumption(rows["部门铁律"])["title"])
 
         stats = self.call("GET", "/stats")

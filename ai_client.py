@@ -6,6 +6,7 @@ import logging
 
 from openai import AsyncOpenAI
 import agent
+import sessions
 import settings
 from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, AI_MODEL, MAX_HISTORY
 
@@ -94,11 +95,19 @@ async def converse(*, history: list[dict], user: dict, role: str, chat_id: str, 
                                question_id=question_id, ai_text=ai_text)
 
 
-async def compact_history(chat_id: str, limit: int):
+async def compact_history(chat_id: str, limit: int, project: str | None = None):
     try:
-        await agent.compact_history(chat_id, limit, create=_client.chat.completions.create, model=_model())
+        await agent.compact_history(chat_id, limit, project, create=_client.chat.completions.create, model=_model())
     except Exception:
         _log.exception("history compaction failed chat=%s", chat_id)
+
+
+async def summarize_sessions():
+    """给已结束的会话补标题和摘要（sessions.summarize_ended），定时任务每 30 分钟跑一次。"""
+    try:
+        await sessions.summarize_ended(create=_client.chat.completions.create, model=_model())
+    except Exception:
+        _log.exception("session summaries failed")
 
 
 _REVIEW_PROMPT_TPL = """你是项目数据管家。今天是 {today}。下面是「{project}」项目的在用事项（F 编号）和进行中待办（T 编号），{counts}。

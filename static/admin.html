@@ -255,7 +255,6 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         <button class="btn btn-sm btn-primary" onclick="editProfile()">编辑档案</button>
       </div>
       <div class="table-wrap"><table><tbody id="profile-rows"></tbody></table></div>
-      <div id="profile-assumptions" class="org-meta" style="margin:8px 0"></div>
       <div class="toolbar" style="margin-top:16px">
         <span class="toolbar-label">干系人</span>
         <button class="btn btn-sm btn-primary" onclick="editStakeholder(null)">＋ 登记</button>
@@ -302,13 +301,13 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
       <select id="assumptions-scope" onchange="loadAssumptions()">
         <option value="">全部范围</option>
         <option value="global">全局</option><option value="dept">部门</option>
-        <option value="project">项目</option><option value="client">客户</option>
+        <option value="client">客户</option>
       </select>
       <label style="display:flex;align-items:center;gap:5px;font-size:13px;cursor:pointer">
         <input type="checkbox" id="assumptions-archived" onchange="loadAssumptions()"> 显示已归档
       </label>
       <span id="assumptions-count" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
-      <button class="btn btn-primary" onclick="openAddAssumption()">＋ 新增</button>
+      <button class="btn btn-primary" id="assumptions-add" onclick="openAddAssumption()">＋ 新增</button>
     </div>
     <div class="table-wrap">
       <table>
@@ -623,7 +622,8 @@ async function loadAssumptions(){
   const scope=document.getElementById('assumptions-scope')?.value||'';
   const activeOnly=!document.getElementById('assumptions-archived')?.checked;
   lastAssumptions=await api('GET',`/assumptions?scope=${encodeURIComponent(scope)}&active_only=${activeOnly}`);
-  document.getElementById('assumptions-count').textContent=lastAssumptions.length+' 条';
+  document.getElementById('assumptions-count').textContent=lastAssumptions.length+' 条'+(isAdmin()?'':'（项目背景在项目页的档案里改）');
+  document.getElementById('assumptions-add').style.display=isAdmin()?'':'none';
   const tb=document.getElementById('assumptions-tbody');
   if(!lastAssumptions.length){tb.innerHTML='<tr><td colspan="5" class="empty">暂无数据</td></tr>';return;}
   tb.innerHTML=lastAssumptions.map(a=>`<tr style="${!a.active?'opacity:.5':''}">
@@ -635,15 +635,13 @@ async function loadAssumptions(){
   </tr>`).join('');
 }
 function openAddAssumption(){openModal('新增预设假设',assumptionForm(),async()=>{await api('POST','/assumptions',collectAssumption());loadAssumptions();});}
-function canEditAssumption(a){return isAdmin()||(a.scope==='project'&&mine(a.scope_ref));}
+function canEditAssumption(a){return isAdmin()&&a.scope!=='project';}
 function editAssumption(id){const a=lastAssumptions.find(x=>x.id===id);if(!a||!canEditAssumption(a))return;if(!_noPush)history.pushState({tab:'assumptions',edit:id},'',`?tab=assumptions&edit=${id}`);openModal('编辑预设 #'+id,assumptionForm(a),async()=>{await api('PATCH',`/assumptions/${id}`,collectAssumption());loadAssumptions();});}
 async function archiveAssumption(id){if(!confirm('确认归档此预设？'))return;await api('DELETE',`/assumptions/${id}`);loadAssumptions();}
 function assumptionForm(a={}){
-  // PM 只能加、改自己项目范围的预设：范围固定为项目，项目从自己负责的里选
-  const scopes=isAdmin()?['dept','project','client','global']:['project'];
-  const ref=isAdmin()
-    ?`<div class="fg"><label>范围参考（项目/客户名）</label><input id="a-ref" value="${escA(a.scope_ref||'')}"></div>`
-    :`<div class="fg"><label>项目</label><select id="a-ref">${(currentUser.projects||[]).map(n=>`<option value="${escA(n)}"${a.scope_ref===n?' selected':''}>${esc(n)}</option>`).join('')}</select></div>`;
+  // 只有管理员能加、改预设；项目背景已并入项目档案的「项目背景」栏
+  const scopes=['dept','client','global'];
+  const ref=`<div class="fg"><label>范围参考（客户名）</label><input id="a-ref" value="${escA(a.scope_ref||'')}"></div>`;
   return`
   <div class="form-row">
     <div class="fg"><label>范围</label><select id="a-scope">${scopes.map(s=>`<option value="${s}"${(a.scope||scopes[0])===s?' selected':''}>${SCOPE_ZH[s]}</option>`).join('')}</select></div>
@@ -1039,8 +1037,6 @@ function renderProfile(){
     <td class="date" style="width:130px">${esc(f.updated_at?f.updated_at.slice(0,16):'')}</td>
     <td style="width:70px;text-align:right"><button class="btn btn-sm" onclick="editProfile(['${escA(f.key)}'])">编辑</button></td>
   </tr>`).join('');
-  const own=projProfile.assumptions||[];
-  document.getElementById('profile-assumptions').innerHTML=own.length?`本项目另有 ${own.length} 条项目预设，每次对话也会附上；和档案重复的可以到「预设」页归档：${own.map(a=>esc(a.title)).join('、')}`:'';
 }
 function profileInput(f){
   const id='pf-'+f.key;

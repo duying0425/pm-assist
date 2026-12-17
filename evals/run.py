@@ -299,7 +299,7 @@ def check(expect: dict, turn: dict, previous: dict | None) -> list[str]:
 async def run_case(case: dict, run: int, captured: list, today: date | None = None) -> dict:
     """Task correctness and objective checks gate the release; reply style is graded and tracked separately."""
     chat = f"eval-{case['id']}-{run}"
-    db.clear_history(chat)
+    db.delete_sessions(chat)
     db.clear_pending_clarify(chat)
     turns, previous = [], None
     styled = case.get("version") in ("v1.8.0", "v1.8.2")

@@ -111,7 +111,7 @@ class Signals:
     absorbed: int               # 读过的
     workspace: str              # 资料现在读不了的原因，能读时为空
     described: bool             # 写过项目描述
-    assumptions: int            # 项目预设条数
+    background: int             # 档案「项目背景」的行数（原项目预设并入这里）
     missing: tuple[str, ...]    # 档案还缺的必填栏目
     phase: str                  # 人在档案里填的阶段
     members: int
@@ -141,12 +141,18 @@ def signals(project: str, today: date) -> Signals:
     return Signals(
         today=today.isoformat(), workspace=absorb.unreadable(project),
         described=bool((db.get_project_by_name(project) or {}).get("description", "").strip()),
-        assumptions=len(db.list_assumptions(scope="project", scope_ref=project)),
+        background=len(_background(project)[0]),
         missing=tuple(item.label for item in project_profile.missing(project)),
         phase="" if phase.get("source") == SOURCE else phase.get("value") or "",
         members=len(db.list_users(status="active", project=project)), owners=len(names),
         unmatched=tuple(name for name in names if index.resolve(name).status != "exact"),
         **{key: "" if value is None else value for key, value in row.items()})
+
+
+def _background(project: str) -> tuple[list[str], str]:
+    """档案「项目背景」的行和修改时间：接入评估把它当参考资料（原来读项目预设）。"""
+    row = db.get_profile(project).get("background")
+    return (list(row["value"]), row["updated_at"]) if row else ([], "")
 
 
 def _owners(project: str) -> Counter:
@@ -170,7 +176,7 @@ def signal_lines(found: Signals) -> list[str]:
         people_text += f"；台账里有 {found.owners} 个负责人名字"
         people_text += f"，{len(found.unmatched)} 个和组织结构对不上" if found.unmatched else "，都对得上人"
     profile_text = f"还缺{'、'.join(found.missing)}" if found.missing else "必填的都有了"
-    sources = [text for text, there in (("项目描述", found.described), (f"预设 {found.assumptions} 条", found.assumptions))
+    sources = [text for text, there in (("项目描述", found.described), (f"项目背景 {found.background} 条", found.background))
                if there]
     return [f"台账：{ledger_text}", f"会议：{meeting_text}",
             "资料：" + (found.workspace or f"登记 {found.docs} 份，读过 {found.absorbed} 份"), f"人：{people_text}",
@@ -395,7 +401,10 @@ def ledger_draft(project: str, view: Assessment, now: datetime) -> drafting.Draf
     if view.phase:
         add("里程碑和会议", today.isoformat(), profile=[("phase", view.phase, view.phase_reason)])
     known = [(f"台账 #{row['id']}", row) for kind in _FIELD_TYPES for row in db.list_facts(kind, project=project)]
-    known += [(f"项目预设「{row['title']}」", row) for row in db.list_assumptions(scope="project", scope_ref=project)]
+    lines, updated = _background(project)
+    for number, line in enumerate(lines, 1):
+        title, _, body = line.partition("：")
+        known.append((f"项目背景第 {number} 行", {"title": title, "body": body or title, "updated_at": updated}))
     for source, row in known:
         lines = [line.strip(" -•*·\t") for line in (row["body"] or row["title"]).splitlines()]
         add(source, row["updated_at"], profile=[

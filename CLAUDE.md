@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.15.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.16.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -170,7 +170,7 @@ pm-assist/
 
 ### Layer 0：预设假设 `assumptions` 表
 
-部门公认的背景知识，每次 AI 对话**自动注入**，无需用户提及。
+部门公认的背景知识，每次 AI 对话**自动注入**，无需用户提及。v1.16.0 起只用 dept、global、client 三种范围（client 不注入）；项目范围的预设迁成项目档案的「项目背景」栏（迁移 `project_background`），预设页和 `/admin assumption` 不再接受 project 范围（`project_profile.BACKGROUND_MOVED`）。
 
 ```
 id          INTEGER PRIMARY KEY
@@ -287,9 +287,15 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 会议索引：`meetings(project, day)`、`meeting_items(owner)`、`meeting_lines(source_id, seq)`；另有来源哈希、token、音频哈希和 meeting_id 索引用于去重与重建。
 
-**conversations**：`id / chat_id / role(user|assistant) / content / project / uses_files / trace / created_at`，按 chat_id 隔离，`/clear` 清空。`project` 记录消息涉及的项目（多项目逗号分隔），`uses_files` 标记用过项目文件，`trace` 是工具轨迹附注（不含正文）；加载历史时按当前权限过滤。
+**conversations**：`id / chat_id / session_id / role(user|assistant) / content / project / uses_files / trace / created_at`，按 chat_id 隔离；`/clear` 只结束会话，不删除（`/history delete` 才删）。`project` 记录消息涉及的项目（多项目逗号分隔），`uses_files` 标记用过项目文件，`trace` 是工具轨迹附注（不含正文）；加载历史时按当前权限过滤。
 
-**conversation_summaries**：`chat_id / summary / upto_id / projects / uses_files`，历史窗口外消息的自动摘要，`/clear` 清空。
+**conversation_summaries**：旧版整聊天的窗口摘要，v1.16.0 起不再读写（迁移 `chat_sessions` 把它搬进 `session_summaries`，撤回时清空）。
+
+**chat_sessions**：`id / chat_id / started_at / last_at（UTC）/ ended_at / end_reason(idle|clear|rebind|legacy) / status(open|ended|summarized|failed) / title / summary / projects / uses_files / attempts`。每个聊天同时最多一个 open 会话；空闲超过 `session_idle_hours` 或 `/clear`、群换绑时结束；每 30 分钟 `ai_client.summarize_sessions` 给结束的会话写标题和摘要（三次失败标 failed）。会话编号对外写 `S{id}`。逻辑在 `sessions.py`（可见性、项目通道、`conversation.*` 操作），SQL 在 db。
+
+**session_summaries**：`session_id / lane / summary / upto_id / projects / uses_files / updated_at`，当前会话窗口外消息的折叠摘要，按项目通道（lane：项目名；未绑定为空；迁移来的混合摘要为 `*`）分开存。
+
+**memories**：`id / open_id / project（空=跨项目）/ type(preference|correction|context) / content / reason / source（S会话#消息）/ status(active|superseded|deleted) / superseded_by / created_at / updated_at / last_used_at / use_count`。个人记忆，只有本人能写（`memory.*` 操作：对话里的 `remember`、`forget`，`/memory`，Web `/api/me/memories`）；`memory.prompt_section` 注入系统提示（20 条、2,000 字，群聊不带 context）。
 
 **agent_traces**：`turn_id / chat_id / open_id / project / depth / round / tool / call_id / args / status / result_chars / duration_ms / prompt_tokens`，每次工具调用一行，每轮对话一行 `tool='__turn__'` 汇总；不含正文，默认保留 30 天。
 
@@ -357,8 +363,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - `db.get_meeting* / list_meeting* / set_meeting_route` → 会议查询、写入与重建使用，可在同一事务中传入连接。归属更新集中写入分拣历史。
 
 **四层上下文**：
-- `get_full_context(project)` → 返回结构化 dict（dept_assumptions / project_assumptions / risks / schedule / decisions / references / todos）；v1.8.0 起只用于 `agent_context=full` 回退（洗盘和状态汇报 v1.13.0 起改读 `db.review_rows`）
-- `get_assumptions_context(project)` → Layer 0/1 预设假设，每轮对话注入
+- `get_full_context(project)` → 返回结构化 dict（dept_assumptions / risks / schedule / decisions / references / todos）；v1.8.0 起只用于 `agent_context=full` 回退（洗盘和状态汇报 v1.13.0 起改读 `db.review_rows`）
+- `get_assumptions_context(project)` → 部门和全局预设，每轮对话注入
 - `get_context_overview(project, dimensions)` → 台账概况（各维度数量、近期里程碑、待办逾期和到期数），每轮对话注入
 - `query_todos(...)` / `query_facts(...)` → Agent 查询工具的 SQL，返回 `{total, items}`
 
@@ -396,12 +402,12 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 [静态] 角色定义（ai_client.role_text；PM助手职责 + 语言约束：不说"已记录/已保存"）
 [规则] 工作方式（AGENT_RULES）+ 入库建议规则（LEDGER_RULES）；成员只有简短规则
 [时间] 当前日期、星期、时区 Asia/Shanghai
-[用户] 当前对话用户与会话类型（私聊/群聊）
+[用户] 当前对话用户与会话类型（私聊/群聊）；私聊附档案里的别名、职务、部门、上级（memory.sender_line）
+[个人] 本人的个人记忆（memory.prompt_section；群聊只带偏好和纠正）
 [项目] 可访问项目及是否可查文件，默认项目
 [技能] skills/ 中可用方法的名称和用途
 [L0]   部门预设假设（铁律/通识，scope=dept/global）
-[L1]   项目专属假设（scope=project）
-[档案] 项目档案和干系人（project_profile.for_consumer，按 access.profile_viewer 过滤；档案和干系人都空时不出现；项目级开关 profile_inject）
+[档案] 项目档案（含「项目背景」栏，原项目范围的预设）和干系人（project_profile.for_consumer，按 access.profile_viewer 过滤；档案和干系人都空时不出现；项目级开关 profile_inject）
 [启动] 启动清单的前三个缺口和本人的待答问题（onboarding.prompt_section，仅私聊；项目没走启动流程、本人也没有待答问题时不出现）
 [概况] 台账概况（get_context_overview）；细节由 query_todos / query_facts 按需查询
 [会议] 近 14 天可见会议概况（仅 PM 和管理员私聊）
@@ -457,7 +463,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 ### Web 后台权限（v1.9.8）
 - 数据接口每次按库里的账号判断（`web_admin.staff_user`：active 的 pm 或 super_admin；`web_admin.active_admin`：active 的 super_admin），会话 cookie 只证明登录过，停用或降级后下一次请求即 403。`/api/me` 返回库里的角色和 `projects`。
-- 管理员看全部项目；PM 只看、只改自己负责的项目（`access.projects_of`，含另外加入的项目）：知识库、待办、项目范围的预设、用户列表、概览统计。点名别的项目或改别的项目的条目返回 403。
+- 管理员看全部项目；PM 只看、只改自己负责的项目（`access.projects_of`，含另外加入的项目）：知识库、待办、项目档案（含项目背景）、用户列表、概览统计。点名别的项目或改别的项目的条目返回 403。
 - 新建事项、待办时项目必填，经 `access.check_project` 检查（「默认」和关闭的项目返回 400）；条目所属的项目不能在后台改（传了不同的 `project` 返回 400）。
 - 部门、全局、客户范围的预设 PM 只读；应用日志、组织、配置、新建项目、改用户只给管理员。改用户检查角色、状态和项目，不能在后台改自己的角色或状态。
 - 测试：`tests/test_admin_scope.py`。新增后台接口时用 `Depends(staff_user)` 并按项目过滤，或 `Depends(active_admin)`；不要再用只看会话的 `require_auth` 取数据。
@@ -495,7 +501,10 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 ### 已注册用户（member / pm / super_admin，status=active）
 ```
 @Bot [消息]    AI 对话（深度按角色不同）
-/clear         清除当前会话历史
+/clear         结束当前会话（不删除；/history 可找回）
+/history [search 关键词|show S12|delete S12|all 确认]  会话存档
+/memory [delete R3|all 确认]  个人记忆
+/me            我的档案
 /leave         退出当前项目（还负责其他项目时切到下一个、角色不变；否则角色降为 member，账号保留）
 /project [项目名]  查看自己加入的项目，或切换当前项目（一人多项目）
 
@@ -618,7 +627,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /admin assumption list [dept|project|client]
 /admin assumption show [ID]
 /admin assumption add [scope] [confidence] [标题] | [正文]
-  scope: dept|project/项目名|client|global  confidence: universal|common|assumed
+  scope: dept|client|global（项目背景在项目档案）  confidence: universal|common|assumed
 /admin assumption update [ID] [field] [值]
 /admin assumption archive [ID]  /admin assumption delete [ID]
 

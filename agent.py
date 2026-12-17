@@ -30,9 +30,11 @@ from openai import OpenAIError
 
 import access
 import db
+import memory
 import onboarding
 import ops
 import project_profile
+import sessions
 import settings
 import workspace
 
@@ -136,6 +138,15 @@ class Ctx:
     cache: dict = field(default_factory=dict)
     scope_project: str | None = None        # in: task project a command started the job for; after init: identity project
     answered: list = field(default_factory=list)   # 本轮用 answer_question 记下的启动问题 [{"q": 编号}]
+    question_id: int | None = None          # 本轮用户消息在会话里的编号；个人记忆的来源
+    user_text: str = ""                     # 本轮用户消息（定时任务以〔定时任务〕开头）
+    continued: bool = False                 # 续跑（“继续查”）
+    memory_notes: list = field(default_factory=list)  # 本轮 remember / forget 的结果，服务端写在答复末尾
+
+    def from_user(self) -> bool:
+        """本轮是不是本人在主对话里亲口说的：个人记忆只在这时可写。"""
+        return (self.depth == 0 and self.question_id is not None and not self.continued
+                and not self.user_text.startswith("〔定时任务"))
 
     def __post_init__(self):
         # The one place a model loop takes its identity: admin rights stay with commands, cards and the
@@ -610,7 +621,8 @@ LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 
 
 def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dict, overview: str,
-                 projects: list[str], meeting_overview: str = "", profile: str = "", checklist: str = "") -> str:
+                 projects: list[str], meeting_overview: str = "", profile: str = "", checklist: str = "",
+                 personal: str = "") -> str:
     sections = [role_text]
     if ctx.role == "pm":
         sections.append(AGENT_RULES)
@@ -628,6 +640,8 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
                     "日历（星期以此为准，不要自行推算；日期不在表中时只写日期，不写星期）：\n" + calendar_text())
     if sender_info:
         sections.append(f"## 当前对话用户\n{sender_info}\n会话类型：{'私聊' if ctx.chat_type == 'p2p' else '群聊'}")
+    if personal:
+        sections.append(personal)
     if access.is_unbound(ctx.project):
         sections.append("## 可访问的项目\n" + access.unbound_hint(ctx.chat_type) + "。项目台账、会议和文件都不可查；"
                         "公司组织结构仍可用 query_people 查询。")
@@ -645,8 +659,6 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
                         "\n".join(f"- {s['name']}：{s['description']}" for s in skills))
     if assumptions.get("dept_assumptions"):
         sections.append("## 部门预设（团队公认背景知识）\n" + assumptions["dept_assumptions"])
-    if assumptions.get("project_assumptions"):
-        sections.append("## 当前项目背景\n" + assumptions["project_assumptions"])
     if profile:
         sections.append(f"## 项目档案（{ctx.project}，PM 填写或确认过；引用时说明来自项目档案）\n" + profile)
     if checklist:
@@ -663,21 +675,7 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
 NOTE_MARK = "〔系统附注：本轮实际调用的工具，用户不可见〕"
 
 
-def can_see(user: dict, project: str, uses_files: bool) -> bool:
-    """History rows carry their project; they are only replayed while the user still has that access."""
-    names = [p for p in (project or "").split(",") if p]
-    if not names:
-        return True
-    saved = workspace.bindings() if uses_files else {}
-    for name in names:
-        record = db.get_project_by_name(name)
-        if not record or not record["active"]:
-            return False
-        if name not in access.projects_of(user):
-            return False
-        if uses_files and not (saved.get(record["id"]) or {}).get("model_read"):
-            return False
-    return True
+can_see = sessions.can_see
 
 
 def _sent_at(created_at: str | None) -> str:
@@ -690,9 +688,14 @@ def _sent_at(created_at: str | None) -> str:
     return f"{beijing_time:%Y-%m-%d %H:%M}"
 
 
-def history_messages(chat_id: str, user: dict, limit: int) -> tuple[list[dict], str]:
+def history_messages(chat_id: str, user: dict, limit: int, project: str | None = None) -> tuple[list[dict], str]:
+    """当前会话里属于当前项目通道的最近 `limit` 条消息，和要带入的摘要（较早的窗口摘要、上一次会话的摘要）。"""
     user = access.agent_identity(user)  # replay only what this user may see inside a model loop
-    rows = db.get_history_rows(chat_id, limit)
+    session = db.current_session(chat_id)
+    if session is None:
+        return [], ""
+    lane = sessions.lane_of(project)
+    rows = sessions.in_lane(db.session_rows(session, limit=limit * 3 if lane is not None else limit), lane)[-limit:]
     messages = []
     for row in rows:
         if not can_see(user, row["project"], row["uses_files"]):
@@ -709,27 +712,32 @@ def history_messages(chat_id: str, user: dict, limit: int) -> tuple[list[dict], 
             messages[-1]["content"] += "\n\n" + content
         else:
             messages.append({"role": row["role"], "content": content})
-    summary = ""
-    saved = db.get_conversation_summary(chat_id)
-    if saved and rows and saved["upto_id"] < rows[0]["id"]:
-        projects = json.loads(saved["projects"] or "[]")
-        if all(can_see(user, p, saved["uses_files"]) for p in projects):
-            summary = saved["summary"]
-    return messages, summary
+    parts = [sessions.previous_summary(chat_id, session, user, lane)]
+    saved = db.get_window_summary(session, lane or sessions.NO_LANE)
+    if saved and rows and saved["upto_id"] < rows[0]["id"] and sessions.summary_visible(
+            user, json.loads(saved["projects"] or "[]"), bool(saved["uses_files"]), lane):
+        parts.append(saved["summary"])
+    return messages, "\n\n".join(p for p in parts if p)
 
 
 def trace_text(ctx: Ctx) -> str:
     return "\n".join(ctx.trace)[:1500]
 
 
-async def compact_history(chat_id: str, limit: int, *, create, model: str):
-    """s08 auto-compact: fold messages that dropped out of the history window into a short summary."""
-    rows = db.get_history_rows(chat_id, limit)
-    if len(rows) < limit:
+async def compact_history(chat_id: str, limit: int, project: str | None = None, *, create, model: str):
+    """s08 auto-compact: fold the current session's messages that dropped out of the history window into a short
+    summary, one per project lane, so another project's turns never shape this project's summary."""
+    session = db.current_session(chat_id)
+    if session is None:
         return
-    saved = db.get_conversation_summary(chat_id)
+    lane = sessions.lane_of(project)
+    rows = sessions.in_lane(db.session_rows(session), lane)
+    if len(rows) <= limit:
+        return
+    window_start = rows[-limit]["id"]
+    saved = db.get_window_summary(session, lane or sessions.NO_LANE)
     upto = saved["upto_id"] if saved else 0
-    older = db.get_messages_between(chat_id, upto, rows[0]["id"])
+    older = [r for r in rows if upto < r["id"] < window_start]
     if len(older) < 6:
         return
     previous = saved["summary"] if saved else ""
@@ -746,12 +754,13 @@ async def compact_history(chat_id: str, limit: int, *, create, model: str):
         return
     if not text:
         return
-    projects = {r["project"] for r in older if r["project"]}
+    projects = set().union(*(sessions.projects_in(r["project"]) for r in older))
     if saved:
         projects |= set(json.loads(saved["projects"] or "[]"))
     uses_files = any(r["uses_files"] for r in older) or bool(saved and saved["uses_files"])
-    if db.save_conversation_summary(chat_id, text[:1200], older[-1]["id"], list(projects), uses_files, upto or None):
-        log.info("history compacted chat=%s messages=%d", chat_id, len(older))
+    if db.save_window_summary(session, lane or sessions.NO_LANE, text[:1200], older[-1]["id"], list(projects),
+                              uses_files, upto or None):
+        log.info("history compacted chat=%s session=%s lane=%s messages=%d", chat_id, session, lane, len(older))
 
 
 # ── 入口 ───────────────────────────────────────────────────────────
@@ -768,6 +777,7 @@ class Reply:
     turn_id: str
     continuation: dict | None = None
     answered: list = field(default_factory=list)
+    memory_notes: list = field(default_factory=list)
 
 
 _MEETING_REF = r"(?<![A-Za-z0-9_])M\d+(?![A-Za-z0-9_])"
@@ -903,7 +913,8 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
     budget = budget or Budget.from_settings()
     started = time.monotonic()
     ctx = Ctx(user=user, role=role, chat_id=chat_id, chat_type=chat_type, project=project,
-              budget=budget, deadline=started + budget.seconds, progress=progress)
+              budget=budget, deadline=started + budget.seconds, progress=progress,
+              question_id=question_id, user_text=ai_text or "", continued=bool(continuation))
     user, project = ctx.user, ctx.project
     permissions = access.continuation_scope(user, chat_id, chat_type)
     attempt = continuation["attempt"] if continuation else 0
@@ -925,7 +936,8 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         system = build_system(ctx, role_text=role_text, sender_info=sender_info, assumptions=assumptions,
                               overview=overview, projects=agent_tools.visible_projects(ctx),
                               meeting_overview=meeting_overview, profile=profile,
-                              checklist=onboarding.prompt_section(user, project, chat_type))
+                              checklist=onboarding.prompt_section(user, project, chat_type),
+                              personal=memory.prompt_section(user, project, chat_type))
         if summary:
             system += "\n\n---\n## 较早对话摘要（服务端整理）\n" + summary
         messages = [{"role": "system", "content": system}, *history]
@@ -966,7 +978,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         except Exception:
             log.exception("agent continuation save failed turn=%s", ctx.turn_id)
     return Reply(text, used_files, tag, trace_text(ctx), ctx.proposals, ctx.proposal_project, ctx.clarify,
-                 ctx.turn_id, card, ctx.answered)
+                 ctx.turn_id, card, ctx.answered, ctx.memory_notes)
 
 
 async def run_task(*, user: dict, project: str, task: str, create, model: str, max_tokens: int,

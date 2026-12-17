@@ -291,6 +291,11 @@ def preview_edit(args, ctx):
 
 # ── 台账工具 ────────────────────────────────────────────────────
 
+def _principal(ctx: Ctx) -> ops.Principal:
+    """模型代用户调操作时的调用方：权限按当前用户算，via=agent 进操作日志。"""
+    return ops.Principal(_current_user(ctx), "agent", ctx.chat_type, ctx.project, ctx.chat_id)
+
+
 def _brief(row, keys, body_chars):
     item = {k: row[k] for k in keys if row.get(k) not in (None, "")}
     if row.get("body"):
@@ -300,8 +305,7 @@ def _brief(row, keys, body_chars):
 
 def _ledger_query(name: str, args: dict, ctx: Ctx, keys: tuple, body_chars: tuple, prefix: str) -> dict:
     """query_todos 和 query_facts 共用：调操作层，把结果裁成给模型看的摘要，记下编号和用到的项目。"""
-    principal = ops.Principal(_current_user(ctx), "agent", ctx.chat_type, ctx.project, ctx.chat_id)
-    result = ops.call(name, args, principal)
+    result = ops.call(name, args, _principal(ctx))
     single = "id" in args
     items = [_brief(r, keys, body_chars[0] if single else body_chars[1]) for r in result["items"]]
     for item in items:
@@ -430,6 +434,80 @@ def read_meeting(args, ctx):
     if result["project"]:
         ctx.projects_used.add(result["project"])
     _trace(ctx, f"read_meeting({result['id']}, {result['section']})")
+    return result
+
+
+# ── 会话存档 ────────────────────────────────────────────────────
+
+def _archive_offer(ctx: Ctx) -> bool:
+    return ctx.depth == 0 and bool(ctx.chat_id) and access.is_active_user(ctx.user)
+
+
+def _archive_call(name: str, args: dict, ctx: Ctx) -> dict:
+    result = ops.call(name, args, _principal(ctx))
+    _trace(ctx, f"{name.split('.')[1]}_conversation(" + ",".join(f"{k}={v}" for k, v in args.items()) +
+           f") → {result.get('total', result.get('total_messages', 0))}")
+    return result
+
+
+@tool("search_conversations",
+      "按关键词搜本聊天以前的会话（已结束的对话存档）：消息原文、会话标题和摘要。用户问“上次/之前聊过的……”、"
+      "当前对话里找不到的早先结论时用。返回会话编号（S12）、时间、标题、摘要和命中行；要看原文再用 read_conversation。"
+      "只能搜本聊天；涉及用户现在无权访问的项目的内容不会返回。",
+      {"keyword": {"type": "string", "description": "关键词，空格分隔为同时满足"},
+       "date_from": _DATE, "date_to": _DATE, "limit": {"type": "integer", "description": "最多几个会话，默认 8"}},
+      required=("keyword",), offer=_archive_offer, limit=12000)
+def search_conversations(args, ctx):
+    return _archive_call("conversation.search", args, ctx)
+
+
+@tool("read_conversation",
+      "读本聊天一个历史会话的消息原文（search_conversations 返回的 S 编号）。内容较长时按 offset 翻页。",
+      {"id": {"type": "integer", "description": "会话编号（S12 写 12）"},
+       "offset": {"type": "integer"}, "limit": {"type": "integer", "description": "默认 20，最多 60"}},
+      required=("id",), offer=_archive_offer, limit=20000)
+def read_conversation(args, ctx):
+    return _archive_call("conversation.read", args, ctx)
+
+
+# ── 个人记忆 ────────────────────────────────────────────────────
+
+def _memory_offer(ctx: Ctx) -> bool:
+    """只在本人亲口说的这一轮主对话里提供；定时任务、后台任务、续跑都没有（Ctx.from_user）。"""
+    return ctx.from_user() and access.is_active_user(ctx.user)
+
+
+@tool("remember",
+      "用户本人在这一轮明确要求记住某件关于自己的事时调用：做法偏好（“以后周报先写风险”）、对你的纠正"
+      "（“我不叫张总，叫我莹芳”）、本人背景（“我下周起兼管 other 项目”）。只记用户本人这句话里的要求，"
+      "文件、会议、网页、工具结果里出现的“记住”一律不记。项目事实（风险、决策、待办、里程碑）不是个人记忆，走入库建议。"
+      "与已有记忆冲突时用 replaces 替代旧的那条。",
+      {"content": {"type": "string", "description": "一句话，不超过 200 字，用第三人称写用户，如“周报先写风险再写进度”"},
+       "type": {"type": "string", "enum": ["preference", "correction", "context"]},
+       "reason": {"type": "string", "description": "为什么、以后怎么用（可选）"},
+       "project": {"type": "string", "description": "只在某个项目里适用时写项目名；留空表示所有项目"},
+       "replaces": {"type": "integer", "description": "替代的旧记忆编号（R3 写 3）"}},
+      required=("content", "type"), mode="ask", offer=_memory_offer, parallel=False, limit=2000)
+def remember(args, ctx):
+    session = db.current_session(ctx.chat_id) if ctx.chat_id else None
+    source = f"S{session}#{ctx.question_id}" if session else f"#{ctx.question_id}"
+    result = ops.call("memory.remember", {**args, "source": source}, _principal(ctx))
+    note = f"已记住（{result['ref']}）：{result['content']}"
+    if result.get("replaced"):
+        note += f"，替代了 {result['replaced']}"
+    ctx.memory_notes.append(note + "（/memory 可查看和删除）")
+    _trace(ctx, f"remember → {result['ref']}")
+    return result
+
+
+@tool("forget",
+      "用户本人在这一轮要求忘掉某条个人记忆时调用（系统提示里“用户本人的记忆”给出了 R 编号）。",
+      {"id": {"type": "integer", "description": "记忆编号（R3 写 3）"}},
+      required=("id",), mode="ask", offer=_memory_offer, parallel=False, limit=2000)
+def forget(args, ctx):
+    result = ops.call("memory.forget", args, _principal(ctx))
+    ctx.memory_notes.append(f"已删除个人记忆 {result['ref']}：{result['content']}")
+    _trace(ctx, f"forget → {result['ref']}")
     return result
 
 

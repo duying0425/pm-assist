@@ -110,7 +110,7 @@ class ClassifyTests(AdoptionCase):
         base = adoption.Signals(today=day(0), created=day(-300), facts=10, milestones=0, undated=0, todos=20, overdue=0,
                                 stale=0, outdated=0, last_update=day(-1), meetings=3, recent_meetings=1,
                                 first_meeting=day(-90), last_meeting=day(-5), docs=10, absorbed=0, workspace="",
-                                described=True, assumptions=0, missing=(), phase="", members=2, owners=0, unmatched=())
+                                described=True, background=0, missing=(), phase="", members=2, owners=0, unmatched=())
         return adoption.classify(replace(base, **changes))[0].key
 
     def test_types_and_their_boundaries(self):
@@ -258,7 +258,7 @@ class DraftTests(AdoptionCase):
         db.add_fact("client", "星河汽车", "甲方", project="719")
         db.add_fact("milestone", "整车联调", "", project="719", due_date=day(20))
         db.add_fact("knowledge", "项目目标", "- 2027 年 6 月量产\n- 误触发率达标", project="719")
-        db.add_assumption("范围外", "不做高速场景", scope="project", scope_ref="719")
+        db.set_profile_value("719", "background", ["范围外：不做高速场景"])
         self.todos(2, owner="李四")
         self.todos(1, owner="软件组", title="没对上")
 
@@ -278,7 +278,7 @@ class DraftTests(AdoptionCase):
                          {key: row["payload"]["value"] for key, row in rows.items() if key != "李四"})
         self.assertIn("李四", rows)
         self.assertNotIn("软件组", text_of(card))                       # 对不上组织结构的不建成人
-        self.assertFalse(project_profile.get("719"))
+        self.assertEqual(["background"], list(project_profile.get("719")))   # 只有原来就有的项目背景
         self.assertEqual(before, self.ledger())
         self.assertIn("现有台账不会被直接改动", text_of(card))
         self.assertFalse({"profile:client", "profile:phase"} & {row["key"] for row in self.asked(run)})
@@ -312,14 +312,14 @@ class DraftTests(AdoptionCase):
         refused = self.press("go", {**picked, f"c{rows['client']['id']}": "长" * 999}, card)
         self.refused(refused)
         self.assertNotIn("card", refused)                              # 填的内容留在卡上
-        self.assertFalse(project_profile.get("719"))
+        self.assertEqual(["background"], list(project_profile.get("719")))
         bad = next(row for row in self.asked(run) if row["kind"] != "choice")
         real = onboarding.answer
         with patch.object(onboarding, "answer", side_effect=lambda number, value, actor: (
                 {"ok": False, "text": "写得不对"} if number == bad["id"] else real(number, value, actor))):
             words = self.refused(self.press("go", {**picked, f"q{bad['id']}": "乱写"}, card))
         self.assertIn("写得不对", words)
-        self.assertFalse(project_profile.get("719"))                   # 前面已经记下的回答一起撤回
+        self.assertEqual(["background"], list(project_profile.get("719")))                 # 前面已经记下的回答一起撤回
         self.assertTrue(adoption.waiting("719"))
         self.ok(self.press("go", picked, card))
         self.assertEqual(kind["options"][0], project_profile.get("719")["template"])
