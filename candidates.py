@@ -26,6 +26,7 @@ from typing import Callable
 import access
 import db
 import ledger
+import notify
 import settings
 import workspace
 
@@ -414,7 +415,6 @@ async def _send_to_reviewers(by_project: dict[str, list[dict]], now: datetime) -
     """One card per reviewer with the changes they may approve, across all the given projects (someone who
     reviews several projects gets one card): project changes go to the project's staff, organization changes
     (people) to the admins. Marks what was delivered as pushed; returns how many projects had something delivered."""
-    import config
     import feishu
 
     recipients: dict[str, tuple[dict, list[dict]]] = {}
@@ -433,11 +433,9 @@ async def _send_to_reviewers(by_project: dict[str, list[dict]], now: datetime) -
         shown_ids = {c["id"] for c in shown}
         others = sum(1 for c in reviewable(user) if c["id"] not in shown_ids and not _stale(c, now))
         card = feishu.build_candidates_card(shown, remaining=others)
-        try:
-            await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
-            delivered.update(c["id"] for c in items)
-        except Exception:
-            log.exception("candidate card failed recipient=%s projects=%s", open_id, sorted(by_project))
+        projects = {c["project"] for c in items}
+        await notify.push(open_id, card, kind="candidates", project=projects.pop() if len(projects) == 1 else "")
+        delivered.update(c["id"] for c in items)  # 记进发件箱就算交付，发送失败由发件箱重试
     if delivered:
         db.mark_candidates_pushed(sorted(delivered), _stamp(now))
     return len({c["project"] for items in by_project.values() for c in items if c["id"] in delivered})
@@ -446,7 +444,6 @@ async def _send_to_reviewers(by_project: dict[str, list[dict]], now: datetime) -
 async def send_to(open_id: str, ids: list[int]) -> bool:
     """Send one person the changes they asked for right away (an absorption they started), outside the push
     rhythm; marks them pushed so the regular push does not repeat them. Returns whether a card went out."""
-    import config
     import feishu
 
     def reviewable() -> list[dict]:
@@ -458,8 +455,8 @@ async def send_to(open_id: str, ids: list[int]) -> bool:
     if not items:
         return False
     shown = items[:PAGE]
-    await feishu.send_reply_to_user(open_id, feishu.build_candidates_card(shown, remaining=len(items) - len(shown)),
-                                    config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+    await notify.push(open_id, feishu.build_candidates_card(shown, remaining=len(items) - len(shown)),
+                      kind="candidates")
     await asyncio.to_thread(db.mark_candidates_pushed, [c["id"] for c in items], _stamp(_now()))
     return True
 

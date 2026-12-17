@@ -35,6 +35,7 @@ import candidates
 import db
 import gates
 import ledger
+import notify
 import settings
 import sources
 import workspace
@@ -1083,9 +1084,6 @@ def recover() -> int:
 
 async def push_requests(now: datetime | None = None) -> int:
     """Send unsent daily confirmation cards to each project's PMs and admins, outside quiet hours."""
-    import config
-    import feishu
-
     now = now or _now()
     expired = 0
     for run in await asyncio.to_thread(db.list_absorb_runs, statuses=("pending",)):
@@ -1105,11 +1103,7 @@ async def push_requests(now: datetime | None = None) -> int:
             continue
         reviewers = await asyncio.to_thread(access.project_reviewers, run["project"])
         body = await asyncio.to_thread(card, run)
-        for user in reviewers:
-            try:
-                await feishu.send_reply_to_user(user["open_id"], body, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
-            except Exception:
-                log.exception("absorb card failed project=%s recipient=%s", run["project"], user["open_id"])
+        await notify.push_many([user["open_id"] for user in reviewers], body, kind="absorb", project=run["project"])
         if not reviewers:
             log.warning("absorb request has no reviewer project=%s", run["project"])
         await asyncio.to_thread(db.update_absorb_run, run["id"], pushed_at=_stamp(now))

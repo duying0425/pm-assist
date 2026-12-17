@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.17.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.18.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -148,10 +148,11 @@ pm-assist/
 ├── reports.py       # 洗盘和状态汇报：输入、运行记录 project_reports、改动进待审建议（docs/项目自动化/洗盘.md）
 ├── migrate.py       # 表结构迁移的列表和回退（python migrate.py list | down <名字>）
 ├── mcp_server.py    # MCP 入口：操作登记表自动变成工具，Hub 令牌鉴权，挂在业务进程的 /mcp（MCP_PUBLIC_URL 不配不开）
+├── notify.py        # 发件箱：所有主动推送先记 outbox 再按渠道发，失败退避重试；网页通知列表（notice.list/read）
 ├── hub_resource.py  # 受保护资源一侧：用 Hub 的 JWKS 核对访问令牌（MCP 用，以后 Web 聊天、App 接口共用）
 ├── skills/          # 按需加载的工作方法（Markdown）
 ├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow] [--fill]）；已有项目分类（python -m evals.adoption 备份库，不调模型）
-├── feishu.py        # 飞书 API：send_reply/send_reply_to_user（统一出口）、所有卡片 builder、卡片响应格式
+├── feishu.py        # 飞书 API：send_reply（会话）/send_reply_to_user（私聊，失败会抛，主动推送经 notify）、所有卡片 builder、卡片响应格式
 ├── db.py            # SQLite CRUD：四层数据（assumptions/org_units/facts/todos）+ 用户/项目 + 历史/审计/定时任务
 ├── web_admin.py     # Web 管理后台 REST API（FastAPI Router，挂载于 /admin）
 ├── settings.py      # 运行参数注册表：各模块 settings.define 声明设置项，后台配置页、校验和修改记录都从声明来

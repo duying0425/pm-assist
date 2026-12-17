@@ -31,6 +31,7 @@ from typing import Callable
 import yaml
 
 import access
+import notify
 import settings
 
 log = logging.getLogger(__name__)
@@ -336,12 +337,7 @@ async def finish_sorting(kind: str, item_id: int, *, receipt: Receipt | None = N
         card = feishu.build_intake_sorting_card(item, kind, projects, item["routing"].get("reason", ""),
                                                 people=view.people, total=view.total,
                                                 clues=view.clues())
-        for open_id in filter(None, recipients):
-            try:
-                await feishu.send_reply_to_user(open_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
-                delivered += 1
-            except Exception:
-                log.exception("intake sorting card failed recipient=%s kind=%s item=%s", open_id, kind, item_id)
+        delivered = len(await notify.push_many(recipients, card, kind="intake"))
     if receipt and item:
         next_step = _sorted_next_step(item, pending=pending, recipients=recipients, delivered=delivered)
         card = feishu.build_intake_receipt_card(item, kind, item["routing"], next_step)

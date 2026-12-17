@@ -137,16 +137,8 @@ async def send_text_to_user(open_id: str, text: str, app_id: str, app_secret: st
 
 
 async def send_card_to_user(open_id: str, card: dict, app_id: str, app_secret: str):
-    """向指定用户发送交互卡片（直接消息）。"""
-    token = await get_tenant_token(app_id, app_secret)
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            f"{FEISHU_BASE}/im/v1/messages",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": "open_id"},
-            json={"receive_id": open_id, "msg_type": "interactive",
-                  "content": _dumps(card)},
-        )
+    """向指定用户发送交互卡片（直接消息），同 send_reply_to_user。"""
+    return await send_reply_to_user(open_id, card, app_id, app_secret)
 
 
 async def get_user_name(open_id: str, app_id: str, app_secret: str) -> str:
@@ -250,55 +242,54 @@ def _split(text: str, limit: int) -> list[str]:
 
 # ── 统一发送入口 ──────────────────────────────────────────────
 
-async def send_reply(chat_id: str, content: str | dict, app_id: str, app_secret: str):
-    """统一回复：dict → interactive 卡片；短字符串 → text；长字符串/多行 → markdown 卡片。"""
-    token = await get_tenant_token(app_id, app_secret)
+def _message(content: str | dict) -> tuple[str, str]:
+    """dict → interactive 卡片；短字符串 → text；长字符串/多行 → markdown 卡片。"""
     if isinstance(content, dict):
-        msg_type, body = "interactive", _dumps(content)
-    elif len(content) < 60 and "\n" not in content:
-        msg_type, body = "text", json.dumps({"text": content})
-    else:
-        msg_type, body = "interactive", json.dumps(build_md_card(content))
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            f"{FEISHU_BASE}/im/v1/messages",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": "chat_id"},
-            json={"receive_id": chat_id, "msg_type": msg_type, "content": body},
-        )
+        return "interactive", _dumps(content)
+    if len(content) < 60 and "\n" not in content:
+        return "text", json.dumps({"text": content})
+    return "interactive", json.dumps(build_md_card(content))
 
 
-async def send_reply_to_user(open_id: str, content: str | dict, app_id: str, app_secret: str):
-    """send_reply 的 DM 版（open_id）。"""
-    token = await get_tenant_token(app_id, app_secret)
-    if isinstance(content, dict):
-        msg_type, body = "interactive", _dumps(content)
-    elif len(content) < 60 and "\n" not in content:
-        msg_type, body = "text", json.dumps({"text": content})
-    else:
-        msg_type, body = "interactive", json.dumps(build_md_card(content))
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            f"{FEISHU_BASE}/im/v1/messages",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": "open_id"},
-            json={"receive_id": open_id, "msg_type": msg_type, "content": body},
-        )
-
-
-async def send_card_return_id(receive_id: str, card: dict, app_id: str, app_secret: str,
-                              *, receive_id_type: str = "chat_id") -> str:
-    """发 interactive 卡片并返回 message_id（供后续 PATCH 更新）。receive_id_type 为 chat_id 或 open_id。"""
+async def _post(receive_id: str, id_type: str, msg_type: str, body: str, app_id: str, app_secret: str,
+                *, check: bool) -> str:
+    """POST /im/v1/messages，返回 message_id。check=True 时 HTTP 或飞书返回码出错就抛 RuntimeError
+    （发件箱据此重试）；False 时照旧只记日志。"""
     token = await get_tenant_token(app_id, app_secret)
     async with httpx.AsyncClient() as client:
         resp = await client.post(
             f"{FEISHU_BASE}/im/v1/messages",
             headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": receive_id_type},
-            json={"receive_id": receive_id, "msg_type": "interactive",
-                  "content": _dumps(card)},
+            params={"receive_id_type": id_type},
+            json={"receive_id": receive_id, "msg_type": msg_type, "content": body},
         )
-        return (resp.json().get("data") or {}).get("message_id", "")
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    code = data.get("code") if isinstance(data, dict) else None
+    if resp.status_code >= 400 or code not in (0, None):
+        problem = f"Feishu message send failed (http={resp.status_code} code={code} msg={data.get('msg', '')})"
+        if check:
+            raise RuntimeError(problem)
+        log.warning(problem)
+    return ((data or {}).get("data") or {}).get("message_id", "") if isinstance(data, dict) else ""
+
+
+async def send_reply(chat_id: str, content: str | dict, app_id: str, app_secret: str):
+    """统一回复到会话（chat_id）。失败只记日志，不打断对话流程。"""
+    return await _post(chat_id, "chat_id", *_message(content), app_id, app_secret, check=False)
+
+
+async def send_reply_to_user(open_id: str, content: str | dict, app_id: str, app_secret: str) -> str:
+    """send_reply 的 DM 版（open_id）。发送失败抛 RuntimeError，主动推送经发件箱（notify.py）重试。"""
+    return await _post(open_id, "open_id", *_message(content), app_id, app_secret, check=True)
+
+
+async def send_card_return_id(receive_id: str, card: dict, app_id: str, app_secret: str,
+                              *, receive_id_type: str = "chat_id") -> str:
+    """发 interactive 卡片并返回 message_id（供后续 PATCH 更新）。receive_id_type 为 chat_id 或 open_id。"""
+    return await _post(receive_id, receive_id_type, "interactive", _dumps(card), app_id, app_secret, check=False)
 
 
 async def update_message_card(message_id: str, card: dict, app_id: str, app_secret: str) -> bool:
@@ -326,6 +317,29 @@ def build_md_card(text: str, title: str | None = None, color: str = "blue", forw
     forward=False 用于基于项目文件的答复，禁止转发出私聊。"""
     elements = [_md(text)]
     return _card(elements, header=_header(title, color) if title else None, forward=forward)
+
+
+def card_text(card: dict, limit: int = 500) -> str:
+    """卡片里的可读文字（标题、markdown、纯文本，按出现顺序），给网页通知列表当摘要。"""
+    parts: list[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            tag = node.get("tag")
+            if tag in ("markdown", "plain_text", "lark_md") and isinstance(node.get("content"), str):
+                parts.append(node["content"])
+                return
+            for key, value in node.items():
+                if key not in ("value", "behaviors", "config", "confirm"):
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(card.get("header", {}))
+    walk(card.get("body", card.get("elements", [])))
+    text = "\n".join(p.strip() for p in parts if p.strip())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def build_thinking_card() -> dict:
