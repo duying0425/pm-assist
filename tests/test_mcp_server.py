@@ -1,0 +1,264 @@
+"""MCP 入口：Hub 的访问令牌 → 调用者，操作登记 → 工具，权限和审计与其他入口一致。
+
+令牌用 Hub 自己的 KeyRing（hub_oauth_keys）签发，公钥经 JwksCache 读 KeyRing 的 JWKS，
+所以签发和验证两侧的写法是一起测的。MCP 服务跑在真的 uvicorn 上，用 MCP SDK 的客户端调。
+"""
+import json
+import socket
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+import anyio
+import httpx2
+from fastapi import FastAPI
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+import support
+
+import db  # noqa: E402
+import hub_oauth_keys  # noqa: E402
+import hub_resource  # noqa: E402
+import mcp_server  # noqa: E402
+import ops  # noqa: E402
+
+ISSUER = "https://hub.test/hub"
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextmanager
+def serving(app, port):
+    import uvicorn
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="on"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while not server.started:
+        assert thread.is_alive() and time.monotonic() < deadline, "server did not start"
+        time.sleep(0.05)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(10)
+
+
+class Hub:
+    """Hub 的签名钥匙（真的 KeyRing），给测试发令牌、给资源服务器公钥。"""
+
+    def __init__(self, directory: Path):
+        self.ring = hub_oauth_keys.KeyRing(directory)
+        self.keys = hub_resource.JwksCache("unused", fetch=lambda url, timeout: json.dumps(self.ring.jwks()).encode())
+
+    def token(self, aud, sub="pm", scope="pm.read pm.write", **extra):
+        now = int(time.time())
+        claims = {"iss": ISSUER, "sub": sub, "aud": aud, "scope": scope, "client_id": "test-client",
+                  "iat": now, "exp": now + 600, "jti": "j", **extra}
+        return self.ring.sign_access_token(claims)
+
+
+class McpTests(unittest.TestCase):
+    def setUp(self):
+        support.setup_world(self)
+        self.hub = Hub(self.tmp / "keys")
+        self.port = _free_port()
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        web = ops.Principal(db.get_user("pm"), "web")
+        self.todo = ops.call("todo.add", {"title": "联调接口", "project": "719"}, web)["id"]
+        ops.call("todo.add", {"title": "别的项目的待办", "project": "other"},
+                 ops.Principal(db.get_user("other-pm"), "web"))
+        app = mcp_server.create_app(self.url, issuer=ISSUER, keys=self.hub.keys)
+        self.base = self.enterContext(serving(app, self.port))
+
+    def session(self, token, work):
+        async def go():
+            async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=30) as http:
+                async with Client(streamable_http_client(self.url, http_client=http)) as client:
+                    return await work(client)
+        return anyio.run(go)
+
+    def tools(self, token):
+        async def work(client):
+            return [t.name for t in (await client.list_tools()).tools]
+        return self.session(token, work)
+
+    def call(self, token, name, args):
+        async def work(client):
+            return await client.call_tool(name, args)
+        return self.session(token, work)
+
+    def test_tools_come_from_the_op_registry(self):
+        names = self.tools(self.hub.token(self.url))
+        self.assertIn("todo_query", names)
+        self.assertIn("todo_update", names)
+        self.assertIn("fact_query", names)
+        self.assertNotIn("fact_delete", names)            # 只给管理员（op.allow）
+        self.assertNotIn("conversation_list", names)      # 没和机器人私聊过
+
+    def test_read_scope_hides_writes(self):
+        names = self.tools(self.hub.token(self.url, scope="pm.read"))
+        self.assertIn("todo_query", names)
+        self.assertNotIn("todo_update", names)
+        result = self.call(self.hub.token(self.url, scope="pm.read"), "todo_update", {"id": self.todo, "status": "done"})
+        self.assertTrue(result.is_error)
+        self.assertEqual("open", db.get_todo(self.todo)["status"])
+
+    def test_query_uses_the_callers_projects(self):
+        result = self.call(self.hub.token(self.url), "todo_query", {"scope": "all"})
+        self.assertFalse(result.is_error)
+        titles = [item["title"] for item in result.structured_content["items"]]
+        self.assertEqual(["联调接口"], titles)
+        denied = self.call(self.hub.token(self.url), "todo_query", {"project": "other"})
+        self.assertTrue(denied.is_error)
+        self.assertIn("无权访问项目", denied.content[0].text)
+
+    def test_write_goes_through_ops_and_is_audited(self):
+        result = self.call(self.hub.token(self.url), "todo_update", {"id": f"T{self.todo}", "status": "done"})
+        self.assertFalse(result.is_error, result.content[0].text)
+        self.assertEqual("done", db.get_todo(self.todo)["status"])
+        with db.get_conn() as conn:
+            row = conn.execute("SELECT op, via, actor FROM op_log ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(("todo.update", "mcp", "pm"), tuple(row))
+
+    def test_member_sees_member_view(self):
+        names = self.tools(self.hub.token(self.url, sub="member"))
+        self.assertIn("fact_query", names)
+        self.assertNotIn("todo_add", names)               # 成员不能建待办（op.allow=staff）
+
+    def test_unknown_or_inactive_account_gets_a_clear_error(self):
+        db.update_user("member", status="pending")
+        result = self.call(self.hub.token(self.url, sub="member"), "todo_query", {})
+        self.assertTrue(result.is_error)
+        self.assertIn("还没有在 PM 助理里启用", result.content[0].text)
+
+    def test_private_chat_opens_the_archive_tools(self):
+        db.record_user_chat("pm", "oc_private", "p2p")
+        names = self.tools(self.hub.token(self.url))
+        self.assertIn("conversation_search", names)
+
+    def test_bad_tokens_get_401_with_resource_metadata(self):
+        attacker = hub_oauth_keys.KeyRing(self.tmp / "attacker")
+        now = int(time.time())
+        bad = {
+            "wrong aud": self.hub.token("https://other.example/mcp"),
+            "wrong iss": self.hub.token(self.url, iss="https://evil.example"),
+            "expired": self.hub.token(self.url, exp=now - 100, iat=now - 700),
+            "unknown key": attacker.sign_access_token({"iss": ISSUER, "sub": "pm", "aud": self.url,
+                                                       "scope": "pm.read", "iat": now, "exp": now + 600}),
+            "no read scope": self.hub.token(self.url, scope="pm.write"),
+        }
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+        for label, token in bad.items():
+            with self.subTest(label):
+                response = httpx2.post(self.url, json=init, headers={
+                    "Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"})
+                self.assertIn(response.status_code, (401, 403))
+                self.assertIn("resource_metadata", response.headers.get("www-authenticate", ""))
+
+    def test_protected_resource_metadata_names_the_hub(self):
+        response = httpx2.get(f"{self.base}/.well-known/oauth-protected-resource/mcp")
+        self.assertEqual(200, response.status_code)
+        data = response.json()
+        self.assertEqual(self.url, data["resource"])
+        self.assertEqual([ISSUER], [u.rstrip("/") for u in data["authorization_servers"]])
+
+
+class InstallTests(unittest.TestCase):
+    """挂到业务进程的 FastAPI 上：只加两条路由，其余路由照旧。"""
+
+    def setUp(self):
+        support.setup_world(self)
+        self.hub = Hub(self.tmp / "keys")
+        self.port = _free_port()
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+
+    def test_not_configured_adds_nothing(self):
+        app = FastAPI()
+        with patch.object(mcp_server.config, "MCP_PUBLIC_URL", ""):
+            self.assertIsNone(mcp_server.install(app))
+        self.assertFalse(any(getattr(r, "path", "") == "/mcp" for r in app.router.routes))
+
+    def test_installed_next_to_other_routes(self):
+        app = FastAPI(lifespan=lambda a: mcp_server.running(inner))
+
+        @app.get("/ping")
+        def ping():
+            return {"ok": True}
+
+        real = mcp_server.create_app
+        with patch.object(mcp_server.config, "MCP_PUBLIC_URL", self.url), \
+                patch.object(mcp_server.config, "MCP_OAUTH_ISSUER", ISSUER), \
+                patch.object(mcp_server, "create_app",
+                             lambda *a, **k: real(*a, **{**k, "keys": self.hub.keys})):
+            inner = mcp_server.install(app)
+        with serving(app, self.port) as base:
+            self.assertEqual({"ok": True}, httpx2.get(f"{base}/ping").json())
+            self.assertEqual(200, httpx2.get(f"{base}/.well-known/oauth-protected-resource/mcp").status_code)
+
+            async def go():
+                headers = {"Authorization": f"Bearer {self.hub.token(self.url)}"}
+                async with httpx2.AsyncClient(headers=headers, timeout=30) as http:
+                    async with Client(streamable_http_client(self.url, http_client=http)) as client:
+                        return await client.call_tool("todo_query", {})
+            result = anyio.run(go)
+        self.assertFalse(result.is_error, result.content[0].text)
+
+
+class HubResourceTests(unittest.TestCase):
+    """hub_resource：只认 Hub 签的 at+jwt，公钥缓存不被乱写的 kid 打穿。"""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        self.hub = Hub(self.tmp / "keys")
+        self.verifier = hub_resource.HubTokenVerifier(issuer=ISSUER, audience="https://pm.test/mcp", keys=self.hub.keys)
+
+    def test_accepts_hub_token(self):
+        found = self.verifier.verify(self.hub.token("https://pm.test/mcp", scope="pm.read"))
+        self.assertEqual(("pm", frozenset({"pm.read"}), "test-client"), (found.open_id, found.scopes, found.client_id))
+
+    def test_rejects_other_token_types_and_alg_none(self):
+        import base64
+        import jwt
+        key = self.hub.ring.signing_key()
+        now = int(time.time())
+        claims = {"iss": ISSUER, "sub": "pm", "aud": "https://pm.test/mcp", "scope": "pm.read", "iat": now, "exp": now + 60}
+        id_token = jwt.encode(claims, key.private_key, algorithm="ES256", headers={"kid": key.kid, "typ": "JWT"})
+
+        def part(value):
+            return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+        unsigned = f"{part({'alg': 'none', 'kid': key.kid, 'typ': 'at+jwt'})}.{part(claims)}."
+        for token in (id_token, unsigned, "not-a-token"):
+            with self.subTest(token=token[:20]), self.assertRaises(hub_resource.Rejected):
+                self.verifier.verify(token)
+
+    def test_unknown_kid_refetch_is_rate_limited(self):
+        calls = []
+        clock = [0.0]
+
+        def fetch(url, timeout):
+            calls.append(clock[0])
+            return json.dumps(self.hub.ring.jwks()).encode()
+        cache = hub_resource.JwksCache("u", fetch=fetch, clock=lambda: clock[0], lifespan=300, min_refresh=60)
+        verifier = hub_resource.HubTokenVerifier(issuer=ISSUER, audience="a", keys=cache)
+        verifier.verify(self.hub.token("a"))
+        self.hub.ring.rotate()                       # 新钥匙签的令牌：kid 不认识
+        clock[0] = 10
+        with self.assertRaises(hub_resource.Rejected):
+            verifier.verify(self.hub.token("a"))     # 60 秒内不重取
+        clock[0] = 70
+        verifier.verify(self.hub.token("a"))         # 过了 60 秒，重取后认得
+        self.assertEqual([0.0, 70], calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

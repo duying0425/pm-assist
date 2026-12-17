@@ -1,5 +1,19 @@
 # pm-assist 变更历史
 
+## v1.17.0 — MCP：外部 AI 经操作层使用 PM 助理
+
+尚未上线（2026-12-17 合入 main）。评估文档「建议顺序」第 5 步，说明见 `docs/架构/操作层.md` 第 8 节、`HUB_API.md`「受保护资源：PM 助理的 MCP」。
+
+- **工具从操作登记表生成**：`mcp_server.py` 把每个操作变成一个 MCP 工具（`todo_query`、`fact_update`、`handover_plan`、`memory_remember`……共 20 个），参数就是操作的 JSON Schema，调用走 `ops.call`，权限、项目范围、参数转换和审计与命令、对话、Web 完全一样。以后加操作不用改 MCP。
+- **鉴权用现有 Hub**：Hub 签发的访问令牌由新模块 `hub_resource.py` 用 Hub 公钥核对（签名、`typ`、`iss`、`aud`、`exp`），`sub`（飞书 open_id）对应已启用的账号。scope `pm.read` 只能查，加 `pm.write` 才列出、才能调写操作；删除类操作标 destructiveHint。
+- **调用者按私聊算**：台账视角、当前项目与私聊一致（新函数 `access.private_project`，私聊和 MCP 共用）；会话存档用本人和机器人的私聊，没私聊过就不列。写操作记 `op_log`，`via=mcp`。
+- **挂在业务进程上**：`/mcp` 和 `/.well-known/oauth-protected-resource/mcp` 两条路由，网关「其余转 business」已覆盖。`MCP_PUBLIC_URL` 不配置就不开放，现有行为不变。
+- **顺手修的**：`stakeholders.py` 去掉一个没用的导入；私聊定当前项目的逻辑从 `main._resolve_project` 移到 `access.private_project`，MCP 共用。
+- **操作多一个标记**：`@op(..., destructive=True)`，`fact.delete`、`conversation.delete`、`memory.forget` 已标。
+- **新依赖**：`mcp>=2.3,<3`（与 chatlogger 的 chatlog-mcp 同一大版本），带进 httpx2、jsonschema、sse-starlette、opentelemetry-api 等；离线构建镜像要把这些 wheel 放进发布目录。
+- **开放步骤**：`hub_config.json` 的 `oauth.resources` 加 `https://pm.tmhcorps.cn/mcp`（scope `pm.read`，要写就加 `pm.write`）；业务 `.env` 加 `MCP_PUBLIC_URL=https://pm.tmhcorps.cn/mcp`，建议 `MCP_JWKS_URL=http://hub:8002/hub/oauth/jwks`；重启 business。
+- **验证**：`curl https://pm.tmhcorps.cn/.well-known/oauth-protected-resource/mcp` 返回 Hub 地址；在 claude.ai 加自定义连接器 `https://pm.tmhcorps.cn/mcp`，飞书登录后问「我的 719 有哪些未完成待办」；用成员账号登录，看不到风险和决策；改一条待办后 Web 后台能看到，`op_log` 里 `via=mcp`。
+
 ## v1.16.0 — 记忆分三层：对话存档、个人记忆、项目背景并入档案
 
 尚未上线（2026-12-17 合入 main）。评估文档「建议顺序」第 4 步；设计见 `docs/项目自动化/记忆与会话存档.md`，实现与设计的出入在其第 12 节。

@@ -234,7 +234,7 @@ def fact_update(args, principal, conn):
 
 
 @op("fact.delete", "删除一条事项（不可撤回，只给管理员）。", {"id": {"type": "integer"}}, required=("id",),
-    mode="write", allow=lambda p: access.is_active_admin(p.user))
+    mode="write", allow=lambda p: access.is_active_admin(p.user), destructive=True)
 def fact_delete(args, principal, conn):
     record = item("fact", args["id"], principal)
     db.delete_fact(record["id"], conn=conn)
