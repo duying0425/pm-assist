@@ -17,6 +17,7 @@ import access
 import adoption
 import db
 import onboarding
+import ops
 import people
 import project_profile
 import projects
@@ -114,12 +115,6 @@ def _project_to_write(user: dict, name) -> str:
         detail = "请选择项目。" if exc.reason == "invalid_argument" else f"项目「{name}」不存在或已关闭。"
         raise HTTPException(status_code=400, detail=detail) from exc
     return name
-
-
-def _same_project(item: dict, data: dict):
-    """条目所属项目不在这里改（库里的更新函数也不收 project）；传来的项目和原来不同就明说，不悄悄忽略。"""
-    if "project" in data and str(data["project"] or "") != (item.get("project") or ""):
-        raise HTTPException(status_code=400, detail="条目所属的项目不能在后台改。")
 
 
 def _required(data: dict, key: str, label: str) -> str:
@@ -372,24 +367,26 @@ def api_create_project(data: dict, user: dict = Depends(active_admin)):
         return {"error": str(exc)}
 
 
-# ── Facts ────────────────────────────────────────────────────
-# PM 只看、只改自己负责的项目；新建时项目必填（不再默认写进已关闭的「默认」）。
+# ── Facts / Todos ────────────────────────────────────────────
+# 都走操作层（ops_ledger.py）：PM 只看、只改自己负责的项目；新建时项目必填（不再默认写进已关闭的「默认」）。
 
-_FACT_TYPES = tuple(db.TYPE_TO_DIMENSION)
-
-
-def _fact(user: dict, fact_id: int) -> dict:
-    fact = db.get_fact(fact_id)
-    if not fact or fact["type"] not in _FACT_TYPES:
-        raise HTTPException(status_code=404, detail=f"没有编号 #{fact_id} 的条目。")
-    if not _sees(user, fact["project"]):
-        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
-    return fact
+def _web(user: dict) -> ops.Principal:
+    return ops.Principal(user, "web")
 
 
-def _fact_type(data: dict):
-    if "type" in data and data["type"] not in _FACT_TYPES:
-        raise HTTPException(status_code=400, detail=f"类型只能是：{'、'.join(_FACT_TYPES)}。")
+def _op(name: str, args: dict, user: dict) -> dict:
+    try:
+        return ops.call(name, args, _web(user))
+    except ops.OpError as exc:
+        raise HTTPException(status_code=ops.HTTP_STATUS.get(exc.code, 400), detail=exc.message) from exc
+
+
+def _listed(name: str, user: dict, **query) -> list[dict]:
+    args = {k: v for k, v in query.items() if v}
+    args.update(status=query.get("status") or "all", sort="kind", limit=5000)
+    if not query.get("project"):
+        args["scope"] = "all"
+    return _op(name, args, user)["items"]
 
 
 @router.get("/api/facts")
@@ -399,57 +396,24 @@ def api_list_facts(
     project: str = Query(default=""),
     user: dict = Depends(staff_user),
 ):
-    if project and not _sees(user, project):
-        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
-    rows = db.list_facts(type_=fact_type or None, status=status or None, project=project or None)
-    allowed = visible_projects(user)
-    return [dict(r) for r in rows if allowed is None or r["project"] in allowed]
+    return _listed("fact.query", user, type=fact_type, status=status, project=project)
 
 
 @router.post("/api/facts")
 def api_create_fact(data: dict, user: dict = Depends(staff_user)):
-    project = _project_to_write(user, data.get("project"))
-    title = _required(data, "title", "标题")
-    _fact_type({"type": data.get("type")})
-    fid = db.add_fact(
-        data["type"], title, data.get("body", ""),
-        status=data.get("status", "active"),
-        priority=data.get("priority", ""),
-        owner=data.get("owner", ""),
-        due_date=data.get("due_date", ""),
-        project=project,
-        source="manual",
-    )
-    return {"id": fid}
+    return {"id": _op("fact.add", data, user)["id"]}
 
 
 @router.patch("/api/facts/{fact_id}")
 def api_update_fact(fact_id: int, data: dict, user: dict = Depends(staff_user)):
-    fact = _fact(user, fact_id)
-    _same_project(fact, data)
-    _fact_type(data)
-    if "title" in data:
-        _required(data, "title", "标题")
-    db.update_fact(fact_id, **data)
+    _op("fact.update", {**data, "id": fact_id}, user)
     return {"ok": True}
 
 
 @router.delete("/api/facts/{fact_id}")
 def api_archive_fact(fact_id: int, user: dict = Depends(staff_user)):
-    _fact(user, fact_id)
-    db.update_fact(fact_id, status="archived")
+    _op("fact.update", {"id": fact_id, "status": "archived"}, user)
     return {"ok": True}
-
-
-# ── Todos ─────────────────────────────────────────────────────
-
-def _todo(user: dict, todo_id: int) -> dict:
-    todo = db.get_todo(todo_id)
-    if not todo:
-        raise HTTPException(status_code=404, detail=f"没有待办 #T{todo_id}。")
-    if not _sees(user, todo["project"]):
-        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
-    return todo
 
 
 @router.get("/api/todos")
@@ -458,35 +422,17 @@ def api_list_todos(
     project: str = Query(default=""),
     user: dict = Depends(staff_user),
 ):
-    if project and not _sees(user, project):
-        raise HTTPException(status_code=403, detail=_NOT_YOURS + "。")
-    rows = db.list_todos(status=status or None, project=project or None)
-    allowed = visible_projects(user)
-    return [dict(r) for r in rows if allowed is None or r["project"] in allowed]
+    return _listed("todo.query", user, status=status, project=project)
 
 
 @router.post("/api/todos")
 def api_create_todo(data: dict, user: dict = Depends(staff_user)):
-    project = _project_to_write(user, data.get("project"))
-    tid = db.add_todo(
-        _required(data, "title", "标题"),
-        body=data.get("body", ""),
-        priority=data.get("priority", "medium"),
-        owner=data.get("owner", ""),
-        due_date=data.get("due_date", ""),
-        project=project,
-        source="manual",
-    )
-    return {"id": tid}
+    return {"id": _op("todo.add", {"priority": "medium", **data}, user)["id"]}
 
 
 @router.patch("/api/todos/{todo_id}")
 def api_update_todo(todo_id: int, data: dict, user: dict = Depends(staff_user)):
-    todo = _todo(user, todo_id)
-    _same_project(todo, data)
-    if "title" in data:
-        _required(data, "title", "标题")
-    db.update_todo(todo_id, **data)
+    _op("todo.update", {**data, "id": todo_id}, user)
     return {"ok": True}
 
 

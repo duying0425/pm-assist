@@ -45,8 +45,6 @@ _NOTE_PREFIX_TYPE = {
     "[人员]": "team",
     "[客户信息]": "client",
 }
-_RISK_STATUS_IN  = {"open": "active", "closed": "resolved", "resolved": "resolved"}
-_RISK_STATUS_OUT = {"active": "open", "resolved": "resolved", "archived": "archived"}
 
 ACTIONABLE_TYPES = {"risk", "issue", "blocker", "dependency", "milestone", "decision"}
 KNOWLEDGE_TYPES  = {"org", "process", "client", "knowledge", "team"}
@@ -288,6 +286,13 @@ def init_db(conn=None):
             );
             CREATE INDEX IF NOT EXISTS idx_agent_traces_turn ON agent_traces(turn_id);
             CREATE INDEX IF NOT EXISTS idx_agent_traces_created ON agent_traces(created_at);
+            CREATE TABLE IF NOT EXISTS op_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, via TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
+                args TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_op_log_project ON op_log(project, created_at);
             CREATE TABLE IF NOT EXISTS agent_continuations (
                 id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_type TEXT NOT NULL,
                 open_id TEXT NOT NULL, project TEXT, messages TEXT NOT NULL, context TEXT NOT NULL,
@@ -659,7 +664,7 @@ def _migrate_legacy(conn):
             )
     if has_risks:
         for r in conn.execute("SELECT * FROM risks").fetchall():
-            status = _RISK_STATUS_IN.get(r["status"], "active")
+            status = {"closed": "resolved", "resolved": "resolved"}.get(r["status"], "active")
             conn.execute(
                 "INSERT INTO facts(type,title,body,status,priority,owner,due_date,project,"
                 "source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -864,6 +869,20 @@ def add_agent_trace(**fields):
         conn.execute(f"INSERT INTO agent_traces({','.join(columns)}) VALUES({','.join('?' * len(columns))})", values)
 
 
+def add_op_log(*, op: str, via: str, actor: str, project: str, target: str, args: str, conn=None):
+    """操作层（ops.py）每次写入的记录：谁、从哪个入口、对哪一条做了什么。"""
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        conn.execute("INSERT INTO op_log(op, via, actor, project, target, args) VALUES(?,?,?,?,?,?)",
+                     (op, via, actor, project or "", target or "", args or ""))
+
+
+def list_op_log(project: str | None = None, limit: int = 100) -> list[dict]:
+    with closing(get_conn()) as conn:
+        where, params = ("WHERE project=?", [project]) if project else ("", [])
+        return [dict(r) for r in conn.execute(f"SELECT * FROM op_log {where} ORDER BY id DESC LIMIT ?",
+                                              (*params, limit)).fetchall()]
+
+
 def get_agent_traces(turn_id: str) -> list[dict]:
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(
@@ -971,8 +990,8 @@ def append_to_fact(fact_id: int, addition: str):
         )
 
 
-def delete_fact(fact_id: int):
-    with get_conn() as conn:
+def delete_fact(fact_id: int, *, conn=None):
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
         conn.execute("DELETE FROM facts WHERE id=?", (fact_id,))
 
 
@@ -1337,6 +1356,7 @@ def get_todos_for_context(project: str | None = None,
 _TODO_SORTS = {
     "priority": "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, "
                 "CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id",
+    "kind": "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, id",
     "due": "CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id",
     "updated": "updated_at DESC, id DESC",
     "created": "created_at DESC, id DESC",
@@ -1346,6 +1366,7 @@ _FACT_SORTS = {
     "due": "CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id",
     "updated": "updated_at DESC, id DESC",
     "created": "created_at DESC, id DESC",
+    "kind": "dimension, type, id",
 }
 
 
@@ -1356,7 +1377,11 @@ def _day_after(day: str) -> str:
 
 def _ledger_filters(project, ids, status, owner, keyword, due_from, due_to, updated_from, updated_to):
     clauses, params = [], []
-    if project:
+    if isinstance(project, (list, tuple, set)):
+        names = sorted(project)
+        clauses.append(f"project IN ({','.join('?' * len(names))})" if names else "0")
+        params.extend(names)
+    elif project:
         clauses.append("project=?")
         params.append(project)
     if ids:
@@ -1430,7 +1455,7 @@ def query_facts(project: str | None = None, *, ids: list[int] | None = None, typ
     if dimensions:
         clauses.append(f"dimension IN ({','.join('?' * len(dimensions))})")
         params.extend(dimensions)
-    where = "WHERE " + " AND ".join(clauses)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with closing(get_conn()) as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM facts {where}", params).fetchone()[0]
         rows = [dict(r) for r in conn.execute(
@@ -1672,39 +1697,11 @@ def review_rows(project: str, *, todo_limit: int | None = None) -> tuple[list[di
 
 # ── 旧版兼容：knowledge_blocks 接口 ───────────────────────
 
-def add_block(category: str, title: str, content: str) -> int:
+def category_type(category: str, content: str) -> str:
+    """旧 /admin add 的类别换成事项类型：note 按正文前缀（[风险] 等）判断。"""
     if category == "note":
-        fact_type = "knowledge"
-        for prefix, t in _NOTE_PREFIX_TYPE.items():
-            if content.startswith(prefix):
-                fact_type = t
-                break
-        source = "ai"
-    else:
-        fact_type = _CATEGORY_TYPE_MAP.get(category, "knowledge")
-        source = "manual"
-    return add_fact(fact_type, title, content, source=source)
-
-
-def list_blocks() -> list:
-    with get_conn() as conn:
-        return conn.execute(
-            "SELECT id, type AS category, title,"
-            " CASE WHEN status='active' THEN 1 ELSE 0 END AS enabled,"
-            " updated_at FROM facts ORDER BY dimension, type, id"
-        ).fetchall()
-
-
-def update_block(block_id: int, content: str):
-    update_fact(block_id, body=content)
-
-
-def toggle_block(block_id: int, enabled: bool):
-    update_fact(block_id, status="active" if enabled else "archived")
-
-
-def delete_block(block_id: int):
-    delete_fact(block_id)
+        return next((t for prefix, t in _NOTE_PREFIX_TYPE.items() if content.startswith(prefix)), "knowledge")
+    return _CATEGORY_TYPE_MAP.get(category, "knowledge")
 
 
 def count_notes() -> int:
@@ -1715,49 +1712,6 @@ def count_notes() -> int:
 
 
 # ── 旧版兼容：risks 接口 ───────────────────────────────────
-
-def add_risk(type_: str, title: str, description: str,
-             owner: str = "", priority: str = "medium",
-             due_date: str = "", project: str = "默认") -> int:
-    return add_fact(type_, title, description,
-                    priority=priority, owner=owner, due_date=due_date,
-                    project=project, source="manual")
-
-
-def list_risks(status: str | None = None, project: str | None = None) -> list:
-    db_status = _RISK_STATUS_IN.get(status, status) if status else None
-    with get_conn() as conn:
-        base = (
-            "SELECT id, type, title, body AS description, owner, priority,"
-            " status, due_date, project, created_at, updated_at"
-            " FROM facts WHERE dimension='risk'"
-        )
-        clauses, params = [], []
-        if project is not None:
-            clauses.append("project=?")
-            params.append(project)
-        if db_status:
-            clauses.append("status=?")
-            params.append(db_status)
-        where = (" AND " + " AND ".join(clauses)) if clauses else ""
-        order = " ORDER BY id" if db_status else " ORDER BY status, id"
-        rows = conn.execute(base + where + order, params).fetchall()
-    result = []
-    for r in rows:
-        d = dict(r)
-        d["status"] = _RISK_STATUS_OUT.get(d["status"], d["status"])
-        result.append(d)
-    return result
-
-
-def update_risk(risk_id: int, **kwargs):
-    if "status" in kwargs:
-        kwargs["status"] = _RISK_STATUS_IN.get(kwargs["status"], kwargs["status"])
-    if "description" in kwargs:
-        kwargs["body"] = kwargs.pop("description")
-    allowed = {"status", "owner", "priority", "due_date", "body", "title"}
-    update_fact(risk_id, **{k: v for k, v in kwargs.items() if k in allowed})
-
 
 # ── 待确认笔记 ────────────────────────────────────────────
 

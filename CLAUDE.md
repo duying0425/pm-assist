@@ -55,7 +55,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 入口：`main._agent_turn` → `ai_client.converse` → `agent.respond` → `agent.run_loop`。私聊、群聊、澄清卡回调、定时任务都走这里；后台任务和子代理走 `agent.run_task`（只读工具、独立上下文）。
 - 身份：模型循环里管理员按 PM 取数，唯一转换点是 `agent.Ctx.__post_init__` 调用 `access.agent_identity`。对话、续跑、定时任务和子代理用本人绑定项目；管理员用 `/workspace task|compare` 命令发起的后台任务用任务项目（`Ctx.scope_project`）。工具内重读用户走 `agent_tools._current_user`，历史回放 `agent.history_messages` 同样先转换。命令、卡片、Web 后台、收件分拣和洗盘/早报仍按真实角色，`access.py` 中的管理员分支服务这些入口。
 - 未绑定项目：非管理员（以及模型循环里未绑定的管理员）解析为 `access.UNBOUND_PROJECT`（「默认」，2026-12-02 起是已关闭、不存数据的保留项目）。不能用空值代替，台账查询把空项目当作全部项目。`agent_tools.resolve_project` 对它返回 `not_bound`，系统提示写明未绑定；项目命令（`/schedule /risk /review /status /note /todo`）和项目类菜单回复先 `/start` 绑定；公司组织结构仍可用 `query_people` 查。「默认」不能 `/join`、不能重新开启、不参与分拣。
-- `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`）、台账工具（`query_todos`、`query_facts`）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
+- `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`）、台账工具（`query_todos`、`query_facts`，经操作层查询，带 `scope` 参数：默认当前项目并告诉模型还有哪些项目没查，`all` 查全部有权限的项目）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
 - 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。
 - 系统提示注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）。PM 和管理员私聊还会注入本人可见的近期会议概况（`meetings.overview`）。人员详情由 `query_people` 按需查。`agent_context=full` 可恢复整份台账注入。
 - 历史：`conversations` 的 `project`、`uses_files`、`trace` 列；`agent.history_messages` 按当前权限过滤并附工具轨迹；`conversation_summaries` 保存窗口外对话的摘要。回放时用户消息带北京时间的发送时间。
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.13.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.14.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -120,6 +120,8 @@ pm-assist/
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
+├── ops.py           # 操作层框架：@op 声明、Principal（调用人与入口）、查询范围、写入项目判断、op_log 审计（docs/架构/操作层.md）
+├── ops_ledger.py    # 台账操作：todo.query/show/add/update、fact.query/show/add/update/delete，命令、对话、Web、卡片共用
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
 ├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
@@ -293,6 +295,8 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 **agent_traces**：`turn_id / chat_id / open_id / project / depth / round / tool / call_id / args / status / result_chars / duration_ms / prompt_tokens`，每次工具调用一行，每轮对话一行 `tool='__turn__'` 汇总；不含正文，默认保留 30 天。
 
 **agent_continuations**：`id / chat_id / chat_type / open_id / project / messages(JSON) / context(JSON) / attempt / status(pending|running|done|expired|declined) / created_at(UTC)`。暂存供模型续跑的消息和工具结果及来源、计划、权限范围。提问人可在 30 分钟内认领，条件更新保证只认领一次。处理、主动结束和失效时清空快照，每天备份前删除超过 30 分钟的记录。`/clear` 同时使该会话的待处理快照失效。
+
+**op_log**：`id / op / via(command|agent|web|card) / actor / project / target / args / created_at`，操作层每次写入一行（v1.14.0），只增不删。
 
 **agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
 
@@ -631,6 +635,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /admin org title 人员 职务|-       # 写 attributes.role
 /admin org alias 姓名 [别名1,别名2]  # 省略别名即清空
 ```
+
+旧写法 `/admin list|add|update|disable|enable|delete` 保留为 `/admin fact` 的别名（disable = 归档，enable = 恢复），都经操作层。
 
 **命令解析约定**：`fact add`、`fact update`、`assumption add`、`risk add` 等长文本参数由各子命令 handler 自行拼接，不受顶层 `split(None, 4)` 截断影响；带 `|` 时左侧为标题/名称，右侧为正文/描述。
 

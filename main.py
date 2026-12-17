@@ -29,6 +29,7 @@ import handover
 import intake
 import ledger
 import onboarding
+import ops
 import people
 import project_profile
 import projects
@@ -592,6 +593,28 @@ def _card_refusal(action: str, chat_id: str, actor_open_id: str) -> dict | None:
     return {"toast": {"type": "error", "content": refusal}} if refusal else None
 
 
+_DETAIL_VIEWS = {  # action -> (操作, 参数里的 kind, 卡片, 名称, 编号前缀)
+    "view_risk_detail": ("fact.show", "risk", lambda r: feishu.build_risk_show_card(r["item"], r["todos"]), "", "#"),
+    "view_milestone_detail": ("fact.show", "milestone",
+                              lambda r: feishu.build_milestone_show_card(r["item"], r["todos"]), "里程碑 ", "#"),
+    "view_fact_detail": ("fact.show", "", lambda r: feishu.build_fact_show_card(r["item"]), "", "#"),
+    "view_todo_detail": ("todo.show", "",
+                         lambda r: feishu.build_todo_show_card(r["item"], r["source_fact"], r["plan"]), "", "#T"),
+}
+
+
+def _detail_view(action: str, value: dict) -> dict:
+    name, kind, build, label, prefix = _DETAIL_VIEWS[action]
+    try:
+        found = ops.call(name, {"id": value.get("id", 0), **({"kind": kind} if kind else {})},
+                         ops.Principal({}, "card"))
+    except ops.OpError as exc:
+        return {"toast": {"type": "error", "content": exc.message},
+                "card": {"type": "raw", "data": feishu.build_md_card(exc.message)}}
+    return {"toast": {"type": "info", "content": f"已加载{label}{prefix}{found['item']['id']} 详情"},
+            "card": {"type": "raw", "data": build(found)}}
+
+
 async def _handle_card_callback(body: dict) -> dict:
     value = body.get("action", {}).get("value", {})
     action = value.get("action")
@@ -802,51 +825,9 @@ async def _handle_card_trigger(event: dict) -> dict:
                 "card": {"type": "raw", "data": feishu.build_md_card("⏳ 正在整合信息，稍候...")},
             }
 
-        # ── 风险/待办详情查看 ──
-        if action == "view_risk_detail":
-            rid = int(value.get("id", 0))
-            fact = db.get_fact(rid)
-            if not fact or fact.get("dimension") != "risk":
-                return {"toast": {"type": "error", "content": "找不到该条目"},
-                        "card": {"type": "raw", "data": feishu.build_md_card("找不到该条目")}}
-            open_todos = db.list_todos(status="open", source_fact_id=rid)
-            detail = feishu.build_risk_show_card(dict(fact), [dict(t) for t in open_todos])
-            return {"toast": {"type": "info", "content": f"已加载 #{rid} 详情"},
-                    "card": {"type": "raw", "data": detail}}
-
-        if action == "view_todo_detail":
-            tid = int(value.get("id", 0))
-            todo = db.get_todo(tid)
-            if not todo:
-                return {"toast": {"type": "error", "content": "找不到该待办"},
-                        "card": {"type": "raw", "data": feishu.build_md_card("找不到该待办")}}
-            todo = dict(todo)
-            src = db.get_fact(todo["source_fact_id"]) if todo.get("source_fact_id") else None
-            plan = db.get_fact(todo["plan_id"]) if todo.get("plan_id") else None
-            detail = feishu.build_todo_show_card(todo, dict(src) if src else None, dict(plan) if plan else None)
-            return {"toast": {"type": "info", "content": f"已加载 #T{tid} 详情"},
-                    "card": {"type": "raw", "data": detail}}
-
-        if action == "view_fact_detail":
-            fid = int(value.get("id", 0))
-            fact = db.get_fact(fid)
-            if not fact:
-                return {"toast": {"type": "error", "content": "找不到该条目"},
-                        "card": {"type": "raw", "data": feishu.build_md_card("找不到该条目")}}
-            detail = feishu.build_fact_show_card(dict(fact))
-            return {"toast": {"type": "info", "content": f"已加载 #{fid} 详情"},
-                    "card": {"type": "raw", "data": detail}}
-
-        if action == "view_milestone_detail":
-            mid = int(value.get("id", 0))
-            fact = db.get_fact(mid)
-            if not fact or fact.get("type") != "milestone":
-                return {"toast": {"type": "error", "content": "找不到该里程碑"},
-                        "card": {"type": "raw", "data": feishu.build_md_card("找不到该里程碑")}}
-            open_todos = db.list_todos(status="open", plan_id=mid)
-            detail = feishu.build_milestone_show_card(dict(fact), [dict(t) for t in open_todos])
-            return {"toast": {"type": "info", "content": f"已加载里程碑 #{mid} 详情"},
-                    "card": {"type": "raw", "data": detail}}
+        # ── 列表卡片上的「详情」按钮：给收到卡片的人看（ops.Principal.viewer）──
+        if action in _DETAIL_VIEWS:
+            return _detail_view(action, value)
 
         return feishu.card_skipped_response()
     except Exception:
@@ -919,16 +900,16 @@ async def _handle_bot_menu(event: dict):
             query_project = project
             if event_key == "view_schedule":
                 # member/pm/super_admin 均可查看里程碑；super_admin 无绑定时 query_project=None 查全量
-                await send(_handle_schedule([], project=query_project))
+                await send(_handle_schedule([], _command_principal(user, query_project)))
             else:
                 # view_todos / view_risks：仅 pm 和 super_admin
                 if user_role not in ("pm", "super_admin"):
                     await send("此功能仅限项目经理PM和管理员使用。")
                     return
                 if event_key == "view_todos":
-                    await send(_handle_todo("/todo list", project=query_project))
+                    await send(_handle_todo("/todo list", _command_principal(user, query_project)))
                 else:
-                    await send(_handle_admin_risk(["list", "open"], project=query_project))
+                    await send(_handle_admin_risk(["list", "open"], _command_principal(user, query_project)))
             return
 
         # PM + 管理员：查看早报
@@ -1734,86 +1715,73 @@ async def _clarify_and_respond(chat_id: str, sender_oid: str, user: dict,
 # ── Todo 命令（PM / 管理员）─────────────────────────────────
 
 
-def _handle_todo(text: str, project: str | None = "默认") -> str:
-    import re
+def _command_principal(user: dict | None, project: str | None, chat_type: str = "p2p",
+                       chat_id: str = "") -> ops.Principal:
+    """命令和菜单的调用者：项目是本次的当前项目（群绑定或本人当前项目；未绑定的管理员为 None，即全部项目）。"""
+    return ops.Principal(user or {}, "command", chat_type, project, chat_id)
+
+
+def _inv_principal(inv: commands.Invocation) -> ops.Principal:
+    return _command_principal(inv.user, inv.project, inv.chat_type, inv.chat_id)
+
+
+def _refused(exc: ops.OpError) -> str:
+    return exc.message + (f"（{exc.hint}）" if exc.hint else "")
+
+
+def _handle_todo(text: str, principal: ops.Principal) -> str | dict:
     rest = text[len("/todo"):].strip()
     if not rest or rest.lower() == "help":
         return _TODO_HELP
-
     parts = rest.split()
     sub = parts[0].lower()
+    try:
+        if sub == "list":
+            kind = parts[1].lower() if len(parts) > 1 else ""
+            args = {"status": "all" if kind == "all" else "open", "sort": "kind", "limit": 500}
+            if kind in ("risk", "plan") and len(parts) > 2:
+                if not parts[2].isdigit():
+                    return "ID 必须是数字"
+                args.update(status="all", **{"source_fact_id" if kind == "risk" else "plan_id": int(parts[2])})
+            return feishu.build_todo_list_card(ops.call("todo.query", args, principal)["items"])
 
-    if sub == "list":
-        filter_type = parts[1].lower() if len(parts) > 1 else ""
-        if filter_type == "all":
-            rows = db.list_todos(status=None, project=project)
-        elif filter_type in ("risk", "plan") and len(parts) > 2:
-            try:
-                bind_id = int(parts[2])
-            except ValueError:
+        # done/cancel 后面不是编号时按新建待办处理（如「/todo done 清单整理」）
+        if len(parts) >= 2 and (sub in ("show", "update") or (sub in ("done", "cancel") and parts[1].isdigit())):
+            if not parts[1].isdigit():
                 return "ID 必须是数字"
-            if filter_type == "risk":
-                rows = db.list_todos(status=None, source_fact_id=bind_id, project=project)
-            else:
-                rows = db.list_todos(status=None, plan_id=bind_id, project=project)
-        else:
-            rows = db.list_todos(status="open", project=project)
-        return feishu.build_todo_list_card([dict(r) for r in rows])
+            tid = int(parts[1])
+            if sub == "show":
+                found = ops.call("todo.show", {"id": tid}, principal)
+                return feishu.build_todo_show_card(found["item"], found["source_fact"], found["plan"])
+            if sub in ("done", "cancel"):
+                status = "done" if sub == "done" else "cancelled"
+                title = ops.call("todo.update", {"id": tid, "status": status}, principal)["item"]["title"]
+                return f"✅ #T{tid} 已完成：{title}" if sub == "done" else f"↩ #T{tid} 已取消：{title}"
+            if len(parts) < 3:
+                return _TODO_HELP
+            field = parts[2].lower()
+            if field not in ("title", "body", "priority", "owner", "due_date"):
+                return "可更新字段：title|body|priority|owner|due_date"
+            value = " ".join(parts[3:])
+            if not value:
+                return "请提供要更新的值"
+            saved = ops.call("todo.update", {"id": tid, field: value}, principal)["item"]
+            return f"✓ 已更新 #T{tid}.{field} = {saved[field]}"
 
-    # done/cancel 后面不是编号时按新建待办处理（如「/todo done 清单整理」），与原行为一致
-    if len(parts) >= 2 and (sub in ("show", "update") or (sub in ("done", "cancel") and parts[1].isdigit())):
-        if not parts[1].isdigit():
-            return "ID 必须是数字"
-        tid = int(parts[1])
-        todo = ledger.scoped("todo", tid, project)
-        if not todo:
-            return f"找不到待办 #T{tid}"
-        if sub in ("done", "cancel"):
-            status = "done" if sub == "done" else "cancelled"
-            db.update_todo(tid, status=status)
-            return f"✅ #T{tid} 已完成：{todo['title']}" if sub == "done" else f"↩ #T{tid} 已取消：{todo['title']}"
-        if sub == "show":
-            source_fact = ledger.scoped("fact", todo["source_fact_id"], project) if todo.get("source_fact_id") else None
-            plan_fact = ledger.scoped("fact", todo["plan_id"], project) if todo.get("plan_id") else None
-            return feishu.build_todo_show_card(todo, source_fact, plan_fact)
-        if len(parts) < 3:
-            return _TODO_HELP
-        field = parts[2].lower()
-        allowed_fields = {"title", "body", "priority", "owner", "due_date"}
-        if field not in allowed_fields:
-            return "可更新字段：title|body|priority|owner|due_date"
-        value = " ".join(parts[3:]) if len(parts) > 3 else ""
-        if not value:
-            return "请提供要更新的值"
-        if field == "priority" and value not in ("high", "medium", "low"):
-            return "priority 只能是 high|medium|low"
-        db.update_todo(tid, **{field: value})
-        return f"✓ 已更新 #T{tid}.{field} = {value}"
-
-    # 新建待办：支持末尾 "risk N" 或 "plan N" 绑定
-    content = rest
-    source_fact_id = None
-    plan_id = None
-    m = re.search(r'\s+(risk|plan)\s+(\d+)\s*$', content, re.IGNORECASE)
-    if m:
-        btype = m.group(1).lower()
-        bid   = int(m.group(2))
-        content = content[:m.start()].strip()
-        if not ledger.scoped("fact", bid, project):
-            return f"找不到{'风险' if btype == 'risk' else '里程碑'} #{bid}"
-        if btype == "risk":
-            source_fact_id = bid
-        else:
-            plan_id = bid
-
-    if not content:
-        return "请输入待办内容"
-
-    tid = db.add_todo(content, source_fact_id=source_fact_id, plan_id=plan_id, project=project)
-    suffix = (f"（关联 risk#{source_fact_id}）" if source_fact_id
-              else f"（挂载到 milestone#{plan_id}）" if plan_id
-              else "")
-    return f"✓ 已新增待办 #T{tid}：{content}{suffix}"
+        # 新建待办：末尾可带 "risk N"（来源事项）或 "plan N"（里程碑）
+        content, link = rest, {}
+        found = re.search(r"\s+(risk|plan)\s+(\d+)\s*$", content, re.IGNORECASE)
+        if found:
+            content = content[:found.start()].strip()
+            link = {"source_fact_id" if found.group(1).lower() == "risk" else "plan_id": int(found.group(2))}
+        if not content:
+            return "请输入待办内容"
+        made = ops.call("todo.add", {"title": content, **link}, principal)
+        suffix = (f"（关联 risk#{link['source_fact_id']}）" if "source_fact_id" in link
+                  else f"（挂载到 milestone#{link['plan_id']}）" if link else "")
+        return f"✓ 已新增待办 {made['ref']}：{content}{suffix}"
+    except ops.OpError as exc:
+        return _refused(exc)
 
 
 # ── 管理员 async 命令（需要 AI 调用）────────────────────────
@@ -2032,57 +2000,14 @@ def _handle_admin(text: str, sender_open_id: str = "",
     cmd = parts[1].lower() if len(parts) > 1 else ""
     admin_args = text.split()[2:] if len(parts) > 2 else []
 
-    if cmd == "list":
-        blocks = db.list_blocks()
-        if not blocks:
-            return "暂无条目"
-        lines = [
-            f"#{b['id']} [{b['category']}] {b['title']}"
-            f" {'✓' if b['enabled'] else '✗'} ({b['updated_at'][:10]})"
-            for b in blocks
-        ]
-        return "\n".join(lines)
-
-    if cmd == "add" and len(parts) >= 5:
-        _, _, category, title, content = text.split(None, 4)
-        bid = db.add_block(category, title, content)
-        return f"✓ 已添加 ID:{bid}"
-
-    if cmd == "update" and len(parts) >= 4:
-        try:
-            bid = int(parts[2])
-        except ValueError:
-            return "ID 必须是数字"
-        content = parts[3] if len(parts) > 3 else ""
-        db.update_block(bid, content)
-        return f"✓ 已更新 ID:{bid}"
-
-    if cmd == "disable" and len(parts) >= 3:
-        try:
-            bid = int(parts[2])
-        except ValueError:
-            return "ID 必须是数字"
-        db.toggle_block(bid, False)
-        return f"✓ 已禁用 ID:{bid}"
-
-    if cmd == "enable" and len(parts) >= 3:
-        try:
-            bid = int(parts[2])
-        except ValueError:
-            return "ID 必须是数字"
-        db.toggle_block(bid, True)
-        return f"✓ 已启用 ID:{bid}"
-
-    if cmd == "delete" and len(parts) >= 3:
-        try:
-            bid = int(parts[2])
-        except ValueError:
-            return "ID 必须是数字"
-        db.delete_block(bid)
-        return f"✓ 已删除 ID:{bid}"
+    principal = _command_principal(db.get_user(sender_open_id) if sender_open_id else None, project,
+                                   chat_id=chat_id)
+    if (cmd == "list" or cmd == "add" and len(parts) >= 5
+            or cmd in ("update", "disable", "enable", "delete") and len(parts) >= 3 + (cmd == "update")):
+        return _handle_admin_block(cmd, parts, text, principal)
 
     if cmd == "fact":
-        return _handle_admin_fact(admin_args, project=project)
+        return _handle_admin_fact(admin_args, principal)
 
     if cmd == "assumption":
         return _handle_admin_assumption(admin_args)
@@ -2145,170 +2070,153 @@ def _handle_admin_trace(args: list[str]) -> str:
     return "\n\n".join(blocks)
 
 
-def _handle_schedule(args: list[str], project: str | None = "默认") -> str | dict:
+def _handle_schedule(args: list[str], principal: ops.Principal) -> str | dict:
     sub = args[0].lower() if args else "list"
-
-    if sub == "list":
-        filter_all = len(args) > 1 and args[1].lower() == "all"
-        rows = db.list_facts(type_="milestone",
-                             status=None if filter_all else "active",
-                             project=project)
-        return feishu.build_milestone_list_card([dict(r) for r in rows])
-
-    if sub == "show" and len(args) >= 2:
-        try:
-            fid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        fact = ledger.scoped("fact", fid, project)
-        if not fact or fact.get("type") != "milestone":
-            return f"找不到里程碑 #{fid}"
-        open_todos = db.list_todos(status="open", plan_id=fid, project=project)
-        return feishu.build_milestone_show_card(fact, [dict(t) for t in open_todos])
-
+    try:
+        if sub == "list":
+            status = "all" if len(args) > 1 and args[1].lower() == "all" else "active"
+            found = ops.call("fact.query", {"type": "milestone", "status": status, "sort": "kind", "limit": 500},
+                             principal)
+            return feishu.build_milestone_list_card(found["items"])
+        if sub == "show" and len(args) >= 2:
+            if not args[1].isdigit():
+                return "ID 必须是数字"
+            found = ops.call("fact.show", {"id": int(args[1]), "kind": "milestone"}, principal)
+            return feishu.build_milestone_show_card(found["item"], found["todos"])
+    except ops.OpError as exc:
+        return _refused(exc)
     return _SCHEDULE_HELP
 
 
-def _handle_admin_risk(args: list[str], project: str = "默认") -> str:
+_RISK_STATUS = {"open": "active", "closed": "resolved", "resolved": "resolved", "archived": "archived", "all": "all"}
+
+
+def _handle_admin_risk(args: list[str], principal: ops.Principal) -> str | dict:
     sub = args[0].lower() if args else ""
+    try:
+        if sub == "list":
+            asked = args[1] if len(args) > 1 else "open"
+            found = ops.call("fact.query", {"dimension": "risk", "status": _RISK_STATUS.get(asked, asked),
+                                            "sort": "kind", "limit": 500}, principal)
+            return feishu.build_risk_list_card(found["items"], asked)
 
-    if sub == "list":
-        filter_status = args[1] if len(args) > 1 else "open"
-        rows = db.list_risks(status=None if filter_status == "all" else filter_status,
-                             project=project)
-        return feishu.build_risk_list_card([dict(r) for r in rows], filter_status)
-
-    if sub in ("show", "close", "reopen", "owner") and len(args) >= 2:
-        try:
+        if sub in ("show", "close", "reopen", "owner") and len(args) >= 2:
+            if not args[1].isdigit():
+                return "ID 必须是数字"
             rid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        fact = ledger.scoped("fact", rid, project)
-        if not fact or fact.get("dimension") != "risk":
-            return f"找不到风险 #{rid}"
-        if sub == "show":
-            open_todos = db.list_todos(status="open", source_fact_id=rid, project=project)
-            return feishu.build_risk_show_card(fact, [dict(t) for t in open_todos])
-        if sub == "close":
-            db.update_risk(rid, status="closed")
-            return f"✓ 已关闭 #{rid}"
-        if sub == "reopen":
-            db.update_risk(rid, status="open")
-            return f"✓ 已重新打开 #{rid}"
-        if len(args) < 3:
-            return _RISK_HELP
-        owner = " ".join(args[2:])
-        db.update_risk(rid, owner=owner)
-        return f"✓ 已设置 #{rid} 负责人为 {owner}"
+            if sub == "show":
+                found = ops.call("fact.show", {"id": rid, "kind": "risk"}, principal)
+                return feishu.build_risk_show_card(found["item"], found["todos"])
+            if sub == "owner" and len(args) < 3:
+                return _RISK_HELP
+            change = {"close": {"status": "resolved"}, "reopen": {"status": "active"},
+                      "owner": {"owner": " ".join(args[2:])}}[sub]
+            ops.call("fact.update", {"id": rid, "kind": "risk", **change}, principal)
+            return {"close": f"✓ 已关闭 #{rid}", "reopen": f"✓ 已重新打开 #{rid}",
+                    "owner": f"✓ 已设置 #{rid} 负责人为 {change.get('owner')}"}[sub]
 
-    if sub == "add" and len(args) >= 4:
-        # /risk add [type] [priority] [title] | [description]
-        type_ = args[1] if args[1] in ("risk", "issue", "blocker", "dependency") else "risk"
-        priority = args[2] if args[2] in ("high", "medium", "low") else "medium"
-        rest = " ".join(args[3:])
-        if "|" in rest:
-            title, desc = rest.split("|", 1)
-            title, desc = title.strip(), desc.strip()
-        else:
-            title, desc = rest.strip(), rest.strip()
-        rid = db.add_risk(type_, title, desc, priority=priority, project=project)
-        return f"✓ 已新增 #{rid} [{type_}·{priority}] {title}（{project}）"
-
+        if sub == "add" and len(args) >= 4:
+            # /risk add [type] [priority] [title] | [description]
+            type_ = args[1] if args[1] in ("risk", "issue", "blocker", "dependency") else "risk"
+            priority = args[2] if args[2] in ledger.PRIORITIES else "medium"
+            title, _, desc = " ".join(args[3:]).partition("|")
+            title = title.strip()
+            made = ops.call("fact.add", {"type": type_, "priority": priority, "title": title,
+                                         "body": desc.strip() or title}, principal)
+            return f"✓ 已新增 {made['ref']} [{type_}·{priority}] {title}（{made['project']}）"
+    except ops.OpError as exc:
+        return _refused(exc)
     return _RISK_HELP
 
 
-def _handle_admin_fact(args: list[str], project: str = "默认") -> str:
+_FACT_STATUS_WORDS = {"open": "active", "closed": "resolved"}
+
+
+def _handle_admin_fact(args: list[str], principal: ops.Principal) -> str:
+    """/admin fact：管理员看、改全部项目的事项；新增写进管理员的当前项目。"""
     sub = args[0].lower() if args else ""
+    every = ops.Principal(principal.user, principal.via, "p2p", None, principal.chat_id)  # 不限项目
+    try:
+        if sub == "list":
+            query = {"status": "all", "sort": "kind", "limit": 500, "scope": "all"}
+            if len(args) > 1 and args[1] != "all":
+                query.update(type=args[1], status=_FACT_STATUS_WORDS.get(args[2], args[2]) if len(args) > 2 else "active")
+            elif len(args) == 1:
+                query["status"] = "active"
+            rows = ops.call("fact.query", query, every)["items"]
+            if not rows:
+                return "无匹配条目"
+            multi_project = len({r["project"] for r in rows if r["project"]}) > 1
+            lines = []
+            for r in rows:
+                label = _TYPE_LABELS.get(r["type"], r["type"])
+                status = _STATUS_LABELS.get(r["status"], r["status"])
+                prio = f"·{_PRIO_LABELS[r['priority']]}" if r["priority"] in _PRIO_LABELS else ""
+                owner = f"（{r['owner']}）" if r["owner"] else ""
+                tag = f"[{r['project']}]" if multi_project and r["project"] else ""
+                lines.append(f"#{r['id']} {tag}[{label}{prio}·{status}] {r['title']}{owner} [{r['updated_at'][:10]}]")
+            return "\n".join(lines)
 
-    if sub == "list":
-        type_filter = args[1] if len(args) > 1 and args[1] != "all" else None
-        status_filter = args[2] if len(args) > 2 else "active"
-        if len(args) > 1 and args[1] == "all":
-            status_filter = None
-        # admin list 默认显示所有项目，加 project 参数时过滤
-        rows = db.list_facts(type_=type_filter, status=status_filter)
-        if not rows:
-            return "无匹配条目"
-        # 判断是否存在多个项目的数据
-        projects_in_data = {r["project"] for r in rows if r["project"]}
-        multi_project = len(projects_in_data) > 1
-        lines = []
-        for r in rows:
-            label = _TYPE_LABELS.get(r["type"], r["type"])
-            status = _STATUS_LABELS.get(r["status"], r["status"])
-            prio = f"·{_PRIO_LABELS[r['priority']]}" if r["priority"] in _PRIO_LABELS else ""
-            owner = f"（{r['owner']}）" if r["owner"] else ""
-            date = r["updated_at"][:10]
-            proj_tag = f"[{r['project']}]" if multi_project and r["project"] else ""
-            lines.append(f"#{r['id']} {proj_tag}[{label}{prio}·{status}] {r['title']}{owner} [{date}]")
-        return "\n".join(lines)
-
-    if sub == "show" and len(args) >= 2:
-        try:
+        if sub in ("show", "update", "archive", "delete") and len(args) >= 2:
+            if not args[1].isdigit():
+                return "ID 必须是数字"
             fid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        row = db.get_fact(fid)
-        if not row:
-            return f"找不到 #{fid}"
-        label = _TYPE_LABELS.get(row["type"], row["type"])
-        status = _STATUS_LABELS.get(row["status"], row["status"])
-        lines = [
-            f"#{row['id']} [{label}·{status}] {row['title']}",
-            f"优先级：{_PRIO_LABELS.get(row['priority'], row['priority'] or '—')}",
-            f"负责人：{row['owner'] or '—'}",
-            f"截止：{row['due_date'] or '—'}",
-            f"来源：{row['source']}",
-            f"创建：{row['created_at'][:16]}  更新：{row['updated_at'][:16]}",
-            "---",
-            row["body"],
-        ]
-        return "\n".join(lines)
+            if sub == "show":
+                row = ops.call("fact.show", {"id": fid}, every)["item"]
+                return "\n".join([
+                    f"#{row['id']} [{_TYPE_LABELS.get(row['type'], row['type'])}·"
+                    f"{_STATUS_LABELS.get(row['status'], row['status'])}] {row['title']}",
+                    f"优先级：{_PRIO_LABELS.get(row['priority'], row['priority'] or '—')}",
+                    f"负责人：{row['owner'] or '—'}",
+                    f"截止：{row['due_date'] or '—'}",
+                    f"来源：{row['source']}",
+                    f"创建：{row['created_at'][:16]}  更新：{row['updated_at'][:16]}",
+                    "---",
+                    row["body"],
+                ])
+            if sub == "archive":
+                ops.call("fact.update", {"id": fid, "status": "archived"}, every)
+                return f"✓ 已归档 #{fid}"
+            if sub == "delete":
+                ops.call("fact.delete", {"id": fid}, every)
+                return f"✓ 已删除 #{fid}"
+            if len(args) < 4:
+                return _ADMIN_FACT_HELP
+            field, value = args[2].lower(), " ".join(args[3:])
+            allowed = ("status", "owner", "priority", "due_date", "title", "body")
+            if field not in allowed:
+                return f"可更新字段：{', '.join(sorted(allowed))}"
+            if field == "status":
+                value = _FACT_STATUS_WORDS.get(value, value)
+            ops.call("fact.update", {"id": fid, field: value}, every)
+            return f"✓ 已更新 #{fid}.{field} = {value}"
 
-    if sub == "update" and len(args) >= 4:
-        try:
-            fid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        field = args[2].lower()
-        value = " ".join(args[3:])
-        allowed = {"status", "owner", "priority", "due_date", "title", "body"}
-        if field not in allowed:
-            return f"可更新字段：{', '.join(sorted(allowed))}"
-        # 对 status 做用户友好映射
-        if field == "status":
-            value = {"open": "active", "closed": "resolved"}.get(value, value)
-        db.update_fact(fid, **{field: value})
-        return f"✓ 已更新 #{fid}.{field} = {value}"
-
-    if sub == "archive" and len(args) >= 2:
-        try:
-            fid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        db.update_fact(fid, status="archived")
-        return f"✓ 已归档 #{fid}"
-
-    if sub == "delete" and len(args) >= 2:
-        try:
-            fid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        db.delete_fact(fid)
-        return f"✓ 已删除 #{fid}"
-
-    if sub == "add" and len(args) >= 3:
-        type_ = args[1]
-        rest = " ".join(args[2:])
-        if "|" in rest:
-            title, body = rest.split("|", 1)
-            title, body = title.strip(), body.strip()
-        else:
-            title, body = rest.strip(), rest.strip()
-        fid = db.add_fact(type_, title, body, source="manual", project=project)
-        return f"✓ 已新增 #{fid} [{type_}] {title}（{project}）"
-
+        if sub == "add" and len(args) >= 3:
+            title, _, body = " ".join(args[2:]).partition("|")
+            title = title.strip()
+            made = ops.call("fact.add", {"type": args[1], "title": title, "body": body.strip() or title}, principal)
+            return f"✓ 已新增 {made['ref']} [{args[1]}] {title}（{made['project']}）"
+    except ops.OpError as exc:
+        return _refused(exc)
     return _ADMIN_FACT_HELP
+
+
+def _handle_admin_block(cmd: str, parts: list[str], text: str, principal: ops.Principal) -> str:
+    """旧的 /admin list|add|update|disable|enable|delete：条目就是事项，按 /admin fact 的对应写法执行。"""
+    if cmd == "list":
+        return _handle_admin_fact(["list", "all"], principal)
+    if cmd == "add":
+        _, _, category, title, content = text.split(None, 4)
+        return _handle_admin_fact(["add", db.category_type(category, content), title, "|", content], principal)
+    if not parts[2].isdigit():
+        return "ID 必须是数字"
+    if cmd == "update":
+        return _handle_admin_fact(["update", parts[2], "body", parts[3] if len(parts) > 3 else ""], principal)
+    if cmd == "disable":
+        return _handle_admin_fact(["archive", parts[2]], principal)
+    if cmd == "enable":
+        return _handle_admin_fact(["update", parts[2], "status", "active"], principal)
+    return _handle_admin_fact(["delete", parts[2]], principal)
 
 
 def _handle_admin_assumption(args: list[str]) -> str:
@@ -2853,20 +2761,20 @@ async def _cmd_clear(inv: commands.Invocation):
 @commands.command("schedule", level=commands.ACTIVE, summary="查看里程碑", help=_SCHEDULE_HELP,
                   subcommands=("list", "show"), needs_bound_project=True)
 async def _cmd_schedule(inv: commands.Invocation):
-    return _handle_schedule(inv.args, project=inv.project)
+    return _handle_schedule(inv.args, _inv_principal(inv))
 
 
 @commands.command("risk", level=commands.STAFF, summary="风险和问题：查看、新增、关闭", help=_RISK_HELP,
                   subcommands=("list", "show", "close", "reopen", "owner", "add"), needs_bound_project=True)
 async def _cmd_risk(inv: commands.Invocation):
-    return _handle_admin_risk(inv.args, project=inv.project)
+    return _handle_admin_risk(inv.args, _inv_principal(inv))
 
 
 @commands.command("todo", level=commands.STAFF, summary="待办：查看、新建、更新、标记完成", help=_TODO_HELP,
                   subcommands=("list", "show", "update", "done", "cancel"), free_text=True,
                   needs_bound_project=True)
 async def _cmd_todo(inv: commands.Invocation):
-    return _handle_todo(inv.text, project=inv.project)
+    return _handle_todo(inv.text, _inv_principal(inv))
 
 
 @commands.command("review", level=commands.STAFF, summary="AI 洗盘", help=_REVIEW_HELP,
