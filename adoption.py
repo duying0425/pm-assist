@@ -45,6 +45,7 @@ import project_profile
 import settings
 import templates
 import trust
+import wording
 
 log = logging.getLogger(__name__)
 
@@ -703,6 +704,4 @@ def undo(project: str, candidate_id: int, actor: str) -> str:
 
 def _entry_text(row: dict) -> str:
     """一行说明，和待审建议卡上的写法相同，去掉 Markdown。"""
-    import feishu
-
-    return " ".join(feishu._suggestion_row_text(row["payload"]).replace("**", "").split())
+    return " ".join(wording.suggestion_row_text(row["payload"]).replace("**", "").split())

@@ -22,6 +22,7 @@ import ledger
 import onboarding
 import project_profile
 import stakeholders
+import wording
 
 CARD_BYTES = 27000
 CARD_ELEMENTS = 190
@@ -382,7 +383,7 @@ def _baseline_card(run: dict, viewer: str) -> dict:
     def line(row: dict, detail: int) -> str:
         payload = row["payload"]
         title = payload.get("title") or payload.get("entity_title") or payload.get("headline") or ""
-        change = f"\n{_safe(feishu.change_text(payload), 130)}" if _section(row) == "update" else ""
+        change = f"\n{_safe(wording.change_text(payload), 130)}" if _section(row) == "update" else ""
         facts = "，".join(filter(None, [_safe(payload.get("owner"), 20), payload.get("due_date")]))
         evidence = payload.get("evidence") or {}
         note = ""

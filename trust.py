@@ -24,10 +24,10 @@ import absorb
 import access
 import bootstrap
 import db
-import feishu
 import onboarding
 import routing
 import settings
+import wording
 from intake_handlers import meetings
 
 
@@ -97,7 +97,7 @@ def ignored_lines(rows: list[dict]) -> list[str]:
         return "、".join(f"{value} {count} 条" for value, count in Counter(values).most_common(LISTED))
 
     places = [(row["payload"].get("evidence") or {}).get("ref", "") for row in rows]
-    lines = [f"- 忽略最多的类别：{top(feishu.suggestion_group_label(row['payload']) for row in rows)}"] if rows else []
+    lines = [f"- 忽略最多的类别：{top(wording.suggestion_group_label(row['payload']) for row in rows)}"] if rows else []
     if places := [place.rpartition("/")[0] or "项目根目录" for place in places if place]:
         lines.append(f"- 忽略最多的目录：{top(places)}")
     return lines

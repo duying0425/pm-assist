@@ -12,6 +12,7 @@ import absorb
 import access
 import agent
 import candidates
+import wording
 import db
 import ledger
 import people
@@ -191,7 +192,7 @@ class LedgerTargetTests(unittest.IsolatedAsyncioTestCase):
             ledger.from_proposal({"kind": "update_profile", "field": "phase", "value": "开发"}, "719")
         self.assertIn("已是这个值", str(same.exception))
         approved = db.get_candidate(pending[0]["id"])
-        self.assertIn("已入库：项目档案「", main.feishu._candidate_row_text(approved))
+        self.assertIn("已入库：项目档案「", wording.candidate_row_text(approved))
 
     def test_link_person_by_name_alias_or_number(self):
         for ref in ("张三", "老张", f"P{self.zhang}"):

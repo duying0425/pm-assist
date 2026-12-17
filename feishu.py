@@ -9,26 +9,13 @@ import httpx
 
 import access
 import routing
+import views
+from wording import PRIO_ICON as _PRIO_ICON, PRIO_ZH as _PRIO_ZH2, TYPE_TAG as _TYPE_TAG
 
 _token_cache: dict = {"value": None, "expires_at": 0}
 log = logging.getLogger(__name__)
 
 FEISHU_BASE = "https://open.feishu.cn/open-apis"
-
-_TYPE_LABELS = {
-    "risk": "风险",
-    "issue": "问题",
-    "blocker": "阻塞",
-    "dependency": "依赖",
-    "milestone": "里程碑",
-    "decision": "决策",
-    "team": "人员",
-    "client": "客户",
-    "org": "组织",
-    "process": "流程",
-    "knowledge": "知识",
-}
-
 
 # ── Schema 2.0 helpers ────────────────────────────────────────
 
@@ -69,6 +56,34 @@ def _card(elements: list, header: dict | None = None,
 
 def _header(title: str, color: str = "blue") -> dict:
     return {"title": {"tag": "plain_text", "content": title}, "template": color}
+
+
+def _view_button(button: dict) -> dict:
+    return {"tag": "button", "text": {"tag": "plain_text", "content": button["label"]},
+            "type": button["style"], "value": button["value"]}
+
+
+def render(view: dict) -> dict:
+    """视图（views.py）→ 飞书 schema 2.0 卡片。"""
+    elements: list[dict] = []
+    for block in view["blocks"]:
+        kind = block["type"]
+        if kind == "text":
+            elements.append(_md(block["text"]))
+        elif kind == "heading":
+            elements.append(_md(f"**{block['text']}**"))
+        elif kind == "divider":
+            elements.append({"tag": "hr"})
+        elif kind == "actions":
+            elements.append(_button_row([_view_button(b) for b in block["actions"]]))
+        elif kind == "item":
+            columns = [{"tag": "column", "width": "weighted", "weight": 4, "elements": [_lark_div(block["text"])]}]
+            columns += [{"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
+                         "elements": [_view_button(b)]} for b in block["actions"]]
+            elements.append({"tag": "column_set", "flex_mode": "none", "columns": columns})
+        else:
+            raise ValueError(f"view block {kind!r}")
+    return _card(elements, header=_header(view["title"], view["tone"]), forward=view["share"])
 
 
 def _resp(toast_type: str, toast_content: str, elements: list,
@@ -243,7 +258,9 @@ def _split(text: str, limit: int) -> list[str]:
 # ── 统一发送入口 ──────────────────────────────────────────────
 
 def _message(content: str | dict) -> tuple[str, str]:
-    """dict → interactive 卡片；短字符串 → text；长字符串/多行 → markdown 卡片。"""
+    """视图 → 画成卡片；dict → interactive 卡片；短字符串 → text；长字符串/多行 → markdown 卡片。"""
+    if views.is_view(content):
+        content = render(content)
     if isinstance(content, dict):
         return "interactive", _dumps(content)
     if len(content) < 60 and "\n" not in content:
@@ -297,6 +314,7 @@ async def update_message_card(message_id: str, card: dict, app_id: str, app_secr
     schema 2.0 更新必须在 config 中注入 update_multi=true。"""
     if not message_id:
         return False
+    card = render(card) if views.is_view(card) else card
     update_card = {**card, "config": {**card.get("config", {}), "update_multi": True}}
     token = await get_tenant_token(app_id, app_secret)
     async with httpx.AsyncClient() as client:
@@ -321,6 +339,8 @@ def build_md_card(text: str, title: str | None = None, color: str = "blue", forw
 
 def card_text(card: dict, limit: int = 500) -> str:
     """卡片里的可读文字（标题、markdown、纯文本，按出现顺序），给网页通知列表当摘要。"""
+    if views.is_view(card):
+        return views.plain(card, limit)
     parts: list[str] = []
 
     def walk(node):
@@ -584,265 +604,6 @@ _ACTION_LABELS = {
 
 
 # ── 结构化查询卡片 builder ────────────────────────────────────
-
-_PRIO_ICON = {"high": "🔴", "medium": "🟡", "low": "🟢"}
-_FIELD_LABELS = {"owner": "负责人", "priority": "优先级", "due_date": "截止", "status": "状态", "note": "追加进展"}
-_STATUS_LABELS = {"open": "未完成", "done": "已完成", "cancelled": "已取消", "active": "在用", "resolved": "已解决",
-                  "archived": "已归档", "high": "高", "medium": "中", "low": "低"}
-_PERSON_FIELD_LABELS = {"alias": "别名", "title": "职务", "parent": "所属"}
-
-
-def change_text(item: dict) -> str:
-    """改已有待办、事项的一条建议改什么：「追加进展：……」或「截止：原值 → 新值」。"""
-    label = _FIELD_LABELS.get(item.get("field", ""), item.get("field", ""))
-    old, new = item.get("old_value", "—"), item.get("value", "")
-    if item.get("field") == "note":
-        return f"{label}：{new}"
-    return f"{label}：{_STATUS_LABELS.get(old, old)} → {_STATUS_LABELS.get(new, new)}"
-
-
-_PRIO_ZH2 = {"high": "高", "medium": "中", "low": "低"}
-_TYPE_TAG = {
-    "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
-    "milestone": "里程碑", "decision": "决策", "knowledge": "知识",
-}
-
-
-# ── 建议卡片：待审建议卡（candidates）的分组 ──────────
-
-_SUGGESTION_SECTIONS = [
-    ("risk_fact",    "⚠️ 风险 / 问题"),
-    ("schedule_fact","📅 里程碑"),
-    ("other_fact",   "📋 知识 / 决策 / 信息"),
-    ("todo",         "☐ 新增待办"),
-    ("schedule",     "⏰ 定时任务"),
-    ("conflict",     "⚖️ 说法不一致"),
-    ("update",       "✏️ 更新建议"),
-    ("person",       "👤 人员与组织"),
-    ("profile",      "🗂 项目档案与干系人"),
-    ("merge",        "🔀 合并建议"),
-]
-
-_SECTION_KEYS = {key for key, _ in _SUGGESTION_SECTIONS}
-
-
-def _suggestion_group(item: dict) -> str:
-    kind = item.get("kind", "")
-    if item.get("conflict"):
-        return "conflict"
-    if item.get("section") in _SECTION_KEYS:  # 目标自己说明放在哪组（新目标类型不用改这里）
-        return item["section"]
-    if kind == "new_todo":
-        return "todo"
-    if kind == "new_schedule":
-        return "schedule"
-    if kind in ("update_fact", "update_todo", "supersede_fact"):
-        return "update"
-    if kind in ("new_person", "update_person"):
-        return "person"
-    ftype = item.get("type", "knowledge")
-    if ftype in ("risk", "issue", "blocker", "dependency"):
-        return "risk_fact"
-    if ftype == "milestone":
-        return "schedule_fact"
-    return "other_fact"
-
-
-def suggestion_group_label(item: dict) -> str:
-    """一条建议在审核卡上属于哪一组，不带图标；统计和小结用。"""
-    return dict(_SUGGESTION_SECTIONS)[_suggestion_group(item)].partition(" ")[2]
-
-
-def _suggestion_row_text(item: dict) -> str:
-    kind = item.get("kind", "")
-    status = item.get("status", "pending")
-    status_tag = " ✅" if status == "saved" else (" ⏭" if status == "skipped" else "")
-
-    if item.get("headline"):  # 目标校验时已写好标题和一行说明（新目标类型不用改这里）
-        return f"**{item['headline']}**{status_tag}" + (f"\n{item['detail']}" if item.get("detail") else "")
-
-    if kind == "new_fact":
-        type_label = _TYPE_LABELS.get(item.get("type", ""), item.get("type", ""))
-        prio_icon = _PRIO_ICON.get(item.get("priority", ""), "")
-        prio_label = _PRIO_ZH2.get(item.get("priority", ""), "")
-        parts = []
-        if prio_label:
-            parts.append(f"{prio_icon} {prio_label}")
-        if item.get("owner"):
-            parts.append(f"负责人：{item['owner']}")
-        if item.get("due_date"):
-            parts.append(f"截止：{item['due_date']}")
-        meta = "  ".join(parts) if parts else "待填写"
-        return f"**[{type_label}] {item.get('title', '')}**{status_tag}\n{meta}"
-
-    if kind == "new_todo":
-        prio_icon = _PRIO_ICON.get(item.get("priority", ""), "")
-        prio_label = _PRIO_ZH2.get(item.get("priority", ""), "")
-        parts = []
-        if prio_label:
-            parts.append(f"{prio_icon} {prio_label}")
-        if item.get("owner"):
-            parts.append(f"负责人：{item['owner']}")
-        if item.get("due_date"):
-            parts.append(f"截止：{item['due_date']}")
-        meta = "  ".join(parts) if parts else "待填写"
-        return f"**{item.get('title', '')}**{status_tag}\n{meta}"
-
-    if kind == "new_schedule":
-        return f"**{item.get('when_text', '')}**{status_tag}\n{item.get('title', '')}\n首次：{item.get('first_run', '')}"
-
-    if kind == "supersede_fact":
-        type_label = _TYPE_LABELS.get(item.get("type", ""), item.get("type", ""))
-        return (f"**替代 #{item.get('id', '')} {item.get('entity_title', '')}**{status_tag}\n"
-                f"→ [{type_label}] {item.get('title', '')}，原条目归档")
-
-    if kind == "new_person":
-        meta = "  ".join(filter(None, [
-            item.get("parent") and f"所属：{item['parent']}", item.get("title") and f"职务：{item['title']}",
-            item.get("aliases") and f"别名：{'、'.join(item['aliases'])}"]))
-        note = f"\n{item['parent_note']}" if item.get("parent_note") else ""
-        return f"**新增人员 {item.get('name', '')}**{status_tag}\n{meta or '未归属'}{note}"
-
-    if kind == "update_person":
-        label = _PERSON_FIELD_LABELS.get(item.get("field", ""), item.get("field", ""))
-        change = (f"+ {item.get('value', '')}" if item.get("field") == "alias"
-                  else f"{item.get('old_value', '—')} → {item.get('value', '')}")
-        return f"**{item.get('entity_title', '')}**{status_tag}\n{label}：{change}"
-
-    # update_fact / update_todo
-    prefix = "#T" if kind == "update_todo" else "#"
-    reason = "" if item.get("field") == "note" else f"  {item.get('reason', '')[:30]}"
-    return f"**{prefix}{item.get('id', '')} {item.get('entity_title', '')}**{status_tag}\n{change_text(item)}{reason}"
-
-
-_CANDIDATE_DONE = {"approved": "saved", "ignored": "skipped", "reverted": "skipped"}
-
-
-def _candidate_row_text(candidate: dict, *, show_project: bool = False) -> str:
-    """One queued change: the proposal as the suggestion card renders it, plus where it came from and its result.
-
-    No internal numbers: a chat change is shown in the conversation it came from, a background change says
-    where it came from in words (its reason). The project is named only on a card that mixes projects.
-    """
-    payload = {**candidate["payload"], "status": _CANDIDATE_DONE.get(candidate["status"], "pending")}
-    lines = [_suggestion_row_text(payload)]
-    meta = [f"项目：{candidate['project']}" if show_project and candidate.get("project") else ""]
-    if candidate["payload"].get("reason") and candidate.get("origin") != "chat":
-        meta.append(candidate["payload"]["reason"][:60])
-    if any(meta):
-        lines.append(" · ".join(filter(None, meta)))
-    conflict = candidate["payload"].get("conflict") or {}
-    if conflict.get("old"):
-        lines.append(f"原说法：{conflict['old'][:80]}" + (f"（依据：{conflict['basis'][:80]}）" if conflict.get("basis")
-                                                       else "（资料里没找到依据）"))
-    evidence = candidate["payload"].get("evidence") or {}
-    if evidence.get("ref"):
-        where = evidence["ref"] if len(evidence["ref"]) <= 40 else "…" + evidence["ref"][-39:]
-        date = f"（{evidence['date'][5:]}）" if evidence.get("date") else ""
-        quote = f"：「{evidence['quote'][:80]}」" if evidence.get("quote") else ""
-        lines.append(f"{'新说法' if conflict else '出处'}：{where}{date}{quote}")
-    if conflict.get("note"):
-        lines.append(f"核对意见：{conflict['note'][:100]}")
-    similar = candidate["payload"].get("similar")
-    if similar and candidate["status"] == "pending":
-        lines.append(f"⚠️ {similar.get('note', '可能重复')}：{similar.get('ref', '')}")
-    status = candidate["status"]
-    if status == "approved" and candidate["payload"].get("done_label"):
-        lines.append(f"✅ 已入库：{candidate['payload']['done_label']}")
-    elif status == "approved":
-        prefix = {"todo": "待办 #T", "fact": "事项 #", "schedule": "定时任务 ", "person": "人员 #"}.get(
-            candidate["target_type"], "#")
-        lines.append(f"✅ 已入库：{prefix}{candidate.get('target_id') or ''}".rstrip())
-    elif status == "ignored":
-        lines.append("⏭ 已忽略")
-    elif status == "expired":
-        lines.append("⌛ 已过期，未入库")
-    elif status == "reverted":
-        lines.append("↩️ 入库后已撤回")
-    elif status == "failed":
-        lines.append(f"⚠️ 未入库：{candidate.get('error', '')[:80]}")
-    return "\n".join(lines)
-
-
-def build_candidates_card(items: list[dict], *, remaining: int | None = None) -> dict:
-    """待审建议卡（温故知新统一审核卡）：所有来源共用。按钮只带内部编号，状态每次从数据库读出后重建。
-
-    remaining 不是 None 的是收件箱式的卡（私聊推送、/inbox、吸收后发给点开始的人）：按钮带上 inbox，
-    点完后重建卡片时重新数收件箱里还有多少，「下一批」一直在；对话里的卡不带，群里也不显示收件箱数量。"""
-    ids = [c["id"] for c in items]
-    base = {"ids": ids, **({"inbox": 1} if remaining is not None else {})}
-    mixed = len({c.get("project") or "" for c in items}) > 1
-    groups: dict[str, list[dict]] = {k: [] for k, _ in _SUGGESTION_SECTIONS}
-    for candidate in items:
-        groups[_suggestion_group(candidate["payload"])].append(candidate)
-
-    elements: list[dict] = []
-    for key, title in _SUGGESTION_SECTIONS:
-        if not groups[key]:
-            continue
-        elements.append(_md(f"**{title}**"))
-        for candidate in groups[key]:
-            columns = [{"tag": "column", "width": "weighted", "weight": 4,
-                        "elements": [_lark_div(_candidate_row_text(candidate, show_project=mixed))]}]
-            if candidate["status"] == "pending":
-                for label, action, kind in (("入库", "candidate_approve", "primary"),
-                                            ("忽略", "candidate_ignore", "default")):
-                    columns.append({"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
-                                    "elements": [{"tag": "button", "text": {"tag": "plain_text", "content": label},
-                                                  "type": kind,
-                                                  "value": {"action": action, "id": candidate["id"], **base}}]})
-            elements.append({"tag": "column_set", "flex_mode": "none", "columns": columns})
-        elements.append({"tag": "hr"})
-    if elements and elements[-1]["tag"] == "hr":
-        elements.pop()
-
-    pending = sum(1 for c in items if c["status"] == "pending")
-    projects = "、".join(sorted({c["project"] for c in items if c.get("project")}))
-    label = f"待审建议 · {projects}" if projects else "待审建议"
-    if items and not pending:
-        header = _header(f"✅ {label}（已处理 {len(items)} 项）", "green")
-    else:
-        header = _header(f"💡 {label}（{pending} 项待确认）", "blue")
-    buttons, notes = [], []
-    if pending:
-        # 待审建议还不是待办：入库前不在 /todo list 里（用词约定见 CLAUDE.md「界面用词」）
-        new_todo = any(c["status"] == "pending" and c.get("target_type") == "todo" and c.get("op") == "add"
-                       for c in items)
-        notes.append("点「入库」后才写进台账" + ("，新增待办入库后才会出现在 /todo list。" if new_todo else "。"))
-        buttons += [
-            {"tag": "button", "text": {"tag": "plain_text", "content": "本页全部入库"}, "type": "primary",
-             "value": {"action": "candidate_approve_all", **base}},
-            {"tag": "button", "text": {"tag": "plain_text", "content": "本页全部忽略"}, "type": "danger",
-             "value": {"action": "candidate_ignore_all", **base}},
-        ]
-    if (remaining or 0) > 0:
-        notes.append(f"收件箱里还有 {remaining} 条待审建议，可随时私聊发 /inbox 查看。")
-        buttons.append({"tag": "button", "text": {"tag": "plain_text", "content": "下一批"}, "type": "default",
-                        "value": {"action": "candidate_more", **base}})
-    if notes:
-        elements.extend([{"tag": "hr"}, _md("\n".join(notes))])
-    if buttons:
-        elements.extend([{"tag": "hr"}, _button_row(buttons)])
-    return _card(elements, header=header, forward=False)
-
-
-_ABSORB_COLORS = {"待确认": "blue", "排队中": "wathet", "进行中": "wathet", "已完成": "green", "今天不吸收": "grey",
-                  "已过期": "grey", "失败": "red"}
-
-
-def build_absorb_card(project: str, status: str, body: str, *, run_id: int, actionable: bool) -> dict:
-    """资料吸收确认卡（温故知新 2b）：调模型前先给人看今天改动的资料和预计用量。按钮只带吸收编号。"""
-    elements = [_md(body)]
-    if actionable:
-        elements.extend([{"tag": "hr"}, _button_row([
-            {"tag": "button", "text": {"tag": "plain_text", "content": "开始吸收"}, "type": "primary",
-             "value": {"action": "absorb_start", "run": run_id}},
-            {"tag": "button", "text": {"tag": "plain_text", "content": "今天不吸收"}, "type": "default",
-             "value": {"action": "absorb_decline", "run": run_id}},
-        ])])
-    header = _header(f"📚 资料吸收 · {project}（{status}）", _ABSORB_COLORS.get(status, "blue"))
-    return _card(elements, header=header, forward=False)
-
 
 def build_risk_list_card(rows: list, status_filter: str = "open") -> dict:
     """/risk list 结构化卡片，每条附带「详情」按钮。"""
