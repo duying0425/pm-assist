@@ -43,6 +43,15 @@
   .notice .m { color:var(--muted); font-size:12px; }
   .toast { position:fixed; left:50%; top:60px; transform:translateX(-50%); background:#1f2329; color:#fff; padding:6px 14px; border-radius:6px; font-size:13px; }
   .hint { color:var(--muted); font-size:13px; text-align:center; margin:24px 0; }
+  #keys { position:fixed; inset:0; background:rgba(0,0,0,.35); display:flex; align-items:flex-start; justify-content:center; padding-top:60px; }
+  #keys[hidden] { display:none; }
+  #keys .panel { background:#fff; border-radius:10px; width:min(720px,95vw); max-height:80vh; overflow-y:auto; padding:16px 20px; }
+  #keys table { width:100%; border-collapse:collapse; font-size:13px; }
+  #keys td, #keys th { text-align:left; padding:6px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
+  #keys .secret { background:#fff3d6; border:1px solid #f5c26b; border-radius:6px; padding:10px; margin:10px 0; word-break:break-all; }
+  #keys .secret code { font-size:14px; }
+  #keys input[type=text] { padding:5px 8px; border:1px solid #c9cdd4; border-radius:6px; font:inherit; }
+  .m { color:var(--muted); font-size:12px; }
   @media (max-width:760px) { aside { display:none; } .msg,.card { max-width:95%; } }
 </style>
 </head>
@@ -51,6 +60,7 @@
   <span class="name" id="who">PM 助理</span><span id="proj" class="m"></span>
   <span class="sp"></span>
   <button class="link" id="new">新对话</button>
+  <button class="link" id="keysBtn">个人密钥</button>
   <span id="bind"></span>
   <a href="/app/logout">退出</a>
 </header>
@@ -61,6 +71,18 @@
   </section>
   <aside><h3>通知</h3><div id="notices"></div></aside>
 </main>
+<div id="keys" hidden><div class="panel">
+  <div style="display:flex;align-items:center"><h3 style="margin:0;flex:1">个人密钥</h3><button class="link" id="keysClose">关闭</button></div>
+  <p class="m">密钥识别你本人，按用途授权（如「会议投递」给豆包工作流用）。每把只显示一次，丢了就重新生成；怀疑泄露请立即吊销。别把密钥发到聊天里。</p>
+  <div id="keysSecret"></div>
+  <table><thead><tr><th>编号</th><th>前缀</th><th>用途</th><th>备注</th><th>最后使用</th><th>状态</th><th></th></tr></thead><tbody id="keysRows"></tbody></table>
+  <h4>生成新密钥</h4>
+  <div id="keysScopes"></div>
+  <div style="margin:6px 0"><input type="text" id="keyLabel" placeholder="备注，如 我的豆包工作流" maxlength="40">
+    <input type="text" id="keyChannel" placeholder="生成工具（投递用，如 doubao，可空）" list="keyChannels" maxlength="32">
+    <datalist id="keyChannels"><option value="doubao"><option value="feishu_minutes"><option value="minute_export"><option value="wechat_asr"><option value="manual"></datalist></div>
+  <button class="btn primary" id="keyCreate">生成</button>
+</div></div>
 <script>
 const $ = s => document.querySelector(s);
 const log = $("#log");
@@ -167,6 +189,52 @@ async function loadNotices() {
     }
   } catch (e) { /* 通知加载失败不影响对话 */ }
 }
+
+// ── 个人密钥 ──
+function showSecret(r) {
+  const box = $("#keysSecret");
+  box.innerHTML = "<div class='secret'><b>" + esc(r.message) + "</b><br><code id='keyPlain'>" + esc(r.key)
+    + "</code><br><button class='btn' id='keyCopy'>复制</button></div>";
+  $("#keyCopy").onclick = () => navigator.clipboard.writeText(r.key).then(() => toast("已复制"), () => toast("复制失败，请手动选中"));
+}
+async function loadKeys() {
+  const r = await api("/app/api/keys");
+  const rows = $("#keysRows"); rows.innerHTML = r.items.length ? "" : "<tr><td colspan='7' class='m'>还没有密钥。</td></tr>";
+  for (const k of r.items) {
+    const tr = document.createElement("tr");
+    const used = k.last_used_at ? esc(k.last_used_at.slice(0,16)) + "<div class='m'>" + esc(k.last_used_from) + " · " + k.use_count + " 次</div>" : "<span class='m'>还没用过</span>";
+    tr.innerHTML = "<td>K" + k.id + "</td><td><code>" + esc(k.prefix) + "…</code></td><td>" + esc(k.scopes.map(s => s.label).join("、"))
+      + (k.channel ? "<div class='m'>" + esc(k.channel) + "</div>" : "") + "</td><td>" + esc(k.label) + "</td><td>" + used + "</td><td>"
+      + esc(k.state_name) + (k.expires_at ? "<div class='m'>" + esc(k.expires_at.slice(0,16)) + "</div>" : "") + "</td><td></td>";
+    const act = tr.lastChild;
+    const rot = document.createElement("button"); rot.className = "btn"; rot.textContent = "重新生成";
+    rot.onclick = async () => { if (!confirm("重新生成 K" + k.id + "？新密钥只显示一次，记得换到工作流里。")) return;
+      try { showSecret(await api("/app/api/keys/" + k.id + "/rotate", {})); loadKeys(); } catch (e) { toast(e.message); } };
+    const rev = document.createElement("button"); rev.className = "btn danger"; rev.textContent = "吊销";
+    rev.onclick = async () => { if (!confirm("吊销 K" + k.id + "？立即失效，不能恢复。")) return;
+      try { toast((await api("/app/api/keys/" + k.id + "/revoke", {reason: ""})).message); loadKeys(); } catch (e) { toast(e.message); } };
+    act.appendChild(rot);
+    act.appendChild(rev); rows.appendChild(tr);
+  }
+  const box = $("#keysScopes");
+  box.innerHTML = r.available_scopes.length ? "" : "<p class='m'>你的账号目前没有可开通的用途。</p>";
+  for (const s of r.available_scopes) {
+    const l = document.createElement("label"); l.style.display = "block";
+    l.innerHTML = "<input type='checkbox' value='" + esc(s.name) + "'> " + esc(s.label) + " <span class='m'>" + esc(s.description) + "</span>";
+    box.appendChild(l);
+  }
+  $("#keyCreate").disabled = !r.available_scopes.length;
+}
+$("#keysBtn").onclick = () => { $("#keys").hidden = false; $("#keysSecret").innerHTML = ""; loadKeys().catch(e => toast(e.message)); };
+$("#keysClose").onclick = () => { $("#keys").hidden = true; $("#keysSecret").innerHTML = ""; };
+$("#keyCreate").onclick = async () => {
+  const scopes = [...document.querySelectorAll("#keysScopes input:checked")].map(i => i.value);
+  if (!scopes.length) { toast("至少选一个用途"); return; }
+  try {
+    showSecret(await api("/app/api/keys", {scopes, label: $("#keyLabel").value, channel: $("#keyChannel").value}));
+    $("#keyLabel").value = ""; $("#keyChannel").value = ""; loadKeys();
+  } catch (e) { toast(e.message); }
+};
 
 (async () => {
   try {

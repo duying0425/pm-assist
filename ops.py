@@ -7,7 +7,7 @@
 查询操作都带显式的检索范围（`resolve_scope`）：当前项目、指定项目或我的全部项目；
 结果写明查了哪些项目（projects）、本人还有哪些项目没查（not_searched）。
 
-操作按模块登记：ops_ledger.py（待办、事项）、handover.py（交接）、sessions.py（会话存档）、memory.py（个人记忆、我的档案）、ops_meetings.py（会议资料投递、状态、改项目）。
+操作按模块登记：ops_ledger.py（待办、事项）、handover.py（交接）、sessions.py（会话存档）、memory.py（个人记忆、我的档案）、ops_meetings.py（会议资料投递、状态、改项目）、user_keys.py（个人密钥）。
 外部 AI 经 mcp_server.py 按同一份登记调用（入口 via="mcp"）。见 docs/架构/操作层.md。
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from typing import Any, Callable
 import access
 import db
 
-_MODULES = ("ops_ledger", "handover", "sessions", "memory", "notify", "accounts", "ops_meetings")
+_MODULES = ("ops_ledger", "handover", "sessions", "memory", "notify", "accounts", "ops_meetings", "user_keys")
 
 
 class OpError(Exception):
