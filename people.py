@@ -411,7 +411,7 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
 
     if project != "":
         facts = db.query_facts(project, types=["team", "client", "org"],
-                               dimensions=access.fact_dimensions(user), limit=-1)
+                               dimensions=access.fact_dimensions(user, chat_type), limit=-1)
         for row in facts["items"]:
             fields = [row["title"], row["owner"] or "", row["body"] or ""]
             if name_key and not any(term in _name_key(value) for term in contact_names for value in fields):

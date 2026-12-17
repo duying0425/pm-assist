@@ -167,11 +167,11 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertTrue(result.text.endswith("a.md\nb.md"))
 
     def test_group_chat_and_member_scopes(self):
-        _, api = self.ask([reply(calls=[("query_todos", {"project": "other"})]), reply("不行")],
+        _, api = self.ask([reply(calls=[("query_facts", {"project": "other"})]), reply("不行")],
                           chat_type="group")
         offered = self.tools_offered(api)
         self.assertFalse(offered & {"find_files", "read_document", "search_text", "list_directory"})
-        self.assertIn("query_todos", offered)
+        self.assertNotIn("query_todos", offered)  # 群聊里 PM 也按成员视角
         denied = list(tool_messages(api.await_args_list[1].kwargs["messages"]).values())[0]
         self.assertEqual(denied["error"], "no_permission")
         db.add_fact("risk", "样品风险", "延期", project="719")
@@ -240,8 +240,8 @@ class AgentHarnessTests(unittest.TestCase):
         db.add_todo("他项目待办", project="other")
         seen = {}
         for who in ("pm", "admin"):
-            _, api = self.ask([reply(calls=[("query_todos", {}), ("query_facts", {"project": "other"}),
-                                            ("query_todos", {"project": "719"})]),
+            _, api = self.ask([reply(calls=[("query_facts", {}), ("query_facts", {"project": "other"}),
+                                            ("query_facts", {"project": "719"})]),
                                reply("答复")], who=who, chat_type="group", project="other")
             prompt = api.await_args_list[0].kwargs["messages"][0]["content"]
             seen[who] = (self.tools_offered(api), "他项目交付" in prompt,
@@ -264,7 +264,7 @@ class AgentHarnessTests(unittest.TestCase):
             self.assertNotIn(text, prompt)
         results = list(tool_messages(api.await_args_list[1].kwargs["messages"]).values())
         self.assertEqual(["not_bound", "not_bound"], [r["error"] for r in results])
-        self.assertIn("/start", results[0]["next"])
+        self.assertIn("/start", results[0]["message"])
 
     def test_unbound_member_project_commands_and_menus_ask_to_bind(self):
         db.update_user("member", project="")
@@ -564,7 +564,7 @@ class ConversationFlowTests(unittest.TestCase):
         self.turn("每天提醒我", [reply("群里不能建定时任务。")], chat="group-chat", chat_type="group")
         offered = {t["function"]["name"] for t in self.api.await_args.kwargs["tools"]}
         self.assertNotIn("schedule_task", offered)
-        self.assertIn("query_todos", offered)
+        self.assertNotIn("query_todos", offered)  # 群聊按成员视角，不给待办
 
     def test_execution_claim_hint_only_for_first_person_claims(self):
         for text in ("11-28 周会已确认调整为 12-12", "文件此后已更新", "已生成确认卡片，请确认"):

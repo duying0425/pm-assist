@@ -34,8 +34,25 @@ def is_active_user(user: dict | None) -> bool:
     return is_active_staff(user) or bool(user and user.get("status") == "active" and user.get("role") == "member")
 
 
-def fact_dimensions(user: dict) -> tuple[str, ...] | None:
-    return MEMBER_DIMENSIONS if user.get("role") == "member" else None
+def ledger_viewer(user: dict | None, chat_type: str = "p2p") -> str:
+    """台账按谁的眼光给：'pm'（全部维度和待办）或 'member'（MEMBER_DIMENSIONS，不含风险、决策和待办）。
+
+    私聊里 PM 和管理员是 'pm'；群聊里无论谁问都按 'member'（群里人人看得到答复），与 profile_viewer 一致。
+    对话的查询工具、提示词里的台账概况和人员查询都按这里判断，不在别处另写。"""
+    staff = bool(user) and user.get("role") in ("pm", "super_admin")
+    return "pm" if staff and chat_type == "p2p" else "member"
+
+
+def fact_dimensions(user: dict, chat_type: str = "p2p") -> tuple[str, ...] | None:
+    """可查询的事项维度；None 表示不限。"""
+    return None if ledger_viewer(user, chat_type) == "pm" else MEMBER_DIMENSIONS
+
+
+def in_project(item: dict | None, project: str | None) -> bool:
+    """命令、卡片和洗盘按编号改条目前的项目核对：条目存在且属于本次的项目。
+
+    project 为 None 表示未绑定项目的管理员（main._resolve_project 的全量范围），不限项目。"""
+    return bool(item) and (project is None or item.get("project") == project)
 
 
 def projects_of(user: dict | None) -> list[str]:
@@ -122,6 +139,13 @@ querying, and it is never offered for sorting or reopened, so the name only mark
 
 def is_unbound(project: str | None) -> bool:
     return project == UNBOUND_PROJECT
+
+
+def unbound_hint(chat_type: str) -> str:
+    """没有项目可查时，告诉对方怎么办：群聊是群没绑定，单聊是本人没加入项目。"""
+    if chat_type == "group":
+        return "本群还没有绑定项目：请项目经理在群里发一条消息自动绑定，或由管理员发 /admin project bind [项目名]"
+    return "当前用户还没有绑定项目：请用户发 /start 查看项目并申请加入"
 
 
 def intake_projects(uploader: dict | None, *, conn=None) -> list[str]:

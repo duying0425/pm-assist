@@ -115,71 +115,33 @@ def _normalize_review_mode(value: str) -> str | None:
 
 
 def _apply_review_commands(report: str, project: str = "") -> list[str]:
-    """direct 模式：自动执行全部合并建议和清洗建议。"""
+    """direct 模式：自动执行本项目的合并建议和清洗建议，与卡片确认走同一条写入路径。"""
     results: list[str] = []
 
-    for item in _extract_merge_candidates(report):
-        keep_id = item.get("keep_id")
-        merge_ids = item.get("merge_ids", [])
-        if not keep_id or not merge_ids:
-            continue
+    for item in _extract_merge_candidates(report, project):
+        keep_id, merge_ids = item["keep_id"], item["merge_ids"]
         try:
-            _apply_merge_item(item)
+            _apply_merge_item({**item, "project": project})
             results.append(f"已合并 {', '.join(f'#{m}' for m in merge_ids)} → #{keep_id}")
         except Exception as e:
             results.append(f"合并失败 #{keep_id}：{e}")
 
-    for item in _extract_action_candidates(report):
-        kind   = item.get("kind", "")
-        action = item.get("action", "")
-        fid    = item.get("id")
-        title  = item.get("title", f"#{fid}")
-        if kind == "new_todo" and action == "add":
-            try:
-                db.add_todo(
-                    item.get("title", ""),
-                    body=item.get("body", ""),
-                    priority=item.get("priority", "") or "medium",
-                    owner=item.get("owner", ""),
-                    due_date=item.get("due_date", ""),
-                    source="ai",
-                    project=project,
-                )
-                results.append(f"已新增待办：{title}")
-            except Exception as e:
-                results.append(f"新增待办失败：{e}")
-            continue
-        if not fid:
-            continue
-        if kind == "fact" and action == "archive":
-            fact = db.get_fact(fid)
-            if not fact:
-                results.append(f"跳过：找不到 fact #{fid}")
-                continue
-            db.update_fact(fid, status="archived")
-            results.append(f"已归档 #{fid}：{title}")
-        elif kind == "risk" and action == "close":
-            fact = db.get_fact(fid)
-            if not fact:
-                results.append(f"跳过：找不到 risk #{fid}")
-                continue
-            db.update_fact(fid, status="resolved")
-            results.append(f"已关闭风险 #{fid}：{title}")
-        elif kind == "todo" and action in ("done", "cancel"):
-            todo = db.get_todo(fid)
-            if not todo:
-                results.append(f"跳过：找不到 todo #{fid}")
-                continue
-            new_status = "done" if action == "done" else "cancelled"
-            db.update_todo(fid, status=new_status)
-            results.append(f"已{action} todo #{fid}：{title}")
+    done_labels = {"new_todo": "已新增待办", "fact": "已归档", "risk": "已关闭风险"}
+    for item in _extract_action_candidates(report, project):
+        what = f" #{item['id']}：{item['title']}" if item.get("id") else f"：{item['title']}"
+        try:
+            _apply_review_action({**item, "project": project})
+            results.append(done_labels[item["kind"]] + what)
+        except Exception as e:
+            results.append(f"跳过{what}（{e}）")
 
     if not results:
         results.append("未发现可自动执行的动作。")
     return results
 
 
-def _extract_merge_candidates(report: str) -> list[dict]:
+def _extract_merge_candidates(report: str, project: str | None = None) -> list[dict]:
+    """洗盘报告里的合并建议。保留条目和被合并条目都必须属于本项目（同一项目）。"""
     start_marker = "===MERGE_CANDIDATES_JSON==="
     end_marker = "===END_MERGE_CANDIDATES_JSON==="
     start = report.find(start_marker)
@@ -202,10 +164,10 @@ def _extract_merge_candidates(report: str) -> list[dict]:
             continue
         if not merge_ids:
             continue
-        keep_fact = db.get_fact(keep_id)
+        keep_fact = ledger.scoped("fact", keep_id, project or None)
         if not keep_fact:
             continue
-        valid_merge_ids = [mid for mid in merge_ids if db.get_fact(mid)]
+        valid_merge_ids = [mid for mid in merge_ids if ledger.scoped("fact", mid, keep_fact["project"])]
         if not valid_merge_ids:
             continue
         candidates.append({
@@ -230,7 +192,12 @@ def _extract_json_section(report: str, start_marker: str, end_marker: str) -> di
         return {}
 
 
-def _extract_action_candidates(report: str) -> list[dict]:
+# 洗盘的清洗动作只针对事项：洗盘的输入（db.get_all_facts_for_review）不含待办，模型给出的待办编号都是猜的。
+_REVIEW_FACT_ACTIONS = {("risk", "close"), ("fact", "archive")}
+
+
+def _extract_action_candidates(report: str, project: str | None = None) -> list[dict]:
+    """洗盘报告里的清洗建议：本项目事项的关闭、归档，以及新增待办。"""
     payload = _extract_json_section(
         report,
         "===ACTION_CANDIDATES_JSON===",
@@ -263,30 +230,13 @@ def _extract_action_candidates(report: str) -> list[dict]:
             item_id = int(item.get("id"))
         except Exception:
             continue
-        if (kind, action) not in {
-            ("risk", "close"),
-            ("fact", "archive"),
-            ("todo", "done"),
-            ("todo", "cancel"),
-        }:
+        if (kind, action) not in _REVIEW_FACT_ACTIONS:
             continue
-
-        title = ""
-        type_label = ""
-        if kind in ("risk", "fact"):
-            fact = db.get_fact(item_id)
-            if not fact:
-                continue
-            if kind == "risk" and fact.get("dimension") != "risk":
-                continue
-            title = fact.get("title", "")
-            type_label = _TYPE_LABELS.get(fact.get("type", ""), fact.get("type", ""))
-        else:
-            todo = db.get_todo(item_id)
-            if not todo:
-                continue
-            title = todo.get("title", "")
-            type_label = "待办"
+        fact = ledger.scoped("fact", item_id, project or None)
+        if not fact or (kind == "risk" and fact.get("dimension") != "risk"):
+            continue
+        title = fact.get("title", "")
+        type_label = _TYPE_LABELS.get(fact.get("type", ""), fact.get("type", ""))
 
         candidates.append({
             "kind": kind,
@@ -432,22 +382,6 @@ def _collect_review_suggestion_items(report: str, project: str = "") -> list[dic
             "project":  project,
         })
     return items
-
-
-async def _send_review_suggestions_card(chat_id: str, report: str, project: str = ""):
-    """将洗盘的合并+清洗建议合并为一张 AI 建议确认卡片发送给单个用户/群聊。"""
-    if not chat_id:
-        return
-    items = _collect_review_suggestion_items(report, project)
-    if not items:
-        return
-    db.save_pending_commands(chat_id, items)
-    card = feishu.build_ai_suggestions_card(items, chat_id)
-    if chat_id.startswith("ou_"):
-        await feishu.send_reply_to_user(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-    else:
-        await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-    log.info("sent %d review suggestion items to %s", len(items), chat_id)
 
 
 async def _broadcast_suggestion_items(open_ids: set[str], items: list[dict]):
@@ -1026,8 +960,15 @@ def _save_todo_item(t: dict):
 
 
 def _apply_merge_item(item: dict):
+    """合并洗盘建议：保留条目须在 item["project"]（旧卡片没有项目时不限），被合并条目须与它同一项目。"""
     keep_id = int(item["keep_id"])
-    merge_ids = [int(mid) for mid in item.get("merge_ids", [])]
+    keep = ledger.scoped("fact", keep_id, item.get("project") or None)
+    if not keep:
+        raise ValueError(f"#{keep_id} 在本项目不存在")
+    merge_ids = [mid for mid in (int(m) for m in item.get("merge_ids", []))
+                 if mid != keep_id and ledger.scoped("fact", mid, keep["project"])]
+    if not merge_ids:
+        raise ValueError(f"要合并到 #{keep_id} 的条目在本项目不存在")
     append_text = item.get("append_text", "").strip()
     reason = item.get("reason", "").strip()
     source = ", ".join(f"#{mid}" for mid in merge_ids)
@@ -1082,6 +1023,11 @@ def _apply_review_action(item: dict):
         )
         return
     item_id = int(item["id"])
+    # 卡片点击时再按项目核对一次（旧卡片没有项目时不限）
+    scope = item.get("project") or None
+    target = ledger.scoped("todo" if kind == "todo" else "fact", item_id, scope)
+    if not target or (kind == "risk" and target.get("dimension") != "risk"):
+        raise ValueError(f"#{item_id} 在本项目不存在")
     if kind == "risk" and action == "close":
         db.update_risk(item_id, status="closed")
     elif kind == "fact" and action == "archive":
@@ -1117,285 +1063,6 @@ def _card_review_action_all(value: dict, chat_id: str) -> dict:
         return feishu.card_action_saved_response(prev_saved + len(pending))
     db.clear_pending_actions(chat_id)
     return feishu.card_action_skipped_response()
-
-
-def _extract_command_candidates(text: str, sender_open_id: str,
-                                project: str | None) -> list[dict]:
-    # Legacy command extraction — kept for potential future use but no longer called in main flow.
-    return []
-    candidates: list[dict] = []
-    seen: set[str] = set()
-    user_role = (db.get_user(sender_open_id) or {}).get("role", "")
-    allowed = (
-        re.compile(r"^/admin\s+fact\s+update\s+\d+\s+(status|owner|priority|due_date|title|body)\s+.+$", re.I),
-        re.compile(r"^/admin\s+fact\s+archive\s+\d+\s*$", re.I),
-        re.compile(r"^/admin\s+fact\s+add\s+(risk|issue|milestone|decision|team|client|knowledge|process|org)\s+.+$", re.I),
-        re.compile(r"^/risk\s+add\s+(risk|issue|blocker|dependency)\s+(high|medium|low)\s+.+$", re.I),
-        re.compile(r"^/risk\s+owner\s+\d+\s+.+$", re.I),
-        re.compile(r"^/risk\s+(close|reopen)\s+\d+\s*$", re.I),
-        re.compile(r"^/todo\s+update\s+\d+\s+(title|body|priority|owner|due_date)\s+.+$", re.I),
-        re.compile(r"^/todo\s+(done|cancel)\s+\d+\s*$", re.I),
-        re.compile(r"^/todo\s+(?!list\b|show\b|help\b).+", re.I),
-    )
-    def describe_command(cmd: str) -> str:
-        m = re.match(r"^/risk\s+owner\s+(\d+)\s+(.+)$", cmd, re.I)
-        if m:
-            rid = int(m.group(1))
-            new_owner = m.group(2).strip()
-            fact = db.get_fact(rid)
-            if fact:
-                old_owner = fact.get("owner") or "未设置"
-                return f"目标：风险 #{rid}《{fact.get('title','')}》；负责人：{old_owner} -> {new_owner}"
-            return f"目标：风险 #{rid}（未找到详情）"
-
-        m = re.match(r"^/risk\s+(close|reopen)\s+(\d+)$", cmd, re.I)
-        if m:
-            action = m.group(1).lower()
-            rid = int(m.group(2))
-            fact = db.get_fact(rid)
-            if fact:
-                status = fact.get("status") or "unknown"
-                target = "closed" if action == "close" else "open"
-                return f"目标：风险 #{rid}《{fact.get('title','')}》；状态：{status} -> {target}"
-            return f"目标：风险 #{rid}（未找到详情）"
-
-        m = re.match(r"^/admin\s+fact\s+update\s+(\d+)\s+([a-z_]+)\s+(.+)$", cmd, re.I)
-        if m:
-            fid = int(m.group(1))
-            field = m.group(2).lower()
-            new_val = m.group(3).strip()
-            fact = db.get_fact(fid)
-            if fact:
-                old_val = fact.get(field) if field in fact.keys() else ""
-                old_show = old_val if old_val not in (None, "") else "未设置"
-                return f"目标：#{fid}《{fact.get('title','')}》；{field}：{old_show} -> {new_val}"
-            return f"目标：事实 #{fid}（未找到详情）"
-
-        m = re.match(r"^/admin\s+fact\s+archive\s+(\d+)$", cmd, re.I)
-        if m:
-            fid = int(m.group(1))
-            fact = db.get_fact(fid)
-            if fact:
-                return f"目标：#{fid}《{fact.get('title','')}》；状态 -> archived"
-            return f"目标：事实 #{fid}（未找到详情）"
-
-        m = re.match(r"^/todo\s+update\s+(\d+)\s+([a-z_]+)\s+(.+)$", cmd, re.I)
-        if m:
-            tid = int(m.group(1))
-            field = m.group(2).lower()
-            new_val = m.group(3).strip()
-            todo = db.get_todo(tid)
-            if todo:
-                old_val = todo.get(field) if field in todo.keys() else ""
-                old_show = old_val if old_val not in (None, "") else "未设置"
-                return f"目标：#T{tid}《{todo.get('title','')}》；{field}：{old_show} -> {new_val}"
-            return f"目标：待办 #T{tid}（未找到详情）"
-
-        m = re.match(r"^/todo\s+(done|cancel)\s+(\d+)$", cmd, re.I)
-        if m:
-            action = m.group(1).lower()
-            tid = int(m.group(2))
-            todo = db.get_todo(tid)
-            if todo:
-                status = "done" if action == "done" else "cancelled"
-                return f"目标：#T{tid}《{todo.get('title','')}》；状态 -> {status}"
-            return f"目标：待办 #T{tid}（未找到详情）"
-
-        m = re.match(r"^/todo\s+(.+?)\s+(risk|plan)\s+(\d+)\s*$", cmd, re.I)
-        if m:
-            bind_type = m.group(2).lower()
-            bind_id = int(m.group(3))
-            if bind_type == "risk":
-                fact = db.get_fact(bind_id)
-                if fact:
-                    return f"关联：风险 #{bind_id}《{fact.get('title','')}》"
-            if bind_type == "plan":
-                fact = db.get_fact(bind_id)
-                if fact:
-                    return f"关联：里程碑 #{bind_id}《{fact.get('title','')}》"
-            return f"关联：{bind_type} #{bind_id}"
-
-        # Generic fallback: extract first numeric ID and try to resolve entity title.
-        nums = re.findall(r"\b\d+\b", cmd)
-        if nums:
-            item_id = int(nums[0])
-            if cmd.startswith("/todo"):
-                todo = db.get_todo(item_id)
-                if todo:
-                    return f"目标：#T{item_id}《{todo.get('title','')}》"
-            fact = db.get_fact(item_id)
-            if fact:
-                return f"目标：#{item_id}《{fact.get('title','')}》"
-            return f"目标：#{item_id}（未找到详情）"
-
-        return ""
-
-    def target_of_command(cmd: str) -> tuple[str, int] | tuple[None, None]:
-        m = re.match(r"^/risk\s+(owner|close|reopen)\s+(\d+)\b", cmd, re.I)
-        if m:
-            return "risk", int(m.group(2))
-        m = re.match(r"^/admin\s+fact\s+(update|archive)\s+(\d+)\b", cmd, re.I)
-        if m:
-            return "fact", int(m.group(2))
-        m = re.match(r"^/todo\s+(update|done|cancel)\s+(\d+)\b", cmd, re.I)
-        if m:
-            return "todo", int(m.group(2))
-        return None, None
-
-    for line in text.splitlines():
-        cmd = line.strip().strip("`")
-        cmd = re.sub(r"^[-*•]\s+", "", cmd)
-        cmd = re.sub(r"^\d+[.)、]\s+", "", cmd)
-        cmd = cmd.strip().strip("`")
-        if cmd.startswith("[AUTO]"):
-            cmd = cmd[len("[AUTO]"):].strip()
-        if not cmd.startswith(("/admin", "/risk", "/todo")):
-            continue
-        if cmd.startswith("/admin") and user_role != "super_admin":
-            continue
-        if not any(pattern.match(cmd) for pattern in allowed):
-            continue
-        if cmd in seen:
-            continue
-        seen.add(cmd)
-        if cmd.startswith("/admin fact update"):
-            title = "更新知识库字段"
-        elif cmd.startswith("/admin fact archive"):
-            title = "归档知识库条目"
-        elif cmd.startswith("/admin fact add"):
-            title = "新增知识库条目"
-        elif cmd.startswith("/risk add"):
-            title = "新增风险"
-        elif cmd.startswith("/risk owner"):
-            title = "更新风险负责人"
-        elif re.match(r"^/risk\s+(close|reopen)\b", cmd, re.I):
-            title = "更新风险状态"
-        elif cmd.startswith("/todo update"):
-            title = "更新待办"
-        elif re.match(r"^/todo\s+(done|cancel)\b", cmd, re.I):
-            title = "处理待办"
-        else:
-            title = "新增待办"
-        target_kind, target_id = target_of_command(cmd)
-        target_meta: dict = {}
-        if target_kind == "risk" and target_id:
-            fact = db.get_fact(int(target_id))
-            if fact:
-                target_meta = {
-                    "id": int(fact.get("id", 0) or 0),
-                    "title": fact.get("title", ""),
-                    "type": fact.get("type", ""),
-                    "priority": fact.get("priority", ""),
-                    "owner": fact.get("owner", ""),
-                    "due_date": fact.get("due_date", ""),
-                }
-        command_type = "other"
-        if cmd.startswith("/risk"):
-            command_type = "risk"
-        elif cmd.startswith("/todo"):
-            command_type = "todo"
-        elif cmd.startswith("/admin fact"):
-            command_type = "fact"
-        candidates.append({
-            "command": cmd,
-            "title": title,
-            "description": describe_command(cmd),
-            "target_kind": target_kind or "",
-            "target_id": int(target_id) if target_id else 0,
-            "target_meta": target_meta,
-            "command_type": command_type,
-            "status": "pending",
-            "sender_open_id": sender_open_id,
-            "project": project,
-        })
-    return candidates[:10]
-
-
-def _execute_confirmed_command(item: dict) -> str:
-    cmd = item.get("command", "").strip()
-    project = item.get("project")
-    sender_open_id = item.get("sender_open_id", "")
-    if cmd.startswith("/admin"):
-        return _handle_admin(cmd, sender_open_id, project, "")
-    if cmd.startswith("/risk"):
-        args = cmd.split(None, 1)[1].split() if len(cmd.split(None, 1)) > 1 else []
-        return _handle_admin_risk(args, project=project)
-    if cmd.startswith("/todo"):
-        return _handle_todo(cmd, project=project)
-    raise ValueError(f"unsupported command: {cmd}")
-
-
-def _get_command_list(chat_id: str) -> list[dict]:
-    return db.get_pending_commands(chat_id)
-
-
-def _save_command_list(chat_id: str, items: list[dict]):
-    db.save_pending_commands(chat_id, items)
-
-
-def _count_processed_commands(items: list[dict]) -> int:
-    return sum(1 for x in items if x.get("status") in ("saved", "skipped"))
-
-
-def _build_command_preview(item: dict) -> str:
-    if item.get("suggestion_kind") == "fact":
-        fact_item = item.get("fact_item", {}) or {}
-        ftype = fact_item.get("type", "knowledge")
-        content = fact_item.get("content", "")
-        action = fact_item.get("action", "new")
-        if action == "update":
-            fid = fact_item.get("fact_id")
-            ftitle = fact_item.get("fact_title", "")
-            return (
-                f"**建议类型**\n知识库更新\n\n"
-                f"**目标**\n#{fid} {ftitle}\n\n"
-                f"**变更点**\n追加信息：{content[:300]}"
-            )
-        return (
-            f"**建议类型**\n知识库新增\n\n"
-            f"**分类**\n{ftype}\n\n"
-            f"**变更点**\n{content[:300]}"
-        )
-    cmd = item.get("command", "").strip()
-    lines = [f"**建议命令**\n`{cmd}`"]
-    lines.append(f"\n**说明**\n{item.get('description') or '—'}")
-    m = re.match(r"^/risk\s+owner\s+(\d+)\s+(.+)$", cmd, re.I)
-    if m:
-        rid = int(m.group(1))
-        new_owner = m.group(2).strip()
-        fact = db.get_fact(rid)
-        if fact:
-            lines.append(
-                f"\n**更新后预览（风险 #{rid}）**\n"
-                f"标题：{fact.get('title','')}\n"
-                f"负责人：~~{fact.get('owner') or '未设置'}~~ **{new_owner}**"
-            )
-        return "\n".join(lines)
-    m = re.match(r"^/admin\s+fact\s+update\s+(\d+)\s+([a-z_]+)\s+(.+)$", cmd, re.I)
-    if m:
-        fid = int(m.group(1)); field = m.group(2).lower(); new_val = m.group(3).strip()
-        fact = db.get_fact(fid)
-        if fact:
-            old = fact.get(field) if field in fact.keys() else ""
-            lines.append(
-                f"\n**更新后预览（条目 #{fid}）**\n"
-                f"标题：{fact.get('title','')}\n"
-                f"{field}：~~{old or '未设置'}~~ **{new_val}**"
-            )
-        return "\n".join(lines)
-    m = re.match(r"^/todo\s+update\s+(\d+)\s+([a-z_]+)\s+(.+)$", cmd, re.I)
-    if m:
-        tid = int(m.group(1)); field = m.group(2).lower(); new_val = m.group(3).strip()
-        todo = db.get_todo(tid)
-        if todo:
-            old = todo.get(field) if field in todo.keys() else ""
-            lines.append(
-                f"\n**更新后预览（待办 #T{tid}）**\n"
-                f"标题：{todo.get('title','')}\n"
-                f"{field}：~~{old or '未设置'}~~ **{new_val}**"
-            )
-        return "\n".join(lines)
-    return "\n".join(lines + ["\n**更新后预览**\n请按命令执行结果为准。"])
 
 
 # ── AI 建议（===SUGGESTIONS===）解析与保存 ──────────────────────
@@ -1443,6 +1110,7 @@ def _save_suggestion_item(item: dict, actor: str = "") -> bool:
                 "merge_ids":   item.get("merge_ids", []),
                 "append_text": item.get("append_text", ""),
                 "reason":      item.get("reason", ""),
+                "project":     project,
             })
         elif kind == "review_action":
             _apply_review_action({
@@ -1837,7 +1505,7 @@ async def _handle_bot_menu(event: dict):
 
         # open_id 作为 chat_id（菜单事件无 chat_id，group binding 不适用，回落到用户绑定项目）
         chat_id = open_id
-        project = _resolve_project(chat_id, user)
+        project = _resolve_project(chat_id, user, "p2p")
 
         if event_key == "clear_chat":
             # 菜单事件无 chat_id，需通过 open_id 反查用户曾发过消息的所有 chat_id
@@ -1946,15 +1614,15 @@ async def _handle_bot_menu(event: dict):
 
 
 def _resolve_project(chat_id: str, user: dict, chat_type: str = "group") -> str | None:
-    """确定本次对话的项目：群聊绑定 > 用户绑定 > 管理员返回 None（全量）> 未绑定标记。
-    只有群聊（chat_type=group）才查 chat_bindings；单聊跟着"人"走。
-    未绑定的非管理员返回 access.UNBOUND_PROJECT（已关闭、无数据），项目命令和工具据此提示先绑定，
+    """确定本次对话的项目。
+    群聊只看群绑定：没绑定的群返回 access.UNBOUND_PROJECT，不拿提问人自己的项目回答（群里人人看得到）；
+    PM/管理员在没绑定的群里发消息时由 _message_project 把群绑定到其当前项目。
+    单聊跟着"人"走：用户绑定 > 管理员返回 None（全量）> 未绑定标记。
+    未绑定时返回 access.UNBOUND_PROJECT（已关闭、无数据），项目命令和工具据此提示先绑定，
     不能返回空值：台账查询把空项目当作全部项目。
     """
     if chat_type == "group":
-        binding = db.get_chat_binding(chat_id)
-        if binding:
-            return binding
+        return db.get_chat_binding(chat_id) or access.UNBOUND_PROJECT
     p = user.get("project", "")
     if p:
         return p
@@ -1964,6 +1632,12 @@ def _resolve_project(chat_id: str, user: dict, chat_type: str = "group") -> str 
 
 
 _UNBOUND_REPLY = "你还没有绑定项目，项目信息不可查。发 /start 查看项目并申请加入。"
+_UNBOUND_GROUP_REPLY = ("本群还没有绑定项目，项目信息不可查。请项目经理在群里发一条消息自动绑定，"
+                        "或由管理员发 /admin project bind [项目名]。")
+
+
+def _unbound_reply(chat_type: str) -> str:
+    return _UNBOUND_GROUP_REPLY if chat_type == "group" else _UNBOUND_REPLY
 
 
 def _get_or_init_user(open_id: str, name: str) -> dict:
@@ -2397,7 +2071,7 @@ async def _dispatch_command(parsed: commands.Parsed, chat_id: str, chat_type: st
         if cmd.uses_project:
             inv.project = await _message_project(chat_id, chat_type, user)
         if cmd.needs_bound_project and access.is_unbound(inv.project):
-            reply = _UNBOUND_REPLY
+            reply = _unbound_reply(chat_type)
         else:
             reply = await cmd.handler(inv)
     if reply is not None:
@@ -2751,77 +2425,6 @@ async def _clarify_and_respond(chat_id: str, sender_oid: str, user: dict,
         log.exception("_clarify_and_respond error chat_id=%s", chat_id)
 
 
-async def _extract_and_card(chat_id: str, text: str, project: str = "默认"):
-    return  # Replaced by ===SUGGESTIONS=== flow in AI response
-    try:
-        items = await ai_client.extract_facts(text)
-        if not items:
-            return
-        enriched = []
-        for item in items:
-            similar = db.find_similar_fact(item["type"], item["content"])
-            if similar:
-                enriched.append({
-                    **item,
-                    "action": "update",
-                    "fact_id": similar["id"],
-                    "fact_title": similar["title"],
-                    "project": project,
-                })
-            else:
-                enriched.append({**item, "action": "new", "project": project})
-        existing = db.get_pending_commands(chat_id)
-        fact_suggestions = []
-        for item in enriched[:10]:
-            title = "更新知识库条目" if item.get("action") == "update" else "新增知识库条目"
-            desc = (f"目标：#{item.get('fact_id')}《{item.get('fact_title','')}》"
-                    if item.get("action") == "update"
-                    else f"类型：{item.get('type','knowledge')}")
-            fact_suggestions.append({
-                "suggestion_kind": "fact",
-                "title": title,
-                "description": desc,
-                "command_type": "fact",
-                "status": "pending",
-                "fact_item": item,
-            })
-        merged = existing + fact_suggestions
-        db.save_pending_commands(chat_id, merged)
-        # Avoid duplicate cards: if command suggestions already produced a card in this turn,
-        # only merge data into pending list and do not send a second card here.
-        if existing:
-            return
-        sent = await feishu.send_command_confirm_card(chat_id, merged, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        if not sent:
-            await feishu.send_reply(
-                chat_id,
-                "检测到可保存的知识条目，但确认卡片发送失败。请回复“保存”直接入库，或稍后重试。",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
-            )
-    except Exception:
-        log.exception("extract_and_card error")
-
-
-async def _extract_todos_and_card(chat_id: str, text: str, project: str = "默认"):
-    return  # Replaced by ===SUGGESTIONS=== flow in AI response
-    try:
-        todos = await ai_client.extract_todo_intent(text)
-        if not todos:
-            return
-        for t in todos:
-            t["project"] = project
-        db.save_pending_todos(chat_id, todos)
-        sent = await feishu.send_todo_confirm_card(chat_id, todos, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        if not sent:
-            await feishu.send_reply(
-                chat_id,
-                "检测到待办建议，但确认卡片发送失败。请回复“保存”直接入库，或稍后重试。",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
-            )
-    except Exception:
-        log.exception("extract_todos_and_card error")
-
-
 # ── Todo 命令（PM / 管理员）─────────────────────────────────
 
 
@@ -2851,45 +2454,24 @@ def _handle_todo(text: str, project: str | None = "默认") -> str:
             rows = db.list_todos(status="open", project=project)
         return feishu.build_todo_list_card([dict(r) for r in rows])
 
-    if sub == "done" and len(parts) >= 2 and parts[1].isdigit():
-        tid = int(parts[1])
-        todo = db.get_todo(tid)
-        if not todo:
-            return f"找不到待办 #T{tid}"
-        db.update_todo(tid, status="done")
-        return f"✅ #T{tid} 已完成：{todo['title']}"
-
-    if sub == "cancel" and len(parts) >= 2 and parts[1].isdigit():
-        tid = int(parts[1])
-        todo = db.get_todo(tid)
-        if not todo:
-            return f"找不到待办 #T{tid}"
-        db.update_todo(tid, status="cancelled")
-        return f"↩ #T{tid} 已取消：{todo['title']}"
-
-    if sub == "show" and len(parts) >= 2:
+    # done/cancel 后面不是编号时按新建待办处理（如「/todo done 清单整理」），与原行为一致
+    if len(parts) >= 2 and (sub in ("show", "update") or (sub in ("done", "cancel") and parts[1].isdigit())):
         if not parts[1].isdigit():
             return "ID 必须是数字"
         tid = int(parts[1])
-        todo = db.get_todo(tid)
+        todo = ledger.scoped("todo", tid, project)
         if not todo:
             return f"找不到待办 #T{tid}"
-        todo = dict(todo)
-        source_fact = db.get_fact(todo["source_fact_id"]) if todo.get("source_fact_id") else None
-        plan_fact = db.get_fact(todo["plan_id"]) if todo.get("plan_id") else None
-        return feishu.build_todo_show_card(
-            todo,
-            dict(source_fact) if source_fact else None,
-            dict(plan_fact) if plan_fact else None,
-        )
-
-    if sub == "update" and len(parts) >= 3:
-        if not parts[1].isdigit():
-            return "ID 必须是数字"
-        tid = int(parts[1])
-        todo = db.get_todo(tid)
-        if not todo:
-            return f"找不到待办 #T{tid}"
+        if sub in ("done", "cancel"):
+            status = "done" if sub == "done" else "cancelled"
+            db.update_todo(tid, status=status)
+            return f"✅ #T{tid} 已完成：{todo['title']}" if sub == "done" else f"↩ #T{tid} 已取消：{todo['title']}"
+        if sub == "show":
+            source_fact = ledger.scoped("fact", todo["source_fact_id"], project) if todo.get("source_fact_id") else None
+            plan_fact = ledger.scoped("fact", todo["plan_id"], project) if todo.get("plan_id") else None
+            return feishu.build_todo_show_card(todo, source_fact, plan_fact)
+        if len(parts) < 3:
+            return _TODO_HELP
         field = parts[2].lower()
         allowed_fields = {"title", "body", "priority", "owner", "due_date"}
         if field not in allowed_fields:
@@ -2911,6 +2493,8 @@ def _handle_todo(text: str, project: str | None = "默认") -> str:
         btype = m.group(1).lower()
         bid   = int(m.group(2))
         content = content[:m.start()].strip()
+        if not ledger.scoped("fact", bid, project):
+            return f"找不到{'风险' if btype == 'risk' else '里程碑'} #{bid}"
         if btype == "risk":
             source_fact_id = bid
         else:
@@ -2971,21 +2555,6 @@ async def _handle_admin_fact_decompose(text: str, chat_id: str = "", requested_b
     for tid, title in saved:
         lines.append(f"  #T{tid} {title}")
     return "\n".join(lines)
-
-
-def _strip_action_command_lines(text: str) -> str:
-    """Hide raw action commands from AI visible reply; keep them for card extraction only."""
-    kept: list[str] = []
-    for line in text.splitlines():
-        s = line.strip()
-        normalized = re.sub(r"^[-*\d\.\)\s]+", "", s)
-        if normalized.startswith("[AUTO]"):
-            normalized = normalized[len("[AUTO]"):].strip()
-        if normalized.startswith(("/todo", "/risk", "/admin")):
-            continue
-        kept.append(line)
-    out = "\n".join(kept).strip()
-    return out or "我已整理出待处理建议，请在确认卡片中逐条处理。"
 
 
 async def _run_review_and_broadcast(mode: str | None = None, project: str = "") -> tuple[str | None, int, int]:
@@ -3358,11 +2927,11 @@ def _handle_schedule(args: list[str], project: str | None = "默认") -> str | d
             fid = int(args[1])
         except ValueError:
             return "ID 必须是数字"
-        fact = db.get_fact(fid)
+        fact = ledger.scoped("fact", fid, project)
         if not fact or fact.get("type") != "milestone":
             return f"找不到里程碑 #{fid}"
-        open_todos = db.list_todos(status="open", plan_id=fid)
-        return feishu.build_milestone_show_card(dict(fact), [dict(t) for t in open_todos])
+        open_todos = db.list_todos(status="open", plan_id=fid, project=project)
+        return feishu.build_milestone_show_card(fact, [dict(t) for t in open_todos])
 
     return _SCHEDULE_HELP
 
@@ -3376,38 +2945,25 @@ def _handle_admin_risk(args: list[str], project: str = "默认") -> str:
                              project=project)
         return feishu.build_risk_list_card([dict(r) for r in rows], filter_status)
 
-    if sub == "show" and len(args) >= 2:
+    if sub in ("show", "close", "reopen", "owner") and len(args) >= 2:
         try:
             rid = int(args[1])
         except ValueError:
             return "ID 必须是数字"
-        fact = db.get_fact(rid)
+        fact = ledger.scoped("fact", rid, project)
         if not fact or fact.get("dimension") != "risk":
             return f"找不到风险 #{rid}"
-        open_todos = db.list_todos(status="open", source_fact_id=rid)
-        return feishu.build_risk_show_card(dict(fact), [dict(t) for t in open_todos])
-
-    if sub == "close" and len(args) >= 2:
-        try:
-            rid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        db.update_risk(rid, status="closed")
-        return f"✓ 已关闭 #{rid}"
-
-    if sub == "reopen" and len(args) >= 2:
-        try:
-            rid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
-        db.update_risk(rid, status="open")
-        return f"✓ 已重新打开 #{rid}"
-
-    if sub == "owner" and len(args) >= 3:
-        try:
-            rid = int(args[1])
-        except ValueError:
-            return "ID 必须是数字"
+        if sub == "show":
+            open_todos = db.list_todos(status="open", source_fact_id=rid, project=project)
+            return feishu.build_risk_show_card(fact, [dict(t) for t in open_todos])
+        if sub == "close":
+            db.update_risk(rid, status="closed")
+            return f"✓ 已关闭 #{rid}"
+        if sub == "reopen":
+            db.update_risk(rid, status="open")
+            return f"✓ 已重新打开 #{rid}"
+        if len(args) < 3:
+            return _RISK_HELP
         owner = " ".join(args[2:])
         db.update_risk(rid, owner=owner)
         return f"✓ 已设置 #{rid} 负责人为 {owner}"

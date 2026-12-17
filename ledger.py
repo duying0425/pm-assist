@@ -21,6 +21,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Callable, NamedTuple
 
+import access
 import db
 import workspace
 
@@ -152,11 +153,20 @@ def _existing(target_type: str, raw: dict, project: str) -> dict:
         raise ValueError("缺少 id（先用查询工具确认）")
     if not value.isdecimal() or len(value) > 18:
         raise ValueError(f"id={raw.get('id')} 不是条目编号")
-    getter = db.get_fact if target_type == "fact" else db.get_todo
-    record = getter(int(value))
-    if not record or (project and record["project"] != project):
+    record = scoped(target_type, int(value), project or None)
+    if not record:
         raise ValueError(f"id={raw['id']} 在本项目不存在")
     return record
+
+
+def scoped(target_type: str, item_id: int, project: str | None) -> dict | None:
+    """按编号取事项（fact）或待办（todo），只在属于本项目时返回（access.in_project）。
+
+    模型建议、命令、卡片和洗盘按编号改台账前都经这里，保证一个项目里改不到别的项目。"""
+    getter = db.get_fact if target_type == "fact" else db.get_todo
+    record = getter(item_id)
+    record = dict(record) if record else None
+    return record if access.in_project(record, project) else None
 
 
 def _update(target_type: str, raw: dict, project: str) -> dict:

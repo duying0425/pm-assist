@@ -38,6 +38,11 @@ def _staff(ctx: Ctx):
     return ctx.role == "pm"
 
 
+def _ledger_pm(ctx: Ctx):
+    """全部台账（待办、风险、决策）只在 PM 视角下给：群聊里谁问都按成员视角（access.ledger_viewer）。"""
+    return access.ledger_viewer(ctx.user, ctx.chat_type) == "pm"
+
+
 def file_projects(ctx: Ctx) -> list[str]:
     """Projects whose bound directory the model may read for this user, in a private chat."""
     if "file_projects" not in ctx.cache:
@@ -126,8 +131,8 @@ def resolve_project(ctx: Ctx, name: str | None, *, files: bool = False, user: di
         raise ToolError("invalid_argument", "请在 project 参数中指定项目。", "可查文件的项目：" + "、".join(options))
     own = ctx.project if ctx.chat_type == "group" else user.get("project") or ctx.project
     if not own or access.is_unbound(own):
-        raise ToolError("not_bound", "当前用户还没有绑定项目，不能查询项目台账、会议或提出入库建议。",
-                        "告诉用户发 /start 查看项目并申请加入；公司组织结构可用 query_people（不传 project）查询。")
+        raise ToolError("not_bound", access.unbound_hint(ctx.chat_type) + "。不能查询项目台账、会议或提出入库建议。",
+                        "照此告诉用户；公司组织结构可用 query_people（不传 project）查询。")
     if ctx.chat_type == "group":
         if name and name != own:
             raise ToolError("no_permission", f"群聊只能查询本群对应的项目「{own}」。")
@@ -305,7 +310,7 @@ def _brief(row, keys, body_chars):
        "source_fact_id": {"type": "integer"}, "plan_id": {"type": "integer"},
        "sort": {"type": "string", "enum": ["priority", "due", "updated", "created"]},
        "limit": {"type": "integer", "description": "默认 30，最多 100"}, "project": _PROJECT},
-      offer=_staff, limit=24000)
+      offer=_ledger_pm, limit=24000)
 def query_todos(args, ctx):
     project = resolve_project(ctx, args.get("project"))
     single = "id" in args
@@ -354,12 +359,14 @@ def query_facts(args, ctx):
     project = resolve_project(ctx, args.get("project"), user=user)
     dimensions = [args["dimension"]] if args.get("dimension") else None
     types = [args["type"]] if args.get("type") else None
-    allowed = access.fact_dimensions(user)
+    allowed = access.fact_dimensions(user, ctx.chat_type)
     if allowed:
         asked = set(dimensions or []) | {db.TYPE_TO_DIMENSION.get(t, "scope") for t in types or []}
         if asked - set(allowed):
-            raise ToolError("no_permission", "项目成员只能查询里程碑、人员、相关方和知识类信息。",
-                            "风险、决策和待办请联系项目经理。")
+            who = "群聊里" if ctx.chat_type == "group" else "项目成员"
+            raise ToolError("no_permission", f"{who}只能查询里程碑、人员、相关方和知识类信息。",
+                            "风险、决策和待办请项目经理私聊查询。" if ctx.chat_type == "group"
+                            else "风险、决策和待办请联系项目经理。")
         dimensions = dimensions or list(allowed)
     single = "id" in args
     result = db.query_facts(project, ids=[args["id"]] if single else None, types=types, dimensions=dimensions,

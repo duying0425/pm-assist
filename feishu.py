@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 import httpx
 
+import access
 import routing
 
 _token_cache: dict = {"value": None, "expires_at": 0}
@@ -135,19 +136,6 @@ async def send_text_to_user(open_id: str, text: str, app_id: str, app_secret: st
                 raise RuntimeError(f"Feishu message send failed (code={code})")
 
 
-async def send_text(chat_id: str, text: str, app_id: str, app_secret: str):
-    token = await get_tenant_token(app_id, app_secret)
-    async with httpx.AsyncClient() as client:
-        for chunk in _split(text, 4000):
-            await client.post(
-                f"{FEISHU_BASE}/im/v1/messages",
-                headers={"Authorization": f"Bearer {token}"},
-                params={"receive_id_type": "chat_id"},
-                json={"receive_id": chat_id, "msg_type": "text",
-                      "content": json.dumps({"text": chunk})},
-            )
-
-
 async def send_card_to_user(open_id: str, card: dict, app_id: str, app_secret: str):
     """向指定用户发送交互卡片（直接消息）。"""
     token = await get_tenant_token(app_id, app_secret)
@@ -159,34 +147,6 @@ async def send_card_to_user(open_id: str, card: dict, app_id: str, app_secret: s
             json={"receive_id": open_id, "msg_type": "interactive",
                   "content": _dumps(card)},
         )
-
-
-async def send_text_return_id(chat_id: str, text: str, app_id: str, app_secret: str) -> str:
-    """Send a text message and return its message_id (empty string on failure)."""
-    token = await get_tenant_token(app_id, app_secret)
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{FEISHU_BASE}/im/v1/messages",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": "chat_id"},
-            json={"receive_id": chat_id, "msg_type": "text",
-                  "content": json.dumps({"text": text})},
-        )
-        return resp.json().get("data", {}).get("message_id", "")
-
-
-async def update_message_text(message_id: str, text: str, app_id: str, app_secret: str) -> bool:
-    """Update an existing text message in-place (Feishu PATCH body API). Returns True on success."""
-    if not message_id:
-        return False
-    token = await get_tenant_token(app_id, app_secret)
-    async with httpx.AsyncClient() as client:
-        resp = await client.patch(
-            f"{FEISHU_BASE}/im/v1/messages/{message_id}/body",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"content": json.dumps({"text": text[:4000]})},
-        )
-        return resp.status_code == 200
 
 
 async def get_user_name(open_id: str, app_id: str, app_secret: str) -> str:
@@ -669,20 +629,6 @@ def build_merge_confirm_card(merges: list[dict], chat_id: str,
     return _card(elements, header=_header(title_text, header_color), forward=False)
 
 
-async def send_merge_confirm_card(chat_id: str, merges: list[dict],
-                                  app_id: str, app_secret: str):
-    token = await get_tenant_token(app_id, app_secret)
-    card = build_merge_confirm_card(merges, chat_id)
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            f"{FEISHU_BASE}/im/v1/messages",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": "chat_id"},
-            json={"receive_id": chat_id, "msg_type": "interactive",
-                  "content": _dumps(card)},
-        )
-
-
 def card_merge_saved_response(count: int) -> dict:
     return _resp("success", f"已合并 {count} 组信息",
                  [_md(f"✅ 已合并 {count} 组信息。")])
@@ -780,20 +726,6 @@ def build_action_confirm_card(actions: list[dict], chat_id: str,
     ])
     header_color = "green" if saved_count > 0 else "blue"
     return _card(elements, header=_header(title_text, header_color), forward=False)
-
-
-async def send_action_confirm_card(chat_id: str, actions: list[dict],
-                                   app_id: str, app_secret: str):
-    token = await get_tenant_token(app_id, app_secret)
-    card = build_action_confirm_card(actions, chat_id)
-    async with httpx.AsyncClient() as client:
-        await client.post(
-            f"{FEISHU_BASE}/im/v1/messages",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"receive_id_type": "chat_id"},
-            json={"receive_id": chat_id, "msg_type": "interactive",
-                  "content": _dumps(card)},
-        )
 
 
 def card_action_saved_response(count: int) -> dict:

@@ -384,8 +384,9 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - 洗盘**必须带 project**：每次洗盘只处理一个项目的数据，报告按项目分开存储（`facts.project` = 项目名，旧存量 `project='system'` 自然失效）
 - 报告结构：六节纯自然语言（建议归档/合并/状态更新/潜在风险/建议新增待办/数据健康总结）+ 两节机器可读 JSON（`===MERGE_CANDIDATES_JSON===` / `===ACTION_CANDIDATES_JSON===`）
 - `report_only` 模式：发送报告 + 弹出确认卡片，人工操作，不自动执行任何数据变更
-- `direct` 模式：从 `action_candidates` JSON 自动执行动作（close/archive/done/cancel），不发确认卡片
-- 合法动作：`(risk,close)` / `(fact,archive)` / `(todo,done)` / `(todo,cancel)`；不执行 delete、新增、正文改写
+- `direct` 模式：从 `merge_candidates` / `action_candidates` JSON 自动执行本项目的合并和动作，与确认卡片走同一条写入路径（`_apply_merge_item` / `_apply_review_action`），不发确认卡片
+- 合法动作：`(risk,close)` / `(fact,archive)` / `(new_todo,add)`；不执行 delete、正文改写。洗盘输入不含待办，不再接受 `(todo,done)` / `(todo,cancel)`（模型给的待办编号只能是猜的）；上线前已发出的卡片里的待办动作仍按项目核对后执行
+- 所有编号都经 `ledger.scoped` 按本项目核对：提取候选时、自动执行时、卡片点击时各核一次；合并的保留条目和被合并条目须在同一项目
 - 管理员触发洗盘 → 遍历所有活跃项目逐一洗，各项目报告独立发送；PM 触发洗盘 → 仅洗自己绑定的项目（未绑定项目则报错）
 - 建议卡片：只发本人可审的项目（`access.review_projects`：PM 的当前和另外加入的项目；管理员只收自己加入的项目，未绑定项目的管理员收全部），一人一张；项目混排时每条注明项目，单项目卡的标题带项目名
 
@@ -408,6 +409,10 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 ```
 
 成员用 `query_facts` 查里程碑、人员、相关方和知识，并可用 `query_people` 查公司组织结构和本人项目相关人员。PM 私聊可查本人项目会议和本人私人会议；管理员在对话中与 PM 相同，跨项目查看只走 `/meeting` 等命令。群聊的人员工具限定在有权查看的绑定项目及公司组织结构。
+
+**群聊口径**：群聊只看群绑定，没绑定的群返回未绑定标记（`main._resolve_project`），不拿提问人自己的项目回答；PM/管理员在没绑定的群里发消息时仍自动绑定到其当前项目。群里的台账一律按成员视角（`access.ledger_viewer`：`MEMBER_DIMENSIONS`，不给 `query_todos`，风险、决策不可查，提示词里的台账概况也按此过滤），谁问都一样，包括本项目 PM 和管理员，与 `access.profile_viewer` 的群聊规则一致。
+
+**按编号改台账**：命令（`/todo`、`/risk`、`/schedule show`）、洗盘和模型建议按编号取条目都经 `ledger.scoped(target_type, id, project)`（判断在 `access.in_project`），条目不属于本次项目时按「找不到」处理；`project=None`（未绑定项目的管理员）不限项目。
 
 **AI 分解函数**：`decompose_risk(fact)` → 调用 AI 将 risk 条目拆解为 2-6 条可执行 todo（JSON 格式）
 
@@ -721,7 +726,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `approve_user` / `reject_user` | `update_user()` + DM 通知申请人 |
 | `merge_one` / `merge_all` | `_apply_merge_item`：`append_to_fact` + archive 被合入条目 |
 | `skip_merges` | `clear_pending_merges` |
-| `review_action_one` / `review_action_all` | `_apply_review_action`：risk.close / fact.archive / todo.done/cancel |
+| `review_action_one` / `review_action_all` | `_apply_review_action`：risk.close / fact.archive / todo.done/cancel（旧卡片），按条目所属项目核对 |
 | `skip_review_actions` | `clear_pending_actions` |
 | `view_risk_detail` | 原地更新为卡片9 |
 | `view_todo_detail` | 原地更新为卡片11 |

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
@@ -914,28 +913,6 @@ def list_facts(type_: str | None = None, dimension: str | None = None,
         ).fetchall()
 
 
-def find_similar_fact(type_: str, content: str, threshold: int = 2) -> dict | None:
-    words = {t for t in re.split(r'[\s，。、；：！？「」【】（）\[\],.!?;:()\-\n]+', content) if len(t) >= 2}
-    if not words:
-        return None
-    with get_conn() as conn:
-        candidates = conn.execute(
-            "SELECT id, type, title, body FROM facts WHERE status='active' AND type=?",
-            (type_,),
-        ).fetchall()
-    best_score, best = 0, None
-    for c in candidates:
-        c_words = {
-            t for t in re.split(r'[\s，。、；：！？「」【】（）\[\],.!?;:()\-\n]+',
-                                 c["title"] + " " + c["body"])
-            if len(t) >= 2
-        }
-        score = len(words & c_words)
-        if score > best_score:
-            best_score, best = score, dict(c)
-    return best if best_score >= threshold else None
-
-
 # ── 预设假设 CRUD ──────────────────────────────────────────
 
 def add_assumption(title: str, body: str, scope: str = "dept", scope_ref: str = "",
@@ -1591,24 +1568,6 @@ def get_full_context(project: str | None = None) -> dict:
 
 # ── 旧版兼容：知识库 / 风险文本（供 nightly review 等使用）───
 
-def get_knowledge_text() -> str:
-    ctx = get_full_context()
-    sections = []
-    if ctx["dept_assumptions"]:
-        sections.append("=== 部门预设 ===\n" + ctx["dept_assumptions"])
-    if ctx["project_assumptions"]:
-        sections.append("=== 项目背景 ===\n" + ctx["project_assumptions"])
-    if ctx["decisions"]:
-        sections.append("=== 决策记录 ===\n" + ctx["decisions"])
-    if ctx["references"]:
-        sections.append("=== 参考信息 ===\n" + ctx["references"])
-    return "\n\n".join(sections)
-
-
-def get_risks_text(project: str = "默认") -> str:
-    return get_full_context(project)["risks"]
-
-
 def get_all_facts_for_review(project: str) -> str:
     _TYPE_ZH = {
         "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
@@ -1763,24 +1722,12 @@ _ACTION_PENDING_PREFIX = "action|"
 _COMMAND_PENDING_PREFIX = "command|"
 
 
-def save_pending_todos(chat_id: str, todos: list[dict]):
-    save_pending(_TODO_PENDING_PREFIX + chat_id, todos)
-
-
 def get_pending_todos(chat_id: str) -> list[dict]:
     return get_pending(_TODO_PENDING_PREFIX + chat_id)
 
 
-def pop_pending_todo(chat_id: str, index: int) -> tuple[dict | None, list[dict]]:
-    return pop_pending_item(_TODO_PENDING_PREFIX + chat_id, index)
-
-
 def clear_pending_todos(chat_id: str):
     clear_pending(_TODO_PENDING_PREFIX + chat_id)
-
-
-def save_pending_merges(chat_id: str, merges: list[dict]):
-    save_pending(_MERGE_PENDING_PREFIX + chat_id, merges)
 
 
 def get_pending_merges(chat_id: str) -> list[dict]:
@@ -1793,10 +1740,6 @@ def pop_pending_merge(chat_id: str, index: int) -> tuple[dict | None, list[dict]
 
 def clear_pending_merges(chat_id: str):
     clear_pending(_MERGE_PENDING_PREFIX + chat_id)
-
-
-def save_pending_actions(chat_id: str, actions: list[dict]):
-    save_pending(_ACTION_PENDING_PREFIX + chat_id, actions)
 
 
 def get_pending_actions(chat_id: str) -> list[dict]:
@@ -1817,10 +1760,6 @@ def save_pending_commands(chat_id: str, commands: list[dict]):
 
 def get_pending_commands(chat_id: str) -> list[dict]:
     return get_pending(_COMMAND_PENDING_PREFIX + chat_id)
-
-
-def pop_pending_command(chat_id: str, index: int) -> tuple[dict | None, list[dict]]:
-    return pop_pending_item(_COMMAND_PENDING_PREFIX + chat_id, index)
 
 
 def clear_pending_commands(chat_id: str):
