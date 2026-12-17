@@ -30,6 +30,7 @@ import intake
 import ledger
 import mcp_server
 import memory
+import notify
 import onboarding
 import ops
 import people
@@ -158,7 +159,7 @@ async def _morning_review_and_report():
                 continue
             card = feishu.build_morning_report_card(name, status_text, review_text, today,
                                                     extra=onboarding.report_section(name))
-            await _send_to(recipients, card)
+            await _send_to(recipients, card, name)
             await adoption.deliver(name)      # 已有项目的接入卡随早报发，不另外打扰
         # 兜底：没有在用项目时，给 NOTIFY 发一张空卡
         if not projects:
@@ -181,10 +182,9 @@ async def _run_reports(project: str, run_mode: str, results: list) -> tuple[str 
     return (status.body if status.status == "ok" else None), review_text
 
 
-async def _send_to(open_ids, message):
-    for uid in open_ids:
-        if uid:
-            await feishu.send_reply_to_user(uid, message, FEISHU_APP_ID, FEISHU_APP_SECRET)
+async def _send_to(open_ids, message, project: str = ""):
+    """洗盘、状态汇报和早报：经发件箱发给多人。"""
+    await notify.push_many(open_ids, message, kind="report", project=project)
 
 
 def _report_recipients(project: str) -> set[str]:
@@ -232,6 +232,10 @@ async def _backup_db():
         await asyncio.to_thread(reports.prune)
     except Exception:
         log.exception("report pruning error")
+    try:
+        await asyncio.to_thread(notify.prune)
+    except Exception:
+        log.exception("outbox pruning error")
 
 
 async def _scan_sources():
@@ -248,8 +252,11 @@ async def _scan_sources():
         log.exception("absorb planning error")
 
 
-async def _send_card_to_user(open_id: str, card: dict):
-    await feishu.send_reply_to_user(open_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
+def _pusher(kind: str):
+    """注入给各模块的私聊推送：(open_id, card) 经发件箱发出。"""
+    async def push(open_id: str, card: dict):
+        await notify.push(open_id, card, kind=kind)
+    return push
 
 
 async def _update_card(message_id: str, card: dict) -> bool:
@@ -278,9 +285,9 @@ async def _run_due_schedules():
             # 交接转来的任务可能还不知道发到哪个会话：先提醒本人，TA 私聊过一句之后照常回答
             chat_id = row["chat_id"] or await asyncio.to_thread(db.private_chat, row["open_id"])
             if not chat_id:
-                await feishu.send_reply_to_user(
+                await notify.push(
                     row["open_id"], f"⏰ 定时任务 #{row['id']}（{row['project']}）到时间了：{row['prompt']}\n\n"
-                    "要我现在查，把这句话直接发给我；以后到点我会直接给出结果。", FEISHU_APP_ID, FEISHU_APP_SECRET)
+                    "要我现在查，把这句话直接发给我；以后到点我会直接给出结果。", kind="schedule", project=row["project"])
                 continue
             # 按任务自己的项目执行；已经不在这个项目里时才用当前项目
             project = row["project"] if row["project"] in access.projects_of(user) else \
@@ -293,31 +300,16 @@ async def _run_due_schedules():
 
 
 async def _notify_service_status(message: str) -> None:
+    """服务上线、下线通知：经发件箱发给所有在用账号（并发，失败的由发件箱重试）。"""
     try:
         users = await asyncio.to_thread(db.list_users, status="active")
         recipients = [user["open_id"] for user in users if user["open_id"]]
         if not recipients:
             return
-
         # 在并发发送前预取 token，避免缓存过期时重复申请。
         await feishu.get_tenant_token(FEISHU_APP_ID, FEISHU_APP_SECRET)
-        slots = asyncio.Semaphore(8)
-
-        async def send(open_id: str) -> None:
-            async with slots:
-                await feishu.send_text_to_user(open_id, message, FEISHU_APP_ID, FEISHU_APP_SECRET)
-
-        results = await asyncio.gather(
-            *(send(open_id) for open_id in recipients), return_exceptions=True
-        )
-        failures = [result for result in results if isinstance(result, BaseException)]
-        if failures:
-            log.warning(
-                "Service status notice %s failed for %d of %d users: %s",
-                message, len(failures), len(recipients), failures[0],
-            )
-        else:
-            log.info("Service status notice %s sent to %d users", message, len(recipients))
+        ids = await notify.push_many(recipients, message, kind="service")
+        log.info("Service status notice %s queued for %d users", message, len(ids))
     except Exception:
         log.exception("Could not send service status notice: %s", message)
 
@@ -336,6 +328,7 @@ async def lifespan(app: FastAPI):
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_run_due_schedules, "interval", seconds=60, id="agent_schedules",
                        max_instances=1, coalesce=True)
+    _scheduler.add_job(notify.retry_due, "interval", minutes=1, id="outbox_retry", max_instances=1, coalesce=True)
     _scheduler.add_job(candidates.collect_and_push, "interval", minutes=10, id="candidates",
                        max_instances=1, coalesce=True)
     _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
@@ -344,17 +337,17 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(_scan_sources, "cron", hour=6, minute=30, id="source_scan")
     # 温故知新 2b：确认后的资料吸收逐个执行；确认卡在免打扰时段过后补发
     absorb.recover()
-    absorb.NOTIFY, absorb.UPDATE = _send_card_to_user, _update_card
+    absorb.NOTIFY, absorb.UPDATE = _pusher("absorb"), _update_card
     _scheduler.add_job(absorb.run_next, "interval", seconds=20, id="absorb_runs", max_instances=1, coalesce=True)
     _scheduler.add_job(absorb.push_requests, "interval", minutes=10, id="absorb_requests",
                        max_instances=1, coalesce=True)
     # 冷启动 P5b：启动卡、每日问题、停滞提醒、新用户欢迎卡和周小结
-    onboarding.NOTIFY = _send_card_to_user
+    onboarding.NOTIFY = _pusher("onboarding")
     _scheduler.add_job(onboarding.push, "interval", minutes=2, id="onboarding_push",
                        max_instances=1, coalesce=True)
     # 冷启动 P5c：起草档案与基线建档逐步执行，重启后从断点接着做
     bootstrap.recover()
-    bootstrap.NOTIFY = adoption.NOTIFY = _send_card_to_user
+    bootstrap.NOTIFY = adoption.NOTIFY = _pusher("onboarding")
     _scheduler.add_job(bootstrap.run_next, "interval", seconds=20, id="bootstrap_runs", max_instances=1, coalesce=True)
     _scheduler.add_job(bootstrap.tick, "interval", minutes=5, id="bootstrap_tick", max_instances=1, coalesce=True)
     _scheduler.start()
@@ -696,11 +689,11 @@ async def _handle_card_trigger(event: dict) -> dict:
                 # 加为另一个项目，当前项目和角色不变
                 if project and project not in access.projects_of(existing):
                     db.add_user_project(open_id, project)
-                    await feishu.send_reply_to_user(
+                    await notify.push(
                         open_id,
                         f"🎉 你加入项目「{project}」的申请已通过！\n"
                         f"当前项目仍是「{existing['project']}」，发 /project {project} 切换。",
-                        FEISHU_APP_ID, FEISHU_APP_SECRET,
+                        kind="account",
                     )
                     log.info("approved %s joining project %s", open_id, project)
                     return feishu.card_approved_response(name, existing.get("role", role), project)
@@ -717,11 +710,11 @@ async def _handle_card_trigger(event: dict) -> dict:
             db.update_user(open_id, role=role, project=project, status="active")
             onboarding.on_user_activated(open_id)
             role_zh = _ROLE_ZH.get(role, role)
-            await feishu.send_reply_to_user(
+            await notify.push(
                 open_id,
                 f"🎉 你的注册申请已通过！\n角色：{role_zh}\n项目：{project}\n\n"
                 f"现在可以直接 @Bot 与我对话了，发 /help 查看可用命令。",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
+                kind="account",
             )
             log.info("approved user %s name=%s role=%s project=%s", open_id, name, role, project)
             return feishu.card_approved_response(name, role, project)
@@ -734,9 +727,9 @@ async def _handle_card_trigger(event: dict) -> dict:
             if (existing and existing.get("status") == "active"
                     and project and project not in access.projects_of(existing)):
                 # 已注册的人加入另一个项目被拒：账号和已有项目不受影响
-                await feishu.send_reply_to_user(
+                await notify.push(
                     open_id, f"很抱歉，你加入项目「{project}」的申请未通过。如有疑问请联系管理员。",
-                    FEISHU_APP_ID, FEISHU_APP_SECRET,
+                    kind="account",
                 )
                 log.info("rejected %s joining project %s", open_id, project)
                 return feishu.card_rejected_response(name)
@@ -751,10 +744,10 @@ async def _handle_card_trigger(event: dict) -> dict:
                     }},
                 }
             db.update_user(open_id, status="rejected")
-            await feishu.send_reply_to_user(
+            await notify.push(
                 open_id,
                 f"很抱歉，你{f'加入「{project}」' if project else ''}的注册申请已被拒绝。如有疑问请联系管理员。",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
+                kind="account",
             )
             log.info("rejected user %s name=%s", open_id, name)
             return feishu.card_rejected_response(name)
@@ -788,10 +781,10 @@ async def _handle_card_trigger(event: dict) -> dict:
                 db.upsert_user(open_id, name=name, role="pm", project=proj_name, status="active")
                 onboarding.on_user_activated(open_id)
                 joined = "你已绑定到该项目，发 /help 查看可用命令。"
-            await feishu.send_reply_to_user(
+            await notify.push(
                 open_id,
                 f"🎉 你的项目创建申请已通过！\n项目：{proj_name}\n\n{joined}",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
+                kind="account",
             )
             log.info("approved project %s by %s name=%s", proj_name, open_id, name)
             return feishu.card_project_approved_response(name, proj_name)
@@ -800,10 +793,10 @@ async def _handle_card_trigger(event: dict) -> dict:
             open_id   = value.get("open_id", "")
             name      = value.get("name", "")
             proj_name = value.get("proj_name", "")
-            await feishu.send_reply_to_user(
+            await notify.push(
                 open_id,
                 f"很抱歉，你申请创建的项目「{proj_name}」已被拒绝。如有疑问请联系管理员。",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
+                kind="account",
             )
             log.info("rejected project %s by %s name=%s", proj_name, open_id, name)
             return feishu.card_project_rejected_response(name, proj_name)
@@ -1545,8 +1538,7 @@ _JOIN_USAGE = (
 
 async def _send_to_admins(card: dict, what: str):
     try:
-        for admin_id in ADMIN_OPEN_IDS:
-            await feishu.send_card_to_user(admin_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        await notify.push_many(ADMIN_OPEN_IDS, card, kind="approval")
         log.info("%s sent to %d admins", what, len(ADMIN_OPEN_IDS))
     except Exception:
         log.exception("failed to send %s", what)
@@ -1833,7 +1825,8 @@ async def _review_projects(names: list[str], run_mode: str, requested_by: str = 
         result = await reports.run_review(name, run_mode=run_mode, trigger="manual", requested_by=requested_by)
         if result and result.status == "ok":
             body = reports.text(db.get_report(result.report_id))
-            await _send_to(_report_recipients(name), f"🤖 「{name}」AI 洗盘报告（{reports.mode_label(run_mode)}）\n\n{body}")
+            await _send_to(_report_recipients(name), f"🤖 「{name}」AI 洗盘报告（{reports.mode_label(run_mode)}）\n\n{body}",
+                           name)
         done.append((name, result))
     await reports.deliver([r for _, r in done])
     return done
@@ -1893,7 +1886,8 @@ async def _status_projects(names: list[str], requested_by: str = "") -> list[str
     for name in names:
         result = await reports.run_status(name, trigger="manual", requested_by=requested_by)
         if result and result.status == "ok":
-            await _send_to(_report_recipients(name), feishu.build_morning_report_card(name, result.body, None, today))
+            await _send_to(_report_recipients(name), feishu.build_morning_report_card(name, result.body, None, today),
+                           name)
             done.append(name)
     return done
 
@@ -1932,15 +1926,12 @@ async def _handle_admin_user_approve_reject(text: str) -> str:
         db.update_user(open_id, status="active")
         onboarding.on_user_activated(open_id)
         role_zh = _ROLE_ZH.get(role, role)
-        try:
-            await feishu.send_reply_to_user(
-                open_id,
-                f"🎉 你的注册申请已通过！\n角色：{role_zh}\n项目：{project}\n\n"
-                f"现在可以直接 @Bot 与我对话了，发 /help 查看可用命令。",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
-            )
-        except Exception:
-            log.exception("failed to notify user %s on approve", open_id)
+        await notify.push(
+            open_id,
+            f"🎉 你的注册申请已通过！\n角色：{role_zh}\n项目：{project}\n\n"
+            f"现在可以直接 @Bot 与我对话了，发 /help 查看可用命令。",
+            kind="account",
+        )
         log.info("admin approved user %s name=%s role=%s project=%s", open_id, name, role, project)
         return f"✓ 已批准 {name} [{role_zh}·{project}]，已发送通知"
 
@@ -1948,14 +1939,11 @@ async def _handle_admin_user_approve_reject(text: str) -> str:
         if user.get("status") == "rejected":
             return f"{name} 的申请已是拒绝状态。"
         db.update_user(open_id, status="rejected")
-        try:
-            await feishu.send_reply_to_user(
-                open_id,
-                "很抱歉，你的注册申请已被拒绝。如有疑问请联系管理员。",
-                FEISHU_APP_ID, FEISHU_APP_SECRET,
-            )
-        except Exception:
-            log.exception("failed to notify user %s on reject", open_id)
+        await notify.push(
+            open_id,
+            "很抱歉，你的注册申请已被拒绝。如有疑问请联系管理员。",
+            kind="account",
+        )
         log.info("admin rejected user %s name=%s", open_id, name)
         return f"✓ 已拒绝 {name} 的申请，已发送通知"
 

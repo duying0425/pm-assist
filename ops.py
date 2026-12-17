@@ -21,7 +21,7 @@ from typing import Any, Callable
 import access
 import db
 
-_MODULES = ("ops_ledger", "handover", "sessions", "memory")
+_MODULES = ("ops_ledger", "handover", "sessions", "memory", "notify")
 
 
 class OpError(Exception):

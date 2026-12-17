@@ -188,13 +188,14 @@ class JoinTests(IntakeTestCase):
         db.add_project("雅迪2")
         db.add_project("第三个")
         self.enterContext(patch.object(main, "ADMIN_OPEN_IDS", {"admin"}))
-        self.cards = self.enterContext(patch.object(main.feishu, "send_card_to_user", AsyncMock()))
         self.enterContext(patch.object(main.feishu, "get_user_name", AsyncMock(return_value="新人")))
 
     def card_values(self):
         """Button values of the cards sent to admins: (action, project) per approve button."""
         found = []
-        for call in self.cards.await_args_list:
+        for call in self.dm_send.await_args_list:
+            if call.args[0] != "admin":
+                continue
             text = str(call.args[1])
             for action in ("approve_user", "approve_project"):
                 if f"'{action}'" in text:

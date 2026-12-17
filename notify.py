@@ -1,0 +1,173 @@
+"""发件箱：所有主动推送（审批结果、洗盘和状态汇报、待审建议、资料分拣、定时任务提醒、服务通知……）
+都经这里发出。
+
+每条先记进 outbox（收件人、类别、项目、内容），再交给渠道发送：
+
+* 飞书：现在唯一会主动推的渠道。发送失败按 RETRY_DELAYS 退避重试，最后一次失败记为 failed；
+  超过 RETRY_WITHIN 的旧消息不再补发，免得过时的提醒半天后才冒出来。
+* 网页：不主动推，网页端按收件人列通知（inbox）、标已读，发送失败的也照样能看到。
+
+调用方只管 push，记下就算交付：不再自己捕获发送异常、也不用为失败重推（重推会和这里的重试重复）。
+渠道可以替换或新增（CHANNELS），测试里也可以换成假的。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+
+import access
+import db
+import ops
+
+log = logging.getLogger(__name__)
+
+# 推送类别：网页通知列表按它分组；新增推送时在这里登记
+KINDS = {
+    "account": "账号与项目申请",
+    "approval": "待审批",
+    "report": "洗盘与状态汇报",
+    "candidates": "待审建议",
+    "absorb": "资料吸收",
+    "intake": "资料分拣",
+    "onboarding": "项目启动",
+    "schedule": "定时任务",
+    "service": "服务通知",
+}
+
+RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
+RETRY_WITHIN = timedelta(hours=12)
+KEEP_DAYS = 30
+PARALLEL = 8
+
+
+async def _feishu(open_id: str, content: str | dict) -> str:
+    import config
+    import feishu
+    ref = await feishu.send_reply_to_user(open_id, content, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+    return ref if isinstance(ref, str) else ""
+
+
+CHANNELS = {"feishu": _feishu}
+DEFAULT_CHANNEL = "feishu"
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _pack(content: str | dict) -> dict:
+    if isinstance(content, dict):
+        return {"card": content}
+    return {"text": str(content)}
+
+
+def _unpack(stored: dict) -> str | dict:
+    return stored["card"] if "card" in stored else stored.get("text", "")
+
+
+def preview(content: str | dict, limit: int = 500) -> str:
+    """纯文本摘要。"""
+    if isinstance(content, dict):
+        import feishu
+        return feishu.card_text(content, limit)
+    text = str(content).strip()
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+async def _attempt(row: dict) -> bool:
+    """发一次；成功记 sent，失败安排下一次重试或记 failed。返回是否发出。"""
+    send = CHANNELS.get(row["channel"])
+    attempts = row["attempts"] + 1
+    if send is None:
+        await asyncio.to_thread(db.update_outbox, row["id"], status="failed", attempts=attempts,
+                                error=f"没有渠道 {row['channel']}")
+        return False
+    try:
+        ref = await send(row["open_id"], _unpack(row["content"]))
+    except Exception as exc:
+        now = _now()
+        created = datetime.strptime(row["created_at"], "%Y-%m-%d %H:%M:%S") if row.get("created_at") else now
+        later = now + RETRY_DELAYS[attempts - 1] if attempts <= len(RETRY_DELAYS) else None
+        give_up = later is None or later - created > RETRY_WITHIN
+        log.warning("outbox %s to %s failed (attempt %d%s): %s", row["id"], row["open_id"], attempts,
+                    ", giving up" if give_up else "", exc)
+        await asyncio.to_thread(db.update_outbox, row["id"], status="failed" if give_up else "retry",
+                                attempts=attempts, error=str(exc)[:300], next_at="" if give_up else _stamp(later))
+        return False
+    await asyncio.to_thread(db.update_outbox, row["id"], status="sent", attempts=attempts, error="", next_at="",
+                            ref=ref or "", sent_at=_stamp(_now()))
+    return True
+
+
+async def push(open_id: str, content: str | dict, *, kind: str, project: str = "",
+               channel: str = DEFAULT_CHANNEL) -> int | None:
+    """记一条并马上发一次。返回发件箱编号（没有收件人时 None）。发送失败不抛，由 retry_due 补发。"""
+    if not open_id:
+        return None
+    if kind not in KINDS:
+        raise ValueError(f"未登记的推送类别：{kind}")
+    outbox_id = await asyncio.to_thread(db.add_outbox, open_id, _pack(content), kind=kind, project=project or "",
+                                        preview=preview(content), channel=channel,
+                                        created_at=_stamp(_now()))
+    await _attempt(await asyncio.to_thread(db.get_outbox, outbox_id))
+    return outbox_id
+
+
+async def push_many(open_ids, content: str | dict, *, kind: str, project: str = "") -> list[int]:
+    """同一内容发给多人（去重，最多 PARALLEL 个并发）。"""
+    slots = asyncio.Semaphore(PARALLEL)
+
+    async def one(open_id):
+        async with slots:
+            return await push(open_id, content, kind=kind, project=project)
+
+    targets = list(dict.fromkeys(filter(None, open_ids)))
+    return [i for i in await asyncio.gather(*(one(o) for o in targets)) if i]
+
+
+async def retry_due() -> int:
+    """定时任务：补发到了时间的失败推送。返回补发成功的条数。"""
+    rows = await asyncio.to_thread(db.due_outbox, _stamp(_now()))
+    sent = 0
+    for row in rows:
+        sent += await _attempt(row)
+    return sent
+
+
+def _reader(principal) -> str:
+    if not principal.open_id or not access.is_active_user(principal.user):
+        raise ops.OpError("no_permission", "只有已启用的账号有通知。")
+    return principal.open_id
+
+
+def _notice(row: dict) -> dict:
+    return {"id": row["id"], "kind": row["kind"], "kind_name": KINDS.get(row["kind"], row["kind"]),
+            "project": row["project"], "preview": row["preview"], "status": row["status"],
+            "created_at": row["created_at"], "read": bool(row["read_at"])}
+
+
+@ops.op("notice.list", "本人收到的通知（审批结果、汇报、待审建议等主动推送），新的在前，带未读数。", {
+    "unread": {"type": "boolean", "description": "只看未读"},
+    "before_id": {"type": "integer", "description": "翻页：只看编号小于它的"},
+    "limit": {"type": "integer", "description": "条数，默认 20，最多 100"}})
+def inbox(args, principal):
+    open_id = _reader(principal)
+    rows = db.list_outbox(open_id, unread=bool(args.get("unread")), before_id=args.get("before_id") or None,
+                          limit=max(1, min(int(args.get("limit") or 20), 100)))
+    return {"items": [_notice(r) for r in rows], "unread": db.count_unread_outbox(open_id)}
+
+
+@ops.op("notice.read", "把本人的通知标为已读；不给编号时全部标为已读。", {
+    "ids": {"type": "array", "items": {"type": "integer"}, "description": "通知编号"}}, mode="action")
+def mark_read(args, principal):
+    ids = args.get("ids")
+    return {"marked": db.mark_outbox_read(_reader(principal), list(ids) if ids else None)}
+
+
+def prune() -> int:
+    return db.prune_outbox(KEEP_DAYS)

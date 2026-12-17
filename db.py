@@ -718,9 +718,40 @@ def _down_project_background(conn):
                      (row["project"], _BACKGROUND_KEY, _BACKGROUND_SOURCE))
 
 
+def _up_outbox(conn):
+    """发件箱：每条主动推送先记一条（收件人、类别、项目、内容），再由各渠道发送；失败的按退避重试，
+    网页端按它列通知和已读。"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS outbox (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            open_id     TEXT    NOT NULL,
+            kind        TEXT    NOT NULL DEFAULT '',                  -- 推送类别，见 notify.KINDS
+            project     TEXT    NOT NULL DEFAULT '',
+            content     TEXT    NOT NULL,                             -- JSON：{"text": ...} 或 {"card": ...}
+            preview     TEXT    NOT NULL DEFAULT '',                  -- 纯文本摘要，网页通知列表用
+            channel     TEXT    NOT NULL DEFAULT 'feishu',
+            status      TEXT    NOT NULL DEFAULT 'queued',            -- queued | sent | retry | failed
+            attempts    INTEGER NOT NULL DEFAULT 0,
+            next_at     TEXT    NOT NULL DEFAULT '',
+            error       TEXT    NOT NULL DEFAULT '',
+            ref         TEXT    NOT NULL DEFAULT '',                  -- 渠道返回的消息编号
+            created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+            sent_at     TEXT    NOT NULL DEFAULT '',
+            read_at     TEXT    NOT NULL DEFAULT ''
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_user ON outbox(open_id, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_retry ON outbox(status, next_at)")
+
+
+def _down_outbox(conn):
+    """撤回：旧版直接发、不记发件箱，删表即可（没发出去的也不再重试）。"""
+    conn.execute("DROP TABLE IF EXISTS outbox")
+
+
 MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
               ("chat_sessions", _up_chat_sessions, _down_chat_sessions),
-              ("project_background", _up_project_background, _down_project_background))
+              ("project_background", _up_project_background, _down_project_background),
+              ("outbox", _up_outbox, _down_outbox))
 
 
 def _migration_table(conn):
@@ -2161,6 +2192,94 @@ def prune_reports(keep_days: int) -> int:
     with closing(get_conn()) as conn, conn:
         return conn.execute("DELETE FROM project_reports WHERE created_at < datetime('now','localtime',?)",
                             (f"-{int(keep_days)} days",)).rowcount
+
+
+# ── 发件箱（notify.py）──────────────────────────────────────────
+
+_OUTBOX_FIELDS = ("status", "attempts", "next_at", "error", "ref", "sent_at", "read_at", "channel")
+
+
+def _outbox_row(row) -> dict | None:
+    if not row:
+        return None
+    item = dict(row)
+    try:
+        item["content"] = _json.loads(item.get("content") or "{}")
+    except ValueError:
+        item["content"] = {}
+    return item
+
+
+def add_outbox(open_id: str, content: dict, *, kind: str = "", project: str = "", preview: str = "",
+               channel: str = "feishu", created_at: str = "") -> int:
+    with closing(get_conn()) as conn, conn:
+        return conn.execute(
+            "INSERT INTO outbox(open_id, kind, project, content, preview, channel, created_at)"
+            " VALUES(?,?,?,?,?,?, COALESCE(NULLIF(?, ''), datetime('now','localtime')))",
+            (open_id, kind, project or "", _json.dumps(content, ensure_ascii=False), preview, channel,
+             created_at)).lastrowid
+
+
+def update_outbox(outbox_id: int, **fields) -> None:
+    unknown = set(fields) - set(_OUTBOX_FIELDS)
+    if unknown:
+        raise ValueError(f"outbox 没有字段：{'、'.join(sorted(unknown))}")
+    if fields:
+        with closing(get_conn()) as conn, conn:
+            conn.execute(f"UPDATE outbox SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?",
+                         (*fields.values(), outbox_id))
+
+
+def get_outbox(outbox_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        return _outbox_row(conn.execute("SELECT * FROM outbox WHERE id=?", (outbox_id,)).fetchone())
+
+
+def due_outbox(now: str, *, limit: int = 50) -> list[dict]:
+    """到了重试时间的推送，旧的在前。"""
+    with closing(get_conn()) as conn:
+        rows = conn.execute("SELECT * FROM outbox WHERE status='retry' AND next_at<=? ORDER BY id LIMIT ?",
+                            (now, limit))
+        return [_outbox_row(r) for r in rows]
+
+
+def list_outbox(open_id: str, *, unread: bool = False, before_id: int | None = None, limit: int = 20) -> list[dict]:
+    """某人的通知，新的在前（发送失败的也列出，网页端照样能看）。"""
+    clauses, params = ["open_id=?"], [open_id]
+    if unread:
+        clauses.append("read_at=''")
+    if before_id:
+        clauses.append("id<?")
+        params.append(before_id)
+    with closing(get_conn()) as conn:
+        rows = conn.execute(f"SELECT * FROM outbox WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+                            (*params, limit))
+        return [_outbox_row(r) for r in rows]
+
+
+def count_unread_outbox(open_id: str) -> int:
+    with closing(get_conn()) as conn:
+        return conn.execute("SELECT COUNT(*) FROM outbox WHERE open_id=? AND read_at=''", (open_id,)).fetchone()[0]
+
+
+def mark_outbox_read(open_id: str, ids: list[int] | None = None) -> int:
+    """标为已读：ids 为空时全部标记。只动本人的通知；返回标记的条数。"""
+    clauses, params = ["open_id=?", "read_at=''"], [open_id]
+    if ids is not None:
+        if not ids:
+            return 0
+        clauses.append(f"id IN ({','.join('?' * len(ids))})")
+        params += list(ids)
+    with closing(get_conn()) as conn, conn:
+        return conn.execute(f"UPDATE outbox SET read_at=datetime('now','localtime') WHERE {' AND '.join(clauses)}",
+                            params).rowcount
+
+
+def prune_outbox(keep_days: int) -> int:
+    with closing(get_conn()) as conn, conn:
+        return conn.execute("DELETE FROM outbox WHERE created_at < datetime('now','localtime',?)",
+                            (f"-{int(keep_days)} days",)).rowcount
+
 
 
 def get_setting(key: str, default: str = "") -> str:
