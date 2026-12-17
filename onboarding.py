@@ -1246,8 +1246,8 @@ def command(user: dict, text: str) -> dict | str:
             import bootstrap
             return bootstrap.command(user, project)
         if action == "trial":
-            import trial
-            return trial.command(project)
+            import trust
+            return trust.trial_command(project)
         if action == "suspend" and len(args) == 2:
             until = (_day(_now()) + timedelta(days=int(args[1])) if args[1].isdecimal() and len(args[1]) <= 3
                      else workspace.parse_day(args[1], "日期"))

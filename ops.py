@@ -20,7 +20,7 @@ from typing import Any, Callable
 import access
 import db
 
-_MODULES = ("ops_ledger",)
+_MODULES = ("ops_ledger", "handover")
 
 
 class OpError(Exception):
@@ -165,7 +165,7 @@ class Op:
     params: dict
     handler: Callable[[dict, Principal], Any]
     required: tuple = ()
-    mode: str = "read"                                     # read | write
+    mode: str = "read"     # read | write（在 ops 开的写事务里跑，拿到 conn）| action（模块自己管事务，比如交接）
     allow: Callable[[Principal], bool] = lambda p: True     # 入口级权限；条目和项目在 handler 里再核对
 
     def schema(self) -> dict:
@@ -209,13 +209,21 @@ def call(name: str, args: dict | None, principal: Principal) -> dict:
     try:
         if found.mode == "read":
             return found.handler(clean, principal)
+        if found.mode == "action":
+            result = found.handler(clean, principal)
+            _audit(name, principal, clean, result)
+            return result
         with db.transaction(write=True) as conn:
             result = found.handler(clean, principal, conn)
-            db.add_op_log(op=name, via=principal.via, actor=principal.open_id, project=result.get("project", ""),
-                          target=result.get("ref", ""), args=_digest(clean), conn=conn)
+            _audit(name, principal, clean, result, conn)
         return result
     except ValueError as exc:     # field checks (ledger.clean_edit, workspace.parse_day) say what to fix
         raise OpError("invalid_argument", str(exc)) from exc
+
+
+def _audit(name: str, principal: Principal, args: dict, result: dict, conn=None) -> None:
+    db.add_op_log(op=name, via=principal.via, actor=principal.open_id, project=result.get("project", ""),
+                  target=result.get("ref", ""), args=_digest(args), conn=conn)
 
 
 def _digest(args: dict) -> str:

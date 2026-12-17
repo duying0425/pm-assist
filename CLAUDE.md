@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.14.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.15.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -137,8 +137,7 @@ pm-assist/
 ├── coverage.py      # 冷启动 P5f 查漏：台账可能缺什么（只查库），coverage.check 登记一个侧面；接入卡、接入评估、查漏提示共用
 ├── adoption.py      # 冷启动 P5e：已有项目接入，评估分类（不调模型）、从台账起草、台账体检、批次和撤回（默认关闭）
 ├── adoption_cards.py # P5e 的接入卡、台账体检卡和提交处理
-├── trial.py         # 冷启动 P5d：新项目资料吸收的试用期，按样本结束，小结卡由 PM 决定
-├── trust.py         # 冷启动 P5d：按表现建议放手或收回一档（trust.capability 登记），只发建议卡
+├── trust.py         # 冷启动 P5d「渐进信任」：新项目资料吸收的试用期（按样本结束，小结卡由 PM 决定）和之后按表现建议放手或收回一档（trust.capability 登记），同一套样本和门槛
 ├── templates.py     # 项目类型模板（templates/projects/*.yaml）和阶段规则（templates/phases.yaml）的读取、校验，发布时必须带上
 ├── gates.py         # 从资料提取的建议送审前的门槛（重要性、引文），gates.register 登记
 ├── reconcile.py     # 对账：新提的和已有台账、近期建议比对；目前基线建档使用
@@ -427,7 +426,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **起草档案与基线建档（冷启动 P5c）**：形状固定，在 `bootstrap.py` 编排，不进对话工具循环。`bootstrap.run_next` 每 20 秒执行排队的一步并发卡，`bootstrap.tick` 每 5 分钟自动开始、推进在收件箱里处理完的、结束降级。读正文前必须先由 PM 确认资料清单；起草和基线的结果都是待审建议，表单卡只是把同一批放在一起确认（`candidates.review(amend=)` 按改后的值校验）。资料里没有的必填项列在草稿卡上一起填（`_ask_missing`），结果卡没齐时照实写。`results.filling` 为真时是**查漏**：台账已经在用，只补没有的（新不代表全，`coverage.gaps` 给线索）。新建项目自动打开 `absorb_requires_profile`，`absorb.register_guard` 在档案和基线没做完前挡住每日自动吸收，不挡 `/absorb run`；已有项目默认不受影响。
 
-**交接、试用期与信任建议（冷启动 P5d）**：`handover.execute` 在一个事务里改成员、资料作者和定时任务；简报全部取自台账现状，不调模型。资料作者按份记在 `source_items.author`，吸收提示把作者不同的资料单独标出，交接后旧资料里的「我」仍是原 PM。`trial.py` 按审过的条数结束试用期，`trust.py` 管之后的放手和收回；都只发建议卡，改设置要人点。各模块的定时卡片用 `onboarding.register_planner` 登记，由 `onboarding.push` 统一发；卡片按钮按前缀登记在 `main._CARD_MODULES`。说明见 `docs/项目自动化/冷启动.md`「P5d 已完成的内容」。
+**交接、试用期与信任建议（冷启动 P5d）**：`handover.execute` 在一个事务里改成员、资料作者和定时任务；简报全部取自台账现状，不调模型。资料作者按份记在 `source_items.author`，吸收提示把作者不同的资料单独标出，交接后旧资料里的「我」仍是原 PM。`trust.py` 先按审过的条数结束试用期，再管之后的放手和收回（v1.15.0 起两段合在一个模块，共用采纳率判断 `_verdict`）；都只发建议卡，改设置要人点。各模块的定时卡片用 `onboarding.register_planner` 登记，由 `onboarding.push` 统一发；卡片按钮按前缀登记在 `main._CARD_MODULES`。说明见 `docs/项目自动化/冷启动.md`「P5d 已完成的内容」。
 
 **已有项目接入（冷启动 P5e）**：`adoption.assess` 只查库，把项目分成 A、B、C、D、E 五类（`adoption._ORDER` 依次匹配，阈值都是设置项）。项目级设置 `onboarding_existing_mode`：off（默认）什么都不做，shadow 只在后台「接入评估」显示，on 才由 `adoption.deliver` 随早报发接入卡；台账多的 B、C 类默认也读几份资料查漏，接入时资料读不了的接好后自动接着做（`results.blocked`）；改回 off 或 shadow 时 `onboarding.register_hold` 让这个项目的发卡、提问和起草都停住。现有台账只经体检卡上人逐条选的改动，写入走 `candidates.decide`，可用 `candidates.undo`（`ledger.Target.undo`）撤回。说明见 `docs/项目自动化/冷启动.md`「P5e 已完成的内容」。
 

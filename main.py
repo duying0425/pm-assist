@@ -36,7 +36,6 @@ import projects
 import reports
 import routing
 import sources
-import trial
 import trust
 import workspace
 from intake_handlers import meetings
@@ -538,7 +537,7 @@ _CARD_MODULES: dict[str, Callable[[dict, str, str, dict | None], dict]] = {
     "bootstrap_": lambda value, actor, message_id, form: bootstrap.handle_card(value, form, actor),
     "adopt_": lambda value, actor, message_id, form: adoption.handle_card(value, form, actor),
     "handover_": lambda value, actor, message_id, form: handover.handle_card(value, actor),
-    "trial_": lambda value, actor, message_id, form: trial.handle_card(value, actor),
+    "trial_": lambda value, actor, message_id, form: trust.handle_trial_card(value, actor),
     "trust_": lambda value, actor, message_id, form: trust.handle_card(value, actor),
 }
 

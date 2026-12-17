@@ -44,7 +44,7 @@ import people
 import project_profile
 import settings
 import templates
-import trial
+import trust
 
 log = logging.getLogger(__name__)
 
@@ -519,7 +519,7 @@ def accept(run: dict, actor: str, now: datetime, *, pause: bool = False, fill: b
         db.set_onboarding_mark("project", project, step, note=note, actor=actor, at=_stamp(now))
     if pause:
         settings.update(bootstrap.REQUIRES_PROFILE.key, True, actor, project=project)
-    trial.from_history(project, actor, now)
+    trust.from_history(project, actor, now)
     if not kind.reads and not fill:
         fields = {"status": "done", "baseline_at": _stamp(now), "notified": "adopt:done"}
     else:

@@ -24,6 +24,7 @@ import access
 import candidates
 import db
 import onboarding
+import ops
 import people
 import project_profile
 import projects
@@ -360,42 +361,34 @@ HELP = (
 
 
 def command(user: dict, text: str) -> dict | str:
-    """/handover：私聊，PM 和管理员（权限级别由命令表检查，项目权限在这里）。"""
+    """/handover：私聊，PM 和管理员（权限级别由命令表检查，其余都在操作里）。"""
     args = text.split()[1:]
     if not 1 <= len(args) <= 3:
         return HELP
-    project, found = args[0], []
-    for key in args[1:]:
-        person, problem = people.find_user(key)
-        if not person:
-            return problem
-        found.append(person)
-    if not found:
-        if not access.can_use_project(user, project):
-            return f"没有在用的项目「{project}」，或者你不是它的 PM。"
-        return brief_card(project, user)
+    principal = ops.Principal(user, "command")
     try:
-        return _confirm_card(plan(project, found[0]["open_id"], user, found[1]["open_id"] if found[1:] else ""), user)
-    except HandoverError as exc:
-        return str(exc)
+        if len(args) == 1:
+            ops.call("handover.brief", {"project": args[0]}, principal)
+            return brief_card(args[0], user)
+        return _confirm_card(ops.call("handover.plan", {"project": args[0], "to": args[1], "from": "".join(args[2:])},
+                                      principal))
+    except ops.OpError as exc:
+        return exc.message
 
 
-def _confirm_card(todo: Plan, actor: dict) -> dict:
-    previous = todo.previous or {"open_id": ""}
-    value = {"project": todo.name, "to": todo.to["open_id"], "from": previous["open_id"],
-             "at": onboarding._stamp(onboarding._now())}
+def _confirm_card(todo: dict) -> dict:
+    value = {"project": todo["project"], "to": todo["to"], "from": todo["from"], "at": todo["issued"]}
 
     def button(text: str, action: str, style: str = "default", **extra) -> dict:
         return onboarding._button(text, {"action": f"handover_{action}", **value, **extra}, style)
 
     choices = [button("交接，原 PM 留在项目里", "go", "primary", keep=True),
-               button("交接，原 PM 移出项目", "go", keep=False)] if todo.previous else \
+               button("交接，原 PM 移出项目", "go", keep=False)] if todo["from"] else \
         [button("交接", "go", "primary", keep=True)]
-    who = f"{_name(todo.previous)} → {_name(todo.to)}" if todo.previous else f"交给 {_name(todo.to)}（现在没有 PM）"
-    return onboarding._build(f"🔄 交接确认 · {todo.name}", [
-        f"**{who}**", "", "点确认后：",
-        *_changes(todo, show_tasks=previous["open_id"] == actor["open_id"]),
-        f"- 交接简报私聊发给 {_name(todo.to)}", "", "确认前什么都不会改。一天内有效。"],
+    who = f"{todo['from_name']} → {todo['to_name']}" if todo["from"] else f"交给 {todo['to_name']}（现在没有 PM）"
+    return onboarding._build(f"🔄 交接确认 · {todo['project']}", [
+        f"**{who}**", "", "点确认后：", *todo["changes"],
+        f"- 交接简报私聊发给 {todo['to_name']}", "", "确认前什么都不会改。一天内有效。"],
         buttons=[*choices, button("取消", "cancel")])
 
 
@@ -405,22 +398,81 @@ def handle_card(value: dict, actor: str) -> dict:
     project = str(value.get("project") or "")
     if action == "read":
         return _mark_read(project, actor)
-    to_id, previous_id = str(value.get("to") or ""), str(value.get("from") or "")
-    user = db.get_user(actor) if actor else None
-    if not (access.is_active_admin(user) or (previous_id and actor == previous_id)):
-        return onboarding._toast("只有原 PM 和管理员可以处理这次交接。", False)
     title = f"🔄 交接 · {project}"
     if action == "cancel":
+        if not _may_decide(db.get_user(actor) if actor else None, str(value.get("from") or "")):
+            return onboarding._toast(_DECIDERS, False)
         return onboarding._toast("已取消", True, onboarding._build(title, ["已取消，什么都没改。"]))
     if action != "go":
         return onboarding._toast("未知操作。", False)
     try:
-        lines = execute(project, to_id, previous_id, value.get("keep") is not False, actor, str(value.get("at") or ""))
-    except HandoverError as exc:
-        return onboarding._toast(str(exc), False, onboarding._build(title, [str(exc)], color="orange"))
+        done = ops.call("handover.execute", {
+            "project": project, "to": str(value.get("to") or ""), "from": str(value.get("from") or ""),
+            "keep": value.get("keep") is not False, "issued": str(value.get("at") or "")},
+            ops.Principal(db.get_user(actor) or {} if actor else {}, "card"))
+    except ops.OpError as exc:
+        if exc.code == "no_permission":
+            return onboarding._toast(exc.message, False)
+        return onboarding._toast(exc.message, False, onboarding._build(title, [exc.message], color="orange"))
     return onboarding._toast("已交接", True, onboarding._build(f"✅ 已交接 · {project}", [
-        f"「{project}」已交接给 {_name(db.get_user(to_id))}。", "", *lines, "",
+        f"「{project}」已交接给 {done['to_name']}。", "", *done["lines"], "",
         "交接简报很快私聊发给 TA（免打扰时段会等到早上）。"]))
+
+
+# ── 操作：命令、卡片和以后的 MCP、Web 共用 ──────────────────────────────
+
+_DECIDERS = "只有原 PM 和管理员可以处理这次交接。"
+_PROJECT = {"type": "string", "description": "项目名"}
+_PERSON = {"type": "string", "description": "姓名或 open_id"}
+
+
+def _may_decide(user: dict | None, previous_id: str) -> bool:
+    return access.is_active_admin(user) or bool(previous_id and user and user.get("open_id") == previous_id)
+
+
+def _person(key: str) -> dict:
+    person, problem = people.find_user(key)
+    if not person:
+        raise ops.OpError("not_found", problem)
+    return person
+
+
+@ops.op("handover.brief", "项目的交接简报：档案、干系人、风险、里程碑、待办、会议和收件箱积压。",
+        {"project": _PROJECT}, required=("project",), allow=ops.staff)
+def _op_brief(args, principal):
+    if not access.can_use_project(principal.user, args["project"]):
+        raise ops.OpError("no_permission", f"没有在用的项目「{args['project']}」，或者你不是它的 PM。")
+    return {"project": args["project"], "lines": brief_lines(args["project"], principal.user)}
+
+
+@ops.op("handover.plan", "检查能不能把项目交给另一位 PM，列出确认后要改的；什么都不改。"
+        "结果里的 issued 交给 handover.execute，一天内有效。",
+        {"project": _PROJECT, "to": _PERSON, "from": {**_PERSON, "description": "原 PM，姓名或 open_id；不写时自动认定"}},
+        required=("project", "to"), allow=ops.staff)
+def _op_plan(args, principal):
+    actor = principal.user
+    todo = plan(args["project"], _person(args["to"])["open_id"], actor,
+                _person(args["from"])["open_id"] if args.get("from") else "")
+    previous = todo.previous or {}
+    return {"project": todo.name, "to": todo.to["open_id"], "to_name": _name(todo.to),
+            "from": previous.get("open_id", ""), "from_name": _name(todo.previous) if todo.previous else "",
+            "issued": onboarding._stamp(onboarding._now()),
+            "changes": _changes(todo, show_tasks=bool(previous) and previous.get("open_id") == actor.get("open_id"))}
+
+
+@ops.op("handover.execute", "按 handover.plan 的结果交接：改成员、资料作者和定时任务，一个事务。只有原 PM 和管理员可以执行。",
+        {"project": _PROJECT, "to": {"type": "string", "description": "接手人的 open_id（plan 结果里的 to）"},
+         "from": {"type": "string", "description": "原 PM 的 open_id（plan 结果里的 from，没有就留空）"},
+         "keep": {"type": "boolean", "description": "原 PM 是否留在项目里，默认留"},
+         "issued": {"type": "string", "description": "plan 结果里的 issued"}},
+        required=("project", "to", "issued"), mode="action")
+def _op_execute(args, principal):
+    previous_id = args.get("from", "")
+    if not _may_decide(principal.user, previous_id):
+        raise ops.OpError("no_permission", _DECIDERS)
+    lines = execute(args["project"], args["to"], previous_id, args.get("keep") is not False, principal.open_id,
+                    args["issued"])
+    return {"project": args["project"], "ref": args["to"], "to_name": _name(db.get_user(args["to"])), "lines": lines}
 
 
 def _mark_read(project: str, actor: str) -> dict:
