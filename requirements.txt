@@ -8,3 +8,5 @@ PyYAML>=6.0.2
 PyJWT[crypto]>=2.8
 # 外部 AI 的 MCP 入口（mcp_server.py）；与 chatlogger 的 chatlog-mcp 同一大版本
 mcp>=2.3,<3
+# 网页登录表单（web_auth.py 的 Form）
+python-multipart>=0.0.9

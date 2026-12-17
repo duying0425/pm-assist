@@ -87,10 +87,10 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
   3. `nohup sh -c "python3 ship.py check > check.log 2>&1; echo \$? > check.status" &`：离线构建镜像并在隔离容器内跑全量测试，不碰生产。经 Cloudflare 的 SSH 长连接会断，长任务一律 `nohup` 后台运行再查状态文件
   4. 同样方式运行 `ship.py switch`：备份数据库、compose 和 `.env`，只切换 business，检查网关就绪和 `/api/ingest` 返回 401，在新容器内执行 `live.py`；任一步失败自动切回旧镜像
 - 回退：把 `compose.yaml` 中 business 的镜像改回上一版（或用 `backups/<时间>-pre-*/compose.yaml`），再执行重启业务命令
-- 早报推送由 APScheduler 内置于 FastAPI 处理（早报卡片构建逻辑已内联至 main.py，notify.py 已删除）
+- 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.18.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.19.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -149,6 +149,9 @@ pm-assist/
 ├── migrate.py       # 表结构迁移的列表和回退（python migrate.py list | down <名字>）
 ├── mcp_server.py    # MCP 入口：操作登记表自动变成工具，Hub 令牌鉴权，挂在业务进程的 /mcp（MCP_PUBLIC_URL 不配不开）
 ├── notify.py        # 发件箱：所有主动推送先记 outbox 再按渠道发，失败退避重试；网页通知列表（notice.list/read）
+├── accounts.py      # 账号：编号和登录方式分开；飞书是一种绑定（user_identities），中性账号 u_…、登录名+口令、一次性设置链接
+├── web_auth.py      # 网页登录和会话（/admin 与 /app 共用）：飞书授权、登录名口令、设置口令链接、绑定飞书
+├── web_app.py       # 成员网页端 /app（不依赖飞书）
 ├── hub_resource.py  # 受保护资源一侧：用 Hub 的 JWKS 核对访问令牌（MCP 用，以后 Web 聊天、App 接口共用）
 ├── skills/          # 按需加载的工作方法（Markdown）
 ├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow] [--fill]）；已有项目分类（python -m evals.adoption 备份库，不调模型）
@@ -840,12 +843,12 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 上一补丁 `1.8.2-b0079e4`（2026-12-02 11:21）：关闭「默认」项目，未绑定用户解析为已关闭的保留项目；分拣只给本人项目；修复 `projects.updated_at` 缺列；164 项测试通过。
 - 上一补丁 `1.8.2-6e35b7f`（2026-12-02 09:50）：回放给模型的用户消息带北京时间的发送时间，business 加 `TZ: Asia/Shanghai`；161 项测试通过。`1.8.2-588a674`（2026-12-01 17:26）：模型判断与工作无关的资料转人工分拣，待分拣卡去掉「私人」；158 项测试通过。`1.8.2-b2b9929`（16:34）：模型分拣结束后原地更新登记回执。`1.8.2-15b691d`（15:58）：管理员在对话中按本人项目的 PM 取数。飞书现场效果待验证。
 - 上一版 v1.8.2（`1.8.2-e44fd0d`，2026-12-01 14:38）：发布检查 146 项测试通过；真实模型回放 v1.8.0 与 v1.8.2 两套题集 19 题全部达标且无泄露，答复规范符合率 47/69。
-- Web 后台地址：`https://pm.tmhcorps.cn/admin/`（飞书 OAuth 认证，super_admin / pm 可访问；v1.9.8 起 PM 只看、只改自己负责的项目）
+- Web 后台地址：`https://pm.tmhcorps.cn/admin/`（登录页 `/app/login`：飞书授权或登录名口令，super_admin / pm 可访问；v1.9.8 起 PM 只看、只改自己负责的项目）
+- 成员网页端：`https://pm.tmhcorps.cn/app/`（v1.19.0 起，成员和不用飞书的账号都能登录；飞书消息里的人经 `accounts.from_feishu` 换成账号编号）
 - Web 后台头部显示当前版本号（`/api/version` 接口读取 VERSION 文件）
 - Web 后台支持完整 URL 路由：tab 切换和编辑框均同步地址栏，支持浏览器前进/后退，可直接分享 `?tab=facts&edit=82` 深链
 - `init_db()` 自动创建所有表、索引、幂等执行种子数据，**无需手动迁移**（seed.py / seed_yadi.py / migrate_v2.py 均已内化删除）
 - 首次启动：自动创建 users/projects 表并种入「雅迪」项目；ADMIN_OPEN_IDS 用户首次发消息时自动注册为 super_admin
-- notify.py 已删除（早报卡片构建逻辑内联至 main.py，由 APScheduler 统一调度）
 - DB 每日 03:00 自动备份到 `/state/backups/`（NAS 上 `business/backups/`），保留最近 7 份；收件原件同时增量镜像到 `backups/intake/`
 - Docker 容器 `restart: unless-stopped`，NAS 重启后自动恢复
 

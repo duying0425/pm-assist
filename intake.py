@@ -289,12 +289,18 @@ class Receipt:
 
 
 async def _send_receipt(receipt: Receipt, card: dict) -> str:
+    import accounts
     import config
     import feishu
 
+    receive_id = receipt.receive_id
+    if receipt.id_type == "open_id":               # 账号编号 → 飞书 open_id（没绑飞书就不发回执）
+        receive_id = accounts.feishu_id(receive_id) or ""
+        if not receive_id:
+            return ""
     try:
         return await feishu.send_card_return_id(
-            receipt.receive_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET,
+            receive_id, card, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET,
             receive_id_type=receipt.id_type,
         )
     except Exception:

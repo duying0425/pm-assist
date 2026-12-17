@@ -1,19 +1,14 @@
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac as _hmac
-import json
 import logging
-import time
-import urllib.parse
 from pathlib import Path
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import access
+import accounts
+import web_auth
 import adoption
 import db
 import onboarding
@@ -25,46 +20,17 @@ import settings
 import stakeholders
 import workspace
 from pydantic import BaseModel
-from config import ADMIN_REDIRECT_URI, FEISHU_APP_ID, FEISHU_APP_SECRET, SESSION_SECRET
 
 router = APIRouter(prefix="/admin")
 log = logging.getLogger(__name__)
 
 _HTML = Path(__file__).parent / "static" / "admin.html"
-_SESSION_COOKIE = "pm_session"
-_SESSION_TTL = 8 * 3600  # 8 小时
-
-_FEISHU_AUTHORIZE  = "https://open.feishu.cn/open-apis/authen/v1/authorize"
-_FEISHU_APP_TOKEN  = "https://open.feishu.cn/open-apis/auth/v3/app_access_token/internal"
-_FEISHU_USER_TOKEN = "https://open.feishu.cn/open-apis/authen/v1/access_token"
-
-# ── Session helpers ─────────────────────────────────────────
-
-
-def _make_session(data: dict) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
-    sig = _hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
-
-
-def _read_session(token: str) -> dict | None:
-    try:
-        payload, sig = token.rsplit(".", 1)
-        expected = _hmac.new(SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
-        if not _hmac.compare_digest(sig, expected):
-            return None
-        padded = payload + "=" * (-len(payload) % 4)
-        data = json.loads(base64.urlsafe_b64decode(padded))
-        if data.get("exp", 0) < time.time():
-            return None
-        return data
-    except Exception:
-        return None
+# 会话和登录方式在 web_auth.py（后台和成员网页端共用）
+_make_session = web_auth.sign      # 测试和旧代码仍用这个名字
 
 
 def _get_session(request: Request) -> dict | None:
-    token = request.cookies.get(_SESSION_COOKIE, "")
-    return _read_session(token) if token else None
+    return web_auth.session(request)
 
 
 def require_auth(request: Request) -> dict:
@@ -129,62 +95,19 @@ def _required(data: dict, key: str, label: str) -> str:
 
 @router.get("/login", include_in_schema=False)
 def admin_login():
-    params = urllib.parse.urlencode({
-        "app_id": FEISHU_APP_ID,
-        "redirect_uri": ADMIN_REDIRECT_URI,
-        "scope": "contact:user.base:readonly",
-    })
-    return RedirectResponse(f"{_FEISHU_AUTHORIZE}?{params}")
+    """登录页（飞书或账号口令），登录后回后台。"""
+    return RedirectResponse("/app/login?next=/admin/", status_code=302)
 
 
 @router.get("/oauth/callback", include_in_schema=False)
-async def admin_oauth_callback(code: str = "", error: str = ""):
-    if error or not code:
-        return HTMLResponse("<h3>授权失败，请关闭后重试</h3>", status_code=400)
-
-    async with httpx.AsyncClient() as client:
-        r1 = await client.post(
-            _FEISHU_APP_TOKEN,
-            json={"app_id": FEISHU_APP_ID, "app_secret": FEISHU_APP_SECRET},
-            timeout=10,
-        )
-        app_token = r1.json().get("app_access_token", "")
-        if not app_token:
-            return HTMLResponse("<h3>获取应用凭证失败，请重试</h3>", status_code=500)
-        r2 = await client.post(
-            _FEISHU_USER_TOKEN,
-            headers={"Authorization": f"Bearer {app_token}"},
-            json={"grant_type": "authorization_code", "code": code},
-            timeout=10,
-        )
-    data = r2.json().get("data", {})
-    open_id = data.get("open_id", "")
-    name = data.get("name", "")
-
-    if not open_id:
-        return HTMLResponse("<h3>获取用户信息失败，请关闭后重试</h3>", status_code=400)
-
-    user = db.get_user(open_id)
-    role = (user or {}).get("role", "")
-    status = (user or {}).get("status", "")
-    if role not in ("super_admin", "pm") or status != "active":
-        return HTMLResponse(
-            f"<h3>无访问权限</h3><p>{name}（{open_id}）不是 admin 或 PM 角色，请联系管理员。</p>",
-            status_code=403,
-        )
-
-    session_data = {"open_id": open_id, "name": name, "role": role, "exp": time.time() + _SESSION_TTL}
-    token = _make_session(session_data)
-    response = RedirectResponse("/admin/", status_code=302)
-    response.set_cookie(_SESSION_COOKIE, token, max_age=_SESSION_TTL, httponly=True, samesite="lax")
-    return response
+async def admin_oauth_callback(request: Request, code: str = "", error: str = "", state: str = ""):
+    """飞书授权回调（飞书后台登记的就是这个地址）：后台、成员网页端的登录和绑定飞书都回到这里。"""
+    return await web_auth.feishu_callback(request, code, error, state)
 
 
 @router.get("/logout", include_in_schema=False)
 def admin_logout():
-    response = RedirectResponse("/admin/login", status_code=302)
-    response.delete_cookie(_SESSION_COOKIE)
-    return response
+    return web_auth.logout()
 
 
 # ── Pages ────────────────────────────────────────────────────
@@ -483,6 +406,7 @@ def api_list_users(
         u["conv_chat_count"] = stats["chat_count"]
         u["conv_msg_count"] = stats["msg_count"]
         u["projects"] = access.projects_of(u)
+        u["logins"] = accounts.logins(u["open_id"])
         result.append(u)
     return result
 
@@ -505,6 +429,17 @@ def api_update_user(open_id: str, data: dict, user: dict = Depends(active_admin)
     log.info("user %s changed by %s: %s", open_id, user["open_id"],
              {k: v for k, v in data.items() if k in ("name", "role", "status", "project")})
     return {"ok": True}
+
+
+@router.post("/api/accounts")
+def api_create_account(data: dict, user: dict = Depends(active_admin)):
+    """新建不用飞书的账号；建好后用下面的接口发设置口令的链接。"""
+    return _op("account.create", data, user)
+
+
+@router.post("/api/accounts/{open_id}/invite")
+def api_invite_account(open_id: str, user: dict = Depends(active_admin)):
+    return _op("account.invite", {"open_id": open_id}, user)
 
 
 # ── Assumptions ───────────────────────────────────────────────

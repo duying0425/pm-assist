@@ -5,7 +5,8 @@
 
 * 飞书：现在唯一会主动推的渠道。发送失败按 RETRY_DELAYS 退避重试，最后一次失败记为 failed；
   超过 RETRY_WITHIN 的旧消息不再补发，免得过时的提醒半天后才冒出来。
-* 网页：不主动推，网页端按收件人列通知（inbox）、标已读，发送失败的也照样能看到。
+* 网页：不主动推，网页端按收件人列通知（notice.list）、标已读，发送失败的也照样能看到。
+  没绑定飞书的中性账号（accounts.py）只走这个渠道。
 
 调用方只管 push，记下就算交付：不再自己捕获发送异常、也不用为失败重推（重推会和这里的重试重复）。
 渠道可以替换或新增（CHANNELS），测试里也可以换成假的。
@@ -17,6 +18,7 @@ import logging
 from datetime import datetime, timedelta
 
 import access
+import accounts
 import db
 import ops
 
@@ -44,12 +46,25 @@ PARALLEL = 8
 async def _feishu(open_id: str, content: str | dict) -> str:
     import config
     import feishu
-    ref = await feishu.send_reply_to_user(open_id, content, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
+    target = accounts.feishu_id(open_id)
+    if not target:
+        raise RuntimeError("账号没有绑定飞书")
+    ref = await feishu.send_reply_to_user(target, content, config.FEISHU_APP_ID, config.FEISHU_APP_SECRET)
     return ref if isinstance(ref, str) else ""
 
 
-CHANNELS = {"feishu": _feishu}
+async def _web(open_id: str, content: str | dict) -> str:
+    """网页端不主动推：记在发件箱里就是送达，本人在网页通知列表里看。"""
+    return ""
+
+
+CHANNELS = {"feishu": _feishu, "web": _web}
 DEFAULT_CHANNEL = "feishu"
+
+
+def channel_for(open_id: str) -> str:
+    """绑定了飞书（含老账号）走飞书，只有网页登录的中性账号走网页。"""
+    return DEFAULT_CHANNEL if accounts.feishu_id(open_id) else "web"
 
 
 def _stamp(moment: datetime) -> str:
@@ -105,14 +120,14 @@ async def _attempt(row: dict) -> bool:
 
 
 async def push(open_id: str, content: str | dict, *, kind: str, project: str = "",
-               channel: str = DEFAULT_CHANNEL) -> int | None:
+               channel: str | None = None) -> int | None:
     """记一条并马上发一次。返回发件箱编号（没有收件人时 None）。发送失败不抛，由 retry_due 补发。"""
     if not open_id:
         return None
     if kind not in KINDS:
         raise ValueError(f"未登记的推送类别：{kind}")
     outbox_id = await asyncio.to_thread(db.add_outbox, open_id, _pack(content), kind=kind, project=project or "",
-                                        preview=preview(content), channel=channel,
+                                        preview=preview(content), channel=channel or channel_for(open_id),
                                         created_at=_stamp(_now()))
     await _attempt(await asyncio.to_thread(db.get_outbox, outbox_id))
     return outbox_id
