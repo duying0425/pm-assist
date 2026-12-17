@@ -21,6 +21,7 @@ import asyncio
 import logging
 import uuid
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
@@ -50,6 +51,24 @@ QUIET_HOURS = settings.define(
 TTL_DAYS = settings.define(
     "candidate_ttl_days", group="待审建议", label="有效期", kind="float", default=30, minimum=1, maximum=365,
     unit="天", description="待审建议多少天内可以入库；过期后标为已过期（每天 03:10 清理）。")
+
+DIRECT = settings.define(
+    "candidate_chat_direct", group="待审建议", label="对话里直接入库", kind="choice", default="off",
+    choices=(("off", "都先发待审建议卡，点「入库」才写入（默认）"),
+             ("new_todo", "PM 私聊里亲口要加的新待办直接入库，卡片上可撤回")),
+    per_project=True,
+    description="只对项目 PM 本人在私聊里明确说的改动生效；会议、资料等后台来源和其他类型的改动仍要在卡片上点「入库」。"
+                "可在项目页按项目设置。")
+# 每个选项允许直接入库的改动：(目标类型, 操作)
+_DIRECT_CHANGES = {"off": frozenset(), "new_todo": frozenset({("todo", "add")})}
+
+
+def direct_changes(project: str) -> frozenset:
+    """这个项目里哪些改动在对话中可以不经卡片直接入库。"""
+    if not project or access.is_unbound(project):
+        return frozenset()
+    return _DIRECT_CHANGES.get(DIRECT.get(project=project), frozenset())
+
 
 _collectors: dict[str, Callable[[str], list[dict]]] = {}
 
@@ -130,8 +149,22 @@ def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = 
     return candidate_id, None
 
 
+@dataclass
+class Submitted:
+    view: dict | None
+    stored: int = 0    # 直接入库的条数
+    pending: int = 0   # 还等人点「入库」的条数
+
+
 def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict], *, origin: str = CHAT) -> dict | None:
     """Queue one turn's proposals as a batch for this chat; returns the review card (a view), or None if none was valid."""
+    return submit_turn(chat_id, project, requested_by, proposals, origin=origin).view
+
+
+def submit_turn(chat_id: str, project: str, requested_by: str, proposals: list[dict], *, origin: str = CHAT,
+                direct: bool = False) -> Submitted:
+    """一轮对话的建议入队。`direct`：这些话是提建议的人亲口在私聊里说的；项目设置允许的改动（direct_changes）
+    由本人直接入库，和点「入库」一样记录、一样能撤回，卡片上显示已入库和「撤回」。"""
     batch = uuid.uuid4().hex[:12]
     ids: list[int] = []
     with db.transaction(write=True) as conn:
@@ -146,8 +179,18 @@ def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict],
             if chosen and chosen not in ids:
                 ids.append(chosen)
     if not ids:
-        return None
-    return view(db.get_candidates(ids))
+        return Submitted(None)
+    allowed = direct_changes(project) if direct else frozenset()
+    if allowed:
+        user = db.get_user(requested_by)
+        for candidate in db.get_candidates(ids):
+            if (candidate["status"] == "pending" and (candidate["target_type"], candidate["op"]) in allowed
+                    and access.is_active_staff(user)
+                    and access.can_review(user, candidate["project"], candidate["target_type"], candidate["payload"])):
+                review(candidate["id"], requested_by, approve=True)
+    rows = db.get_candidates(ids)
+    return Submitted(view(rows), stored=sum(c["status"] == "approved" for c in rows),
+                     pending=sum(c["status"] == "pending" for c in rows))
 
 
 def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = False,
@@ -320,6 +363,11 @@ def handle_card(value: dict, actor: str) -> dict:
     """Feishu callback for the review card. The card carries candidate ids only; state comes from the DB."""
     action = value.get("action", "")
     ids = [int(i) for i in value.get("ids") or [] if str(i).isdecimal()][:PAGE]
+    if action == "candidate_undo":
+        result = undo(int(value.get("id", 0)), actor)
+        toast = {"type": "success" if result["ok"] else "error", "content": result["message"][:60]}
+        shown = ids or [int(value.get("id", 0))]
+        return {"toast": toast, "card": {"type": "raw", "data": view(db.get_candidates(shown))}}
     if action == "candidate_more":
         card = inbox_card(db.get_user(actor) if actor else None, exclude=ids)
         if not card:
@@ -525,6 +573,12 @@ def command(user: dict, text: str) -> dict | str:
 
 # ── 待审建议卡（视图）──────────────────────────────────────────
 
+def _undoable(candidate: dict) -> bool:
+    """对话里由提建议的人自己入库的（包括直接入库的），卡片上留「撤回」。"""
+    return (candidate["status"] == "approved" and candidate.get("origin") == CHAT
+            and bool(candidate.get("reviewer")) and candidate.get("reviewer") == candidate.get("requested_by"))
+
+
 def view(items: list[dict], *, remaining: int | None = None) -> dict:
     """待审建议卡（温故知新统一审核卡），所有来源共用，渠道无关（views.py）。按钮只带内部编号，状态每次从库里读出后重画。
 
@@ -543,10 +597,15 @@ def view(items: list[dict], *, remaining: int | None = None) -> dict:
         blocks.append(views.heading(title))
         for candidate in groups[key]:
             pending = candidate["status"] == "pending"
-            blocks.append(views.item(wording.candidate_row_text(candidate, show_project=mixed), [
-                views.button("入库", {"action": "candidate_approve", "id": candidate["id"], **base}, "primary"),
-                views.button("忽略", {"action": "candidate_ignore", "id": candidate["id"], **base}),
-            ] if pending else []))
+            if pending:
+                buttons_row = [
+                    views.button("入库", {"action": "candidate_approve", "id": candidate["id"], **base}, "primary"),
+                    views.button("忽略", {"action": "candidate_ignore", "id": candidate["id"], **base})]
+            elif _undoable(candidate):
+                buttons_row = [views.button("撤回", {"action": "candidate_undo", "id": candidate["id"], **base})]
+            else:
+                buttons_row = []
+            blocks.append(views.item(wording.candidate_row_text(candidate, show_project=mixed), buttons_row))
         blocks.append(views.divider())
 
     pending = sum(1 for c in items if c["status"] == "pending")

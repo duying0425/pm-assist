@@ -641,6 +641,16 @@ LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 - 更新已有记录前先用 query_todos / query_facts 确认 ID；ID 必须来自工具结果。"""
 
 
+def write_rule(ctx: Ctx) -> str:
+    """写入规则按项目设置说：允许直接入库的改动，答复里不能再说"待审"。"""
+    import candidates
+    direct = candidates.direct_changes(ctx.project or "") if ctx.chat_type == "p2p" and ctx.from_user() else ()
+    if ("todo", "add") not in direct:
+        return _WRITE_RULE
+    return (_WRITE_RULE + "\n- 本项目设置了新增待办直接入库：用户本人明确要加的新待办，提 propose_ledger_changes 后会直接写入，"
+            "答复里说「已加入待办」并提示可在卡片上撤回；其他改动仍是待审建议。")
+
+
 def cost_section(ctx: Ctx) -> str:
     """把耗时的工具单独列出来：先判断问题是否真的需要它们。"""
     costly = [t for t in offered_tools(ctx) if t.cost == "high"]
@@ -662,7 +672,7 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
                  personal: str = "") -> str:
     sections = [role_text]
     if ctx.role == "pm":
-        sections.append(AGENT_RULES)
+        sections.append(AGENT_RULES.replace(_WRITE_RULE, write_rule(ctx)))
         sections.append(LEDGER_RULES)
         costly = cost_section(ctx)
         if costly:
@@ -841,6 +851,7 @@ class Reply:
     continuation: dict | None = None
     answered: list = field(default_factory=list)
     memory_notes: list = field(default_factory=list)
+    from_user: bool = False   # 本人在主对话里亲口说的（不是定时任务、续跑或子任务）
 
 
 _MEETING_REF = r"(?<![A-Za-z0-9_])M\d+(?![A-Za-z0-9_])"
@@ -1048,7 +1059,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         except Exception:
             log.exception("agent continuation save failed turn=%s", ctx.turn_id)
     return Reply(text, used_files, tag, trace_text(ctx), ctx.proposals, ctx.proposal_project, ctx.clarify,
-                 ctx.turn_id, card, ctx.answered, ctx.memory_notes)
+                 ctx.turn_id, card, ctx.answered, ctx.memory_notes, ctx.from_user())
 
 
 async def run_task(*, user: dict, project: str, task: str, create, model: str, max_tokens: int,
