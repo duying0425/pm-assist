@@ -18,6 +18,7 @@ import agent
 import ai_client
 import candidates
 import db
+import marks
 import memory
 import onboarding
 import views
@@ -188,7 +189,7 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
                        if isinstance(item, dict) and "meeting_item_id" not in item]
     clean = strip_suggestions(clean)
     if result and result.memory_notes:
-        clean = clean.rstrip() + "\n\n" + "\n".join(result.memory_notes)
+        clean = clean.rstrip() + "\n\n" + marks.MEMORY + "\n" + "\n".join(result.memory_notes)
     staff = role in ("pm", "super_admin")
 
     # 历史保存用户看到的答复和工具轨迹（不含工具正文）；/clear 之后迟到的答复不写入

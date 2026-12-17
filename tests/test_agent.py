@@ -68,8 +68,10 @@ class AgentHarnessTests(unittest.TestCase):
         db.add_message("chat", "assistant", found.text, project=found.project, uses_files=found.used_files,
                        trace=found.trace, after_id=question)
         db.add_message("chat", "user", "第二份说了什么", project="719")
-        history, _ = agent.history_messages("chat", db.get_user("pm"), 20)
-        self.assertIn(agent.NOTE_MARK, history[1]["content"])
+        history, context = agent.history_messages("chat", db.get_user("pm"), 20)
+        self.assertNotIn(agent.NOTE_MARK, history[1]["content"])  # traces stay out of the model's own words
+        self.assertIn("最近几轮的工具记录", context)
+        self.assertIn("find_files(1126)", context)
         second, api = self.ask([reply(calls=[("read_document", {"path": "02每日/1126/甲-沟通.md"})]),
                                 reply("杜莹芳需要在周五前发测试报告。")], history=history)
         sent = api.await_args_list[0].kwargs["messages"]
@@ -672,7 +674,7 @@ class BackgroundAndHistoryTests(unittest.TestCase):
         api = AsyncMock(return_value=reply("较早讨论了样品交付。"))
         asyncio.run(agent.compact_history("chat", 20, create=api, model="m"))
         history, summary = agent.history_messages("chat", db.get_user("pm"), 20)
-        self.assertEqual(summary, "较早讨论了样品交付。")
+        self.assertEqual(summary, "## 较早对话摘要（服务端整理）\n较早讨论了样品交付。")
         self.assertEqual(len(history), 20)
         self.assertIn("消息0", api.await_args.kwargs["messages"][1]["content"])
         db.update_user("pm", project="other")
