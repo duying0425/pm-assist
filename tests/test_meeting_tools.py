@@ -166,7 +166,7 @@ class MeetingToolTests(IntakeTestCase):
         alternate = await self.call("read_meeting", id=meeting_id, section="摘要", source_id=default["sources"][0]["id"])
         self.assertEqual("第二批样品的交付安排。", alternate["text"])
         self.assertEqual("not_found", (await self.call("read_meeting", id=meeting_id, source_id=999))["error"])
-        self.assertIn(f"会议 {meeting_id} · 2026-11-28", agent.source_footer(ctx))
+        self.assertIn(f"会议来源：\n{meeting_id} · 2026-11-28", agent.source_footer(ctx))
 
     async def test_read_pages_do_not_drop_even_a_single_very_long_line(self):
         content = '长发言\\"' * 9000
@@ -201,7 +201,7 @@ class MeetingToolTests(IntakeTestCase):
             system = api.await_args_list[0].kwargs["messages"][0]["content"]
             self.assertIn(f"会议：近 14 天 1 场，最近一场为 11-28 719 样品交付周会（{meeting_id}）；本人待分拣 1 场", system)
             self.assertNotIn("他项目的会议", system)
-            self.assertIn(f"会议 {meeting_id} · 2026-11-28 719 样品交付周会", response.text)
+            self.assertIn(f"会议来源：\n{meeting_id} · 2026-11-28 719 样品交付周会", response.text)
             traces = db.get_agent_traces(response.turn_id)
             self.assertEqual(["M878"], json.loads(next(t["args"] for t in traces if t["tool"] == "__turn__"))["fabricated"])
             for who, chat_type in (("member", "p2p"), ("pm", "group"), ("admin", "p2p")):

@@ -29,6 +29,9 @@ def agent_identity(user: dict, project: str | None = None) -> dict:
 
 MEMBER_DIMENSIONS = ("schedule", "stakeholder", "resource", "scope")
 
+# 角色的中文名：回复、卡片、通知里统一用这一份
+ROLE_NAMES = {"super_admin": "管理员", "pm": "项目经理PM", "member": "项目成员", "pending": "待审批"}
+
 
 def is_active_user(user: dict | None) -> bool:
     return is_active_staff(user) or bool(user and user.get("status") == "active" and user.get("role") == "member")

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from intake_support import IntakeTestCase, meeting_doc
 from support import db, main
+import actions
 import candidates
 import ledger
 import meetings
@@ -284,7 +285,7 @@ class CardDeadlineTests(IntakeTestCase):
 
         event = {"operator": {"open_id": "pm"}, "context": {"open_message_id": "om_card"},
                  "action": {"value": {"action": "candidate_approve", "id": queued, "ids": [queued]}}}
-        with patch.object(main, "CARD_ANSWER_SECONDS", 0.05), patch.object(candidates, "handle_card", slow):
+        with patch.object(actions, "ANSWER_SECONDS", 0.05), patch.object(candidates, "handle_card", slow):
             answer = await main._handle_card_trigger(event)
             self.assertIn("正在处理", answer["toast"]["content"])
             for _ in range(50):

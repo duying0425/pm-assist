@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 import logging
 import re
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
-from collections.abc import Callable
 from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -57,7 +57,7 @@ from config import (
     NOTIFY_SERVICE_STATUS,
 )
 
-_ROLE_ZH = {"super_admin": "管理员", "pm": "项目经理PM", "member": "项目成员", "pending": "待审批"}
+_ROLE_ZH = access.ROLE_NAMES
 
 BOT_OPEN_ID: str = ""
 
@@ -406,6 +406,7 @@ async def api_ingest(request: Request):
 
 @app.post("/webhook/feishu")
 async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
+    started = time.monotonic()  # 卡片回调的 3 秒时限从这里算
     body = await request.json()
     log.info("webhook raw keys=%s event_type=%s", list(body.keys()), body.get("header", {}).get("event_type", body.get("type", "?")))
 
@@ -419,7 +420,7 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
         if body.get("token") != FEISHU_VERIFICATION_TOKEN:
             return JSONResponse(status_code=401, content={"error": "invalid token"})
         response = await _dispatch_continuation(body, background_tasks)
-        return response if response is not None else await _handle_card_callback(body)
+        return response if response is not None else await _handle_card_callback(body, started=started)
 
     header = body.get("header", {})
     if header.get("token") != FEISHU_VERIFICATION_TOKEN:
@@ -434,18 +435,16 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
         response = await _dispatch_continuation(body.get("event", {}), background_tasks)
         if response is not None:
             return response  # The conditional claim also handles redeliveries of this event ID.
+        # 按钮：事件去重在 actions.respond 里做，和处理一起算在 3 秒答复时限里
+        return await _handle_card_trigger(body.get("event", {}), event_id=event_id, started=started)
 
-    # SQLite waits up to 5 s for a write lock; off the event loop, so one slow write does not stall
-    # every other request and the scheduler (card callbacks must be answered within 3 s).
+    # 写锁要等时在线程里等，不卡事件循环
     if event_id and not await asyncio.to_thread(db.claim_event, event_id):
         return {"ok": True}
 
     if event_type == "im.message.receive_v1":
         background_tasks.add_task(handle_message, body.get("event", {}))
         return {"ok": True}
-
-    if event_type == "card.action.trigger":
-        return await _handle_card_trigger(body.get("event", {}))
 
     if event_type == "application.bot.menu_v6":
         background_tasks.add_task(_handle_bot_menu, body.get("event", {}))
@@ -455,9 +454,8 @@ async def feishu_webhook(request: Request, background_tasks: BackgroundTasks):
 
 
 # ── 卡片回调 ──────────────────────────────────────────────
-
-CARD_ANSWER_SECONDS = 2.5  # Feishu shows an error when a card callback is not answered within 3 seconds
-_late_card_updates: set[asyncio.Task] = set()
+# 按钮的处理都登记在 actions.py（各模块、account_cards、ledger_cards，澄清选项在下面），这里只把飞书回调
+# 换成 actions.Click 交给 actions.respond：计时从收到回调算起，去重、认人、读写库都算在 3 秒时限里。
 
 
 def _feishu_answer(result: dict) -> dict:
@@ -468,39 +466,13 @@ def _feishu_answer(result: dict) -> dict:
     return result
 
 
-async def _answer_in_time(work: Callable[[], dict], message_id: str) -> dict:
-    """Run a synchronous card handler (database writes) off the event loop and answer Feishu in time.
-
-    When the handler is not done before the deadline (a write waiting for the database lock), Feishu
-    gets a toast now and the result is put on the card in place once it is ready; the handler itself
-    is not cancelled, so the change is still made exactly once.
-    """
-    task = asyncio.ensure_future(asyncio.to_thread(work))
-    done, _ = await asyncio.wait({task}, timeout=CARD_ANSWER_SECONDS)
-    if done:
-        return _feishu_answer(task.result())
-
-    async def update_when_done():
-        try:
-            result = await task
-        except Exception:
-            log.exception("late card handler failed message=%s", message_id)
-            return
-        card = (result.get("card") or {}).get("data")
-        if card and not await feishu.update_message_card(message_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET):
-            log.warning("late card update failed message=%s", message_id)
-
-    late = asyncio.create_task(update_when_done())
-    _late_card_updates.add(late)
-    late.add_done_callback(_late_card_updates.discard)
-    log.warning("card handler over %.1fs, answering first message=%s", CARD_ANSWER_SECONDS, message_id)
-    return {"toast": {"type": "info", "content": "正在处理，完成后卡片会自动更新"}}
-
-
-def _module_card(action, value: dict, actor: str, message_id: str, form: dict | None):
-    """动作属于哪个模块就返回它的处理过程（待 await），都不是时返回 None。"""
-    handler = actions.handler(action)
-    return handler and _answer_in_time(lambda: handler(value, actor, message_id, form), message_id)
+async def _answer_card(payload: dict, value: dict, message_id: str, form: dict | None, *,
+                       event_id: str = "", started: float | None = None) -> dict:
+    log.info("card action=%s chat_id=%s", value.get("action"), value.get("chat_id", ""))
+    click = actions.Click(value=value, actor=lambda: _card_actor(payload), message_id=message_id,
+                          form=form, event_id=event_id)
+    result = await actions.respond(click, started=started)
+    return feishu.card_skipped_response() if result is None else _feishu_answer(result)
 
 
 async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTasks) -> dict | None:
@@ -516,247 +488,49 @@ async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTask
     return feishu.continuation_response(status)
 
 
-_ADMIN_CARD_ACTIONS = {"approve_user", "reject_user", "approve_project", "reject_project"}
-_LEDGER_CARD_ACTIONS = {"clarify_option"}
-# 1.13 以前的洗盘建议卡（pending_commands）和更早的合并、清洗确认卡的按钮：洗盘改动现在进待审建议。
-_RETIRED_CARD_ACTIONS = {
-    "merge_one", "merge_all", "skip_merges", "review_action_one", "review_action_all", "skip_review_actions",
-    "suggestion_save_one", "suggestion_skip_one", "suggestion_save_all", "suggestion_skip_all",
-    "suggestion_view_detail", "suggestion_back_to_list",
-}
-_RETIRED_CARD = {"toast": {"type": "info", "content": "这张卡片已失效：洗盘建议现在在收件箱（/inbox）里逐条处理"}}
-
-
-def _card_refusal(action: str, chat_id: str, actor_open_id: str) -> dict | None:
-    """Who may press the older card buttons. Returns a toast-only refusal, or None to proceed.
-
-    Approvals need an active admin. Buttons that write or clear ledger items need an active PM or
-    admin, and on a card in a group bound to a project, someone who may use that project.
-    Read-only detail views stay open to whoever received the card.
-    """
-    actor = db.get_user(actor_open_id) if actor_open_id else None
-    refusal = ""
-    if action in _ADMIN_CARD_ACTIONS and not access.is_active_admin(actor):
-        refusal = "无权限：只有管理员可以审批"
-    elif action in _LEDGER_CARD_ACTIONS:
-        bound = db.get_chat_binding(chat_id) if chat_id else None
-        if not access.is_active_staff(actor):
-            refusal = "无权限：只有项目经理或管理员可以操作"
-        elif bound and not access.can_use_project(actor, bound):
-            refusal = f"无权限：你不能操作项目「{bound}」的台账"
-    return {"toast": {"type": "error", "content": refusal}} if refusal else None
-
-
-_DETAIL_VIEWS = {  # action -> (操作, 参数里的 kind, 卡片, 名称, 编号前缀)
-    "view_risk_detail": ("fact.show", "risk", lambda r: feishu.build_risk_show_card(r["item"], r["todos"]), "", "#"),
-    "view_milestone_detail": ("fact.show", "milestone",
-                              lambda r: feishu.build_milestone_show_card(r["item"], r["todos"]), "里程碑 ", "#"),
-    "view_fact_detail": ("fact.show", "", lambda r: feishu.build_fact_show_card(r["item"]), "", "#"),
-    "view_todo_detail": ("todo.show", "",
-                         lambda r: feishu.build_todo_show_card(r["item"], r["source_fact"], r["plan"]), "", "#T"),
-}
-
-
-def _detail_view(action: str, value: dict) -> dict:
-    name, kind, build, label, prefix = _DETAIL_VIEWS[action]
-    try:
-        found = ops.call(name, {"id": value.get("id", 0), **({"kind": kind} if kind else {})},
-                         ops.Principal({}, "card"))
-    except ops.OpError as exc:
-        return {"toast": {"type": "error", "content": exc.message},
-                "card": {"type": "raw", "data": feishu.build_md_card(exc.message)}}
-    return {"toast": {"type": "info", "content": f"已加载{label}{prefix}{found['item']['id']} 详情"},
-            "card": {"type": "raw", "data": build(found)}}
-
-
-async def _handle_card_callback(body: dict) -> dict:
-    value = body.get("action", {}).get("value", {})
-    action = value.get("action")
-    chat_id = value.get("chat_id", "")
-    log.info("card callback action=%s chat_id=%s", action, chat_id)
-
-    actor = _card_actor(body)
-    answer = _module_card(action, value, actor, body.get("open_message_id", ""), body.get("action", {}).get("form_value"))
-    if answer:
-        return await answer
-    if action in _RETIRED_CARD_ACTIONS:
-        return _RETIRED_CARD
-    refusal = _card_refusal(action, chat_id, actor)
-    if refusal:
-        return refusal
-
-    return feishu.card_skipped_response()
-
-
-async def _handle_card_trigger(event: dict) -> dict:
-    try:
-        value = event.get("action", {}).get("value", {})
-        action = value.get("action")
-        chat_id = value.get("chat_id", "")
-        log.info("card trigger action=%s chat_id=%s", action, chat_id)
-
-        actor = _card_actor(event)
-        message_id = event.get("context", {}).get("open_message_id", "")
-        answer = _module_card(action, value, actor, message_id, event.get("action", {}).get("form_value"))
-        if answer:
-            return await answer
-        if action in _RETIRED_CARD_ACTIONS:
-            return _RETIRED_CARD
-        refusal = _card_refusal(action, chat_id, actor)
-        if refusal:
-            return refusal
-
-        # ── 注册审批 ──
-        if action == "approve_user":
-            open_id = value.get("open_id", "")
-            name    = value.get("name", "")
-            role    = value.get("role", "member")
-            project = value.get("project", "")
-            existing = db.get_user(open_id)
-            if existing and access.is_active_user(existing) and existing.get("project"):
-                # 已注册的人再加入一个项目（或新用户一次申请了多个项目，后批准的那个）：
-                # 加为另一个项目，当前项目和角色不变
-                if project and project not in access.projects_of(existing):
-                    db.add_user_project(open_id, project)
-                    await notify.push(
-                        open_id,
-                        f"🎉 你加入项目「{project}」的申请已通过！\n"
-                        f"当前项目仍是「{existing['project']}」，发 /project {project} 切换。",
-                        kind="account",
-                    )
-                    log.info("approved %s joining project %s", open_id, project)
-                    return feishu.card_approved_response(name, existing.get("role", role), project)
-            if existing and existing.get("status") == "active":
-                return {
-                    "toast": {"type": "info", "content": "已由其他管理员审批通过"},
-                    "card": {"type": "raw", "data": {
-                        "schema": "2.0",
-                        "config": {"enable_forward": False},
-                        "body": {"elements": [{"tag": "markdown",
-                                               "content": f"✅ {name} 已审批通过（重复操作已忽略）"}]},
-                    }},
-                }
-            db.update_user(open_id, role=role, project=project, status="active")
-            onboarding.on_user_activated(open_id)
-            role_zh = _ROLE_ZH.get(role, role)
-            await notify.push(
-                open_id,
-                f"🎉 你的注册申请已通过！\n角色：{role_zh}\n项目：{project}\n\n"
-                f"现在可以直接 @Bot 与我对话了，发 /help 查看可用命令。",
-                kind="account",
-            )
-            log.info("approved user %s name=%s role=%s project=%s", open_id, name, role, project)
-            return feishu.card_approved_response(name, role, project)
-
-        if action == "reject_user":
-            open_id = value.get("open_id", "")
-            name    = value.get("name", "")
-            project = value.get("project", "")
-            existing = db.get_user(open_id)
-            if (existing and existing.get("status") == "active"
-                    and project and project not in access.projects_of(existing)):
-                # 已注册的人加入另一个项目被拒：账号和已有项目不受影响
-                await notify.push(
-                    open_id, f"很抱歉，你加入项目「{project}」的申请未通过。如有疑问请联系管理员。",
-                    kind="account",
-                )
-                log.info("rejected %s joining project %s", open_id, project)
-                return feishu.card_rejected_response(name)
-            if existing and existing.get("status") in ("rejected", "active"):
-                return {
-                    "toast": {"type": "info", "content": "该申请已处理"},
-                    "card": {"type": "raw", "data": {
-                        "schema": "2.0",
-                        "config": {"enable_forward": False},
-                        "body": {"elements": [{"tag": "markdown",
-                                               "content": "该申请已处理（重复操作已忽略）"}]},
-                    }},
-                }
-            db.update_user(open_id, status="rejected")
-            await notify.push(
-                open_id,
-                f"很抱歉，你{f'加入「{project}」' if project else ''}的注册申请已被拒绝。如有疑问请联系管理员。",
-                kind="account",
-            )
-            log.info("rejected user %s name=%s", open_id, name)
-            return feishu.card_rejected_response(name)
-
-        # ── 创建项目审批 ──
-        if action == "approve_project":
-            open_id     = value.get("open_id", "")
-            name        = value.get("name", "")
-            proj_name   = value.get("proj_name", "")
-            description = value.get("description", "")
-            existing_proj = db.get_project_by_name(proj_name)
-            if existing_proj:
-                return {
-                    "toast": {"type": "info", "content": f"项目「{proj_name}」已存在"},
-                    "card": {"type": "raw", "data": {
-                        "schema": "2.0",
-                        "config": {"enable_forward": False},
-                        "body": {"elements": [{"tag": "markdown",
-                                               "content": f"⚠️ 项目「{proj_name}」已存在（可能已由其他管理员批准）"}]},
-                    }},
-                }
-            try:
-                projects.create(proj_name, description=description, created_by=open_id)
-            except projects.ProjectError as exc:
-                return {"toast": {"type": "info", "content": str(exc)}}
-            requester = db.get_user(open_id)
-            if requester and access.is_active_user(requester) and requester.get("project"):
-                db.add_user_project(open_id, proj_name)  # 已注册的人：新项目加为另一个项目，当前项目不变
-                joined = f"已加入该项目，当前项目仍是「{requester['project']}」，发 /project {proj_name} 切换。"
-            else:
-                db.upsert_user(open_id, name=name, role="pm", project=proj_name, status="active")
-                onboarding.on_user_activated(open_id)
-                joined = "你已绑定到该项目，发 /help 查看可用命令。"
-            await notify.push(
-                open_id,
-                f"🎉 你的项目创建申请已通过！\n项目：{proj_name}\n\n{joined}",
-                kind="account",
-            )
-            log.info("approved project %s by %s name=%s", proj_name, open_id, name)
-            return feishu.card_project_approved_response(name, proj_name)
-
-        if action == "reject_project":
-            open_id   = value.get("open_id", "")
-            name      = value.get("name", "")
-            proj_name = value.get("proj_name", "")
-            await notify.push(
-                open_id,
-                f"很抱歉，你申请创建的项目「{proj_name}」已被拒绝。如有疑问请联系管理员。",
-                kind="account",
-            )
-            log.info("rejected project %s by %s name=%s", proj_name, open_id, name)
-            return feishu.card_project_rejected_response(name, proj_name)
-
-        if action == "clarify_option":
-            option_text  = value.get("text", "")
-            chat_id      = value.get("chat_id", "")
-            sender_oid   = value.get("sender_open_id", "")
-            if not option_text or not chat_id:
-                return feishu.card_skipped_response()
-            db.clear_pending_clarify(chat_id)
-            user = db.get_user(sender_oid) or {}
-            if user.get("status") != "active":
-                return feishu.card_skipped_response()
-            # Cards sent before v1.8.0 carry no chat type; treat them as group chats (fewer tools).
-            chat_type = value.get("chat_type") or "group"
-            project = _resolve_project(chat_id, user, chat_type)
-            question_id = db.add_message(chat_id, "user", option_text, project=project or "")
-            asyncio.create_task(_clarify_and_respond(
-                chat_id, sender_oid, user, project, option_text, chat_type=chat_type, question_id=question_id
-            ))
-            return {
-                "toast": {"type": "info", "content": f"已选择：{option_text[:20]}"},
-                "card": {"type": "raw", "data": feishu.build_md_card("⏳ 正在整合信息，稍候...")},
-            }
-
-        # ── 列表卡片上的「详情」按钮：给收到卡片的人看（ops.Principal.viewer）──
-        if action in _DETAIL_VIEWS:
-            return _detail_view(action, value)
-
+def _clarify_option(value: dict, actor: str, message_id: str, form: dict | None) -> dict:
+    """澄清问题卡片上的选项：当作用户的回答接着作答（只有已启用的 PM/管理员；绑定了项目的群里要能用该项目）。"""
+    option_text, chat_id = value.get("text", ""), value.get("chat_id", "")
+    sender_oid = value.get("sender_open_id", "")
+    clicker = db.get_user(actor) if actor else None
+    bound = db.get_chat_binding(chat_id) if chat_id else None
+    if not access.is_active_staff(clicker):
+        return {"toast": {"type": "error", "content": "无权限：只有项目经理或管理员可以操作"}}
+    if bound and not access.can_use_project(clicker, bound):
+        return {"toast": {"type": "error", "content": f"无权限：你不能操作项目「{bound}」的台账"}}
+    if not option_text or not chat_id:
         return feishu.card_skipped_response()
+    db.clear_pending_clarify(chat_id)
+    user = db.get_user(sender_oid) or {}
+    if user.get("status") != "active":
+        return feishu.card_skipped_response()
+    # Cards sent before v1.8.0 carry no chat type; treat them as group chats (fewer tools).
+    chat_type = value.get("chat_type") or "group"
+    project = _resolve_project(chat_id, user, chat_type)
+    question_id = db.add_message(chat_id, "user", option_text, project=project or "")
+    background.spawn(_clarify_and_respond(chat_id, sender_oid, user, project, option_text,
+                                          chat_type=chat_type, question_id=question_id), name="clarify answer")
+    return {"toast": {"type": "info", "content": f"已选择：{option_text[:20]}"},
+            "card": {"type": "raw", "data": feishu.build_md_card("⏳ 正在整合信息，稍候...")}}
+
+
+actions.register(chat.CLARIFY_ACTION, _clarify_option)
+
+
+async def _handle_card_callback(body: dict, *, started: float | None = None) -> dict:
+    """老式卡片回调（不带 header 的请求体）。"""
+    value = body.get("action", {}).get("value", {})
+    return await _answer_card(body, value if isinstance(value, dict) else {}, body.get("open_message_id", ""),
+                              body.get("action", {}).get("form_value"), started=started)
+
+
+async def _handle_card_trigger(event: dict, *, event_id: str = "", started: float | None = None) -> dict:
+    """card.action.trigger 事件。event_id 在 actions 里去重（算在答复时限里）。"""
+    value = event.get("action", {}).get("value", {})
+    try:
+        return await _answer_card(event, value if isinstance(value, dict) else {},
+                                  event.get("context", {}).get("open_message_id", ""),
+                                  event.get("action", {}).get("form_value"), event_id=event_id, started=started)
     except Exception:
         log.exception("handle_card_trigger error")
         return feishu.card_skipped_response()

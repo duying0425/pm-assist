@@ -608,7 +608,7 @@ def command(user: dict, project: str) -> str | dict:
 
 
 def handle_card(value: dict, form: dict | None, actor: str) -> dict:
-    """adopt_* 按钮（main 经 _answer_in_time 在线程里调）。"""
+    """adopt_* 按钮（actions.respond 在线程里调）。"""
     import adoption_cards
 
     run = db.get_bootstrap_run(onboarding._number(value.get("run")))

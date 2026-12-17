@@ -393,7 +393,7 @@ def _confirm_card(todo: dict) -> dict:
 
 
 def handle_card(value: dict, actor: str) -> dict:
-    """handover_* 按钮（main 经 _answer_in_time 在线程里调）。"""
+    """handover_* 按钮（actions.respond 在线程里调）。"""
     action = str(value.get("action") or "").removeprefix("handover_")
     project = str(value.get("project") or "")
     if action == "read":

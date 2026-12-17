@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.21.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.22.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -436,7 +436,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **资料登记（温故知新 2a）**：`sources.scan(project)` 走 `workspace.service_scope`（已绑定且开启模型读取）和 `workspace.walk_files`，只登记有读取器的文件（`sources.register_reader(扩展名, fn)`，目前 `.md`/`.markdown` 按标题切节、`.txt` 按内容切段，每段不超过 3000 字）。大小和修改时间都没变就不读；读了以后按段落指纹比对，指纹忽略空白、标点、符号和大小写，只改排版不算改动；新增或改动字数只算指纹变了的段落。扫描不完整（超时或条目上限）时不标删除；新加的排除规则命中已登记的文件标为 `excluded`；`absorb_skips` 命中标为 `skipped`；读不了（超过 `TEXT_BYTES`、解码失败）标为 `error`，文件再变才重读。写库每 200 个文件一个事务。`scan_all` 每天北京时间 06:30 在线程里运行（`main._scan_sources`），`/absorb` 命令也在线程里执行。资料日期 `material_date`：路径中的日期（含文件名，如 `周报/1126.md`）优先，其次正文前 500 字中的日期，最后用修改时间。
 
-**资料吸收（温故知新 2b）**：形状固定，在 `absorb.py` 里编排，不进对话工具循环。06:30 扫描后 `absorb.plan_all` 为有待吸收资料（`pending_items`：有新指纹、已静置、不是从没读过的 30 天前历史资料）的项目建一行 `absorb_runs`；`confirm` 模式下 `push_requests`（每 10 分钟，避开免打扰时段）把确认卡私聊发给项目 PM 和管理员，`absorb.handle_card` 处理「开始吸收」「今天不吸收」（`access.can_manage_absorb`，经 `main._answer_in_time`）。`absorb.run_next` 每 20 秒取一个排队的执行（`execute`）：`_load` 重读文件、只取未读段落，`_pack` 按约 `absorb_batch_chars` 字打包并受当日额度限制，每批 `memory_context` 挑相关记忆（待办、事项、待审建议、人员、组织、缺口标记），`call_model`（OpenRouter 兼容，温度 0，JSON；系统提示由 `extract_system()` 拼出，提取范围和条数上限来自后台设置，格式和安全规则固定；输出被截断时 `salvage` 取已完整的变更，`_cap` 截掉超出条数的）后 `judge` 做旧不盖新、印证、过期行动项和冲突分拣，`candidates.queue(project, "file", proposals)` 入队（模型输出也经 `ledger.from_proposal`），印证调 `db.mark_verified`，读过的段落 `save_absorbed` 写回 `source_items`。冲突 `resolve_conflicts` 先 `workspace.grep` 找旧说法依据，分不出先后的合成一次调用核对。完成后结果卡原地更新，点「开始吸收」的人立即收到这批待审建议（`candidates.send_to`）。重启时 `absorb.recover` 把进行中的标为失败。`/absorb run 项目 [目录或文件]` 不等静置，点名目录时连历史资料一起读。
+**资料吸收（温故知新 2b）**：形状固定，在 `absorb.py` 里编排，不进对话工具循环。06:30 扫描后 `absorb.plan_all` 为有待吸收资料（`pending_items`：有新指纹、已静置、不是从没读过的 30 天前历史资料）的项目建一行 `absorb_runs`；`confirm` 模式下 `push_requests`（每 10 分钟，避开免打扰时段）把确认卡私聊发给项目 PM 和管理员，`absorb.handle_card` 处理「开始吸收」「今天不吸收」（`access.can_manage_absorb`，经 `actions.respond`）。`absorb.run_next` 每 20 秒取一个排队的执行（`execute`）：`_load` 重读文件、只取未读段落，`_pack` 按约 `absorb_batch_chars` 字打包并受当日额度限制，每批 `memory_context` 挑相关记忆（待办、事项、待审建议、人员、组织、缺口标记），`call_model`（OpenRouter 兼容，温度 0，JSON；系统提示由 `extract_system()` 拼出，提取范围和条数上限来自后台设置，格式和安全规则固定；输出被截断时 `salvage` 取已完整的变更，`_cap` 截掉超出条数的）后 `judge` 做旧不盖新、印证、过期行动项和冲突分拣，`candidates.queue(project, "file", proposals)` 入队（模型输出也经 `ledger.from_proposal`），印证调 `db.mark_verified`，读过的段落 `save_absorbed` 写回 `source_items`。冲突 `resolve_conflicts` 先 `workspace.grep` 找旧说法依据，分不出先后的合成一次调用核对。完成后结果卡原地更新，点「开始吸收」的人立即收到这批待审建议（`candidates.send_to`）。重启时 `absorb.recover` 把进行中的标为失败。`/absorb run 项目 [目录或文件]` 不等静置，点名目录时连历史资料一起读。
 
 **启动清单与问答建档（冷启动 P5b）**：清单项用 `onboarding.step(...)` 声明，命令、卡片、后台、早报和对话提示都读 `onboarding.overview` / `status`。`onboarding.push` 每 2 分钟运行；新建项目经 `projects.on_created` 自动打开项目级设置 `onboarding_mode`，已有项目默认 off。模型输出不直接写表，唯一例外是人对助手所提问题的回答（`onboarding.answer`，按钮或工具 `answer_question`）：档案栏目、已有人员的干系人登记、本人别名直接写入并可撤销，其余仍进待审建议。问什么、什么时候问由登记的规则定（`onboarding.register_rule`：项目阶段 `templates/phases.yaml`、资料还没读完时先不问 `bootstrap.awaited`）；必填的（`essential=True`）没答完不问选填的；每日问题和停滞提醒只在工作日 `onboarding_ask_hour` 起发，停滞卡最多两张，之后自动挂起。说明见 `docs/项目自动化/冷启动.md`。
 
@@ -679,7 +679,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 快捷菜单：在飞书开放平台 → 应用能力 → 机器人 → 快捷菜单中配置，event_key 须与下表完全一致
 - 回调地址：`https://pm.tmhcorps.cn/webhook/feishu`
 - 卡片回调响应格式：`{"toast":..., "card":{"type":"raw","data":{...}}}`（缺少此格式会报错200672）
-- 卡片回调必须 3 秒内应答，否则飞书报错（2026-12-08 实测 200341），但服务端照样会写库。同步写库的卡片处理器（待审建议卡、分拣卡）经 `main._answer_in_time` 在线程里执行，2.5 秒未完成先回 toast，完成后 `update_message_card` 原地更新；事件去重 `db.claim_event` 也在线程里。NAS 上 SQLite 同步写偶发数秒（发布时 `ship.py check` 占磁盘更明显），async 函数里直接调 `db.*` 写入会卡住整个事件循环，新代码用 `asyncio.to_thread`
+- 卡片回调必须 3 秒内应答，否则飞书报错（2026-12-08 实测 200341），但服务端照样会写库。所有按钮登记在 `actions.py`（`actions.register(前缀, 处理函数, slow=, web=)`；业务模块、`account_cards.py` 审批、`ledger_cards.py` 详情和已失效按钮、main 的澄清选项），飞书回调和网页端都走 `actions.respond`：计时从 webhook 收到请求算起，事件去重 `db.claim_event`、认人和处理都在专用线程池里、全部算在 2.5 秒（`ANSWER_SECONDS`）里；同一卡片上同样的点击（按钮参数和表单相同）处理中或 15 秒内再来只处理一次（`db.card_clicks`）；超时先回「正在处理」toast，结果经发件箱 `notify.replace`（kind `card_update`，不进通知列表）改原卡片，失败按退避重试；`slow=True` 的动作马上把卡片换成去掉按钮的「正在处理」。`feishu.update_message_card` 看飞书返回的 code。数据库默认 WAL（`DB_JOURNAL_MODE` 可改）、写锁等 10 秒；WAL 下备份只能用 SQLite backup API。async 函数里直接调 `db.*` 写入会卡住整个事件循环，新代码用 `asyncio.to_thread`
 
 ### 快捷菜单事件键
 | event_key | 建议菜单名 | 最低权限 |

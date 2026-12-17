@@ -6,6 +6,8 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 
 import json as _json
+import logging as _logging
+import os as _os
 import time as _time
 
 import access
@@ -71,9 +73,26 @@ _CONFIDENCE_LABEL = {"universal": "铁律", "common": "通常", "assumed": "推�
 _SCOPE_LABEL       = {"dept": "部门", "project": "项目", "client": "客户", "global": "全局"}
 
 
+# 写锁最多等这么久（秒）。卡片回调另有自己的答复时限（actions.ANSWER_SECONDS），写库在线程里等，不卡事件循环。
+BUSY_SECONDS = 10
+# 日志模式：默认 WAL，读和写互不阻塞（卡片回调、对话、定时任务同时读写时不再排队等锁）。
+# 数据库须在本机磁盘上（WAL 不支持网络文件系统）；环境变量 DB_JOURNAL_MODE=delete 可改回旧模式。
+# WAL 模式下的备份要用 SQLite backup API（main._do_db_backup 已是），不能直接复制 .db 文件。
+JOURNAL_MODE = _os.getenv("DB_JOURNAL_MODE", "wal").strip().lower()
+_JOURNAL_MODES = {"wal", "delete", "truncate", "persist"}
+_journal_set: set[str] = set()
+
+
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=BUSY_SECONDS)
     conn.row_factory = sqlite3.Row
+    if DB_PATH not in _journal_set and DB_PATH != ":memory:":
+        _journal_set.add(DB_PATH)          # 日志模式记在数据库文件里，每个进程设一次就够
+        if JOURNAL_MODE in _JOURNAL_MODES:
+            try:
+                conn.execute(f"PRAGMA journal_mode={JOURNAL_MODE}")
+            except sqlite3.OperationalError:
+                _logging.getLogger(__name__).warning("could not set journal_mode=%s", JOURNAL_MODE)
     return conn
 
 
@@ -129,6 +148,13 @@ def init_db(conn=None):
             CREATE TABLE IF NOT EXISTS processed_events (
                 event_id    TEXT    PRIMARY KEY,
                 created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS card_clicks (
+                key         TEXT    PRIMARY KEY,
+                message_id  TEXT    NOT NULL DEFAULT '',
+                status      TEXT    NOT NULL DEFAULT 'running',
+                result      TEXT    NOT NULL DEFAULT '',
+                updated_at  REAL    NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS pending_notes (
                 chat_id     TEXT    PRIMARY KEY,
@@ -948,6 +974,43 @@ def claim_event(event_id: str) -> bool:
         return conn.execute(
             "INSERT OR IGNORE INTO processed_events(event_id) VALUES(?)", (event_id,)
         ).rowcount == 1
+
+
+# 卡片按钮的点击记录（actions.py）：同一张卡片上同一个按钮（同样的参数和表单）连点、或处理中又点，
+# 只处理一次。key 由 actions.click_key 算；时间是 time.time() 秒数。
+
+def begin_card_click(key: str, message_id: str, now: float, *, repeat_seconds: float,
+                     stale_seconds: float, keep_seconds: float = 3600) -> dict | None:
+    """登记一次点击。上一次同样的点击还在处理（没超过 stale_seconds）或刚处理完（repeat_seconds 内）时
+    返回那条记录（status、result），这次不再处理；否则记为 running 并返回 None。"""
+    with closing(get_conn()) as conn, conn:
+        conn.execute("DELETE FROM card_clicks WHERE updated_at<?", (now - keep_seconds,))
+        row = conn.execute("SELECT * FROM card_clicks WHERE key=?", (key,)).fetchone()
+        if row is not None:
+            age = now - row["updated_at"]
+            if (row["status"] == "running" and age < stale_seconds) or (row["status"] == "done"
+                                                                        and age < repeat_seconds):
+                item = dict(row)
+                try:
+                    item["result"] = _json.loads(item["result"]) if item["result"] else {}
+                except ValueError:
+                    item["result"] = {}
+                return item
+        conn.execute("INSERT OR REPLACE INTO card_clicks(key, message_id, status, result, updated_at)"
+                     " VALUES(?,?, 'running', '', ?)", (key, message_id, now))
+        return None
+
+
+def finish_card_click(key: str, result: dict, now: float) -> None:
+    with closing(get_conn()) as conn, conn:
+        conn.execute("UPDATE card_clicks SET status='done', result=?, updated_at=? WHERE key=?",
+                     (_json.dumps(result, ensure_ascii=False, default=str), now, key))
+
+
+def drop_card_click(key: str) -> None:
+    """处理出错：去掉记录，允许重点。"""
+    with closing(get_conn()) as conn, conn:
+        conn.execute("DELETE FROM card_clicks WHERE key=?", (key,))
 
 
 # ── 对话历史 ───────────────────────────────────────────────
@@ -2318,9 +2381,13 @@ def due_outbox(now: str, *, limit: int = 50) -> list[dict]:
         return [_outbox_row(r) for r in rows]
 
 
+# 改写已发卡片的记录（notify.replace）不是通知，不进通知列表和未读数
+_NOT_NOTICES = "kind<>'card_update'"
+
+
 def list_outbox(open_id: str, *, unread: bool = False, before_id: int | None = None, limit: int = 20) -> list[dict]:
     """某人的通知，新的在前（发送失败的也列出，网页端照样能看）。"""
-    clauses, params = ["open_id=?"], [open_id]
+    clauses, params = ["open_id=?", _NOT_NOTICES], [open_id]
     if unread:
         clauses.append("read_at=''")
     if before_id:
@@ -2334,12 +2401,13 @@ def list_outbox(open_id: str, *, unread: bool = False, before_id: int | None = N
 
 def count_unread_outbox(open_id: str) -> int:
     with closing(get_conn()) as conn:
-        return conn.execute("SELECT COUNT(*) FROM outbox WHERE open_id=? AND read_at=''", (open_id,)).fetchone()[0]
+        return conn.execute(f"SELECT COUNT(*) FROM outbox WHERE open_id=? AND read_at='' AND {_NOT_NOTICES}",
+                            (open_id,)).fetchone()[0]
 
 
 def mark_outbox_read(open_id: str, ids: list[int] | None = None) -> int:
     """标为已读：ids 为空时全部标记。只动本人的通知；返回标记的条数。"""
-    clauses, params = ["open_id=?", "read_at=''"], [open_id]
+    clauses, params = ["open_id=?", "read_at=''", _NOT_NOTICES], [open_id]
     if ids is not None:
         if not ids:
             return 0

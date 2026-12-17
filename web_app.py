@@ -96,10 +96,9 @@ async def press(value: dict = Body(..., embed=True), user: dict = Depends(web_au
             raise HTTPException(status_code=400, detail="这个选项已失效，请直接回复文字。")
         return {"toast": f"已选择：{str(value['text'])[:20]}",
                 "turn": _turn(await chat.ask(chat_id, user, str(value["text"])[:MAX_TEXT]))}
-    run = actions.handler(action) if actions.on_web(action) else None
-    if not run:
+    if not actions.on_web(action):
         raise HTTPException(status_code=400, detail="这个按钮只能在飞书里点。")
-    result = await asyncio.to_thread(run, value, key, "", None) or {}
+    result = await actions.respond(actions.Click(value=value, actor=key, channel="web"), deadline=0) or {}
     out = {"toast": (result.get("toast") or {}).get("content", "")}
     card = (result.get("card") or {}).get("data")
     if card:
