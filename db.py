@@ -840,12 +840,49 @@ def _down_meeting_intake(conn):
     conn.execute("UPDATE meetings SET sorting_notified_at='', suggested_at=''")
 
 
+def _up_user_keys(conn):
+    """个人密钥（user_keys.py）：按用途授权的长期密钥，只存 SHA-256 哈希和显示用的前缀。
+
+    scopes 是逗号分隔的用途名；channel 是投递时登记的生成工具；source=issued（网页生成）或 config（从
+    INGEST_KEYS 导入，启动时同步）。expires_at 为空表示不过期；重新生成后旧密钥写 expires_at 和 replaced_by。
+    建表前先看有没有，撤回后再执行不会出错；配置导入的密钥启动时会重新导入。"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_keys (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner           TEXT NOT NULL,                       -- 账号编号（users.open_id）
+            key_hash        TEXT NOT NULL UNIQUE,
+            prefix          TEXT NOT NULL DEFAULT '',
+            label           TEXT NOT NULL DEFAULT '',
+            scopes          TEXT NOT NULL DEFAULT '',
+            channel         TEXT NOT NULL DEFAULT '',
+            source          TEXT NOT NULL DEFAULT 'issued',
+            created_by      TEXT NOT NULL DEFAULT '',
+            created_at      TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            expires_at      TEXT NOT NULL DEFAULT '',
+            last_used_at    TEXT NOT NULL DEFAULT '',
+            last_used_scope TEXT NOT NULL DEFAULT '',
+            last_used_from  TEXT NOT NULL DEFAULT '',
+            use_count       INTEGER NOT NULL DEFAULT 0,
+            revoked_at      TEXT NOT NULL DEFAULT '',
+            revoked_by      TEXT NOT NULL DEFAULT '',
+            revoke_reason   TEXT NOT NULL DEFAULT '',
+            replaced_by     INTEGER
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_user_keys_owner ON user_keys(owner)")
+
+
+def _down_user_keys(conn):
+    """撤回：删表。旧版只认 .env 的 INGEST_KEYS；网页生成的密钥随表删掉，豆包等工作流要换回配置里的密钥。"""
+    conn.execute("DROP TABLE IF EXISTS user_keys")
+
+
 MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
               ("chat_sessions", _up_chat_sessions, _down_chat_sessions),
               ("project_background", _up_project_background, _down_project_background),
               ("outbox", _up_outbox, _down_outbox),
               ("user_identities", _up_user_identities, _down_user_identities),
-              ("meeting_intake", _up_meeting_intake, _down_meeting_intake))
+              ("meeting_intake", _up_meeting_intake, _down_meeting_intake),
+              ("user_keys", _up_user_keys, _down_user_keys))
 
 
 def _migration_table(conn):
@@ -2574,6 +2611,91 @@ def use_invite(token_hash: str, now: str) -> bool:
     with closing(get_conn()) as conn, conn:
         return conn.execute("UPDATE account_invites SET used_at=? WHERE token_hash=? AND used_at='' AND expires_at>?",
                             (now, token_hash, now)).rowcount == 1
+
+
+# ── 个人密钥（user_keys.py）─────────────────────────────────────
+
+def get_user_key(key_hash: str) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM user_keys WHERE key_hash=?", (key_hash,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_user_key_by_id(key_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM user_keys WHERE id=?", (key_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_user_keys(owner: str | None = None) -> list[dict]:
+    with closing(get_conn()) as conn:
+        where, params = ("WHERE owner=?", (owner,)) if owner else ("", ())
+        return [dict(r) for r in conn.execute(f"SELECT * FROM user_keys {where} ORDER BY owner, id DESC", params)]
+
+
+def count_live_user_keys(owner: str, now: str) -> int:
+    with closing(get_conn()) as conn:
+        return conn.execute("SELECT COUNT(*) FROM user_keys WHERE owner=? AND revoked_at=''"
+                            " AND (expires_at='' OR expires_at>?)", (owner, now)).fetchone()[0]
+
+
+def add_user_key(*, owner: str, key_hash: str, prefix: str, label: str, scopes: str, channel: str,
+                 created_by: str, expires_at: str = "", source: str = "issued", conn=None) -> int:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        return conn.execute(
+            "INSERT INTO user_keys(owner, key_hash, prefix, label, scopes, channel, source, created_by, expires_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (owner, key_hash, prefix, label, scopes, channel, source, created_by, expires_at)).lastrowid
+
+
+def touch_user_key(key_id: int, now: str, scope: str, source: str) -> None:
+    """记一次使用。失败（库忙）不影响这次鉴权。"""
+    try:
+        with _write_connection() as conn:
+            conn.execute("UPDATE user_keys SET last_used_at=?, last_used_scope=?, last_used_from=?,"
+                         " use_count=use_count+1 WHERE id=?", (now, scope, source, key_id))
+    except sqlite3.OperationalError:
+        _logging.getLogger(__name__).warning("could not record use of user key %s", key_id)
+
+
+def revoke_user_key(key_id: int, now: str, by: str, reason: str = "", *, conn=None) -> bool:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        return conn.execute("UPDATE user_keys SET revoked_at=?, revoked_by=?, revoke_reason=? WHERE id=? AND revoked_at=''",
+                            (now, by, reason, key_id)).rowcount == 1
+
+
+def retire_user_key(key_id: int, *, replaced_by: int, expires_at: str, conn=None) -> None:
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        conn.execute("UPDATE user_keys SET replaced_by=?, expires_at=? WHERE id=?", (replaced_by, expires_at, key_id))
+
+
+def upsert_config_key(key_hash: str, *, owner: str, channel: str, prefix: str) -> bool:
+    """登记或更新一把从 INGEST_KEYS 导入的投递密钥；新登记返回 True。没有变化时不写库。"""
+    found = get_user_key(key_hash)
+    if found and (found["owner"], found["channel"], found["source"]) == (owner, channel, "config"):
+        return False
+    with _write_connection() as conn:
+        if found:
+            conn.execute("UPDATE user_keys SET owner=?, channel=?, source='config' WHERE id=?",
+                         (owner, channel, found["id"]))
+            return False
+        conn.execute("INSERT INTO user_keys(owner, key_hash, prefix, label, scopes, channel, source, created_by)"
+                     " VALUES(?,?,?,?,?,?,'config','INGEST_KEYS')",
+                     (owner, key_hash, prefix, "从 INGEST_KEYS 导入", "ingest", channel))
+        return True
+
+
+def revoke_config_keys_except(kept: set[str], now: str) -> int:
+    """配置里已经删掉的导入密钥标为吊销。"""
+    with closing(get_conn()) as conn:
+        stale = [r["id"] for r in conn.execute(
+            "SELECT id, key_hash FROM user_keys WHERE source='config' AND revoked_at=''") if r["key_hash"] not in kept]
+    if not stale:
+        return 0
+    with _write_connection() as conn:
+        conn.executemany("UPDATE user_keys SET revoked_at=?, revoked_by='INGEST_KEYS', revoke_reason=? WHERE id=?",
+                         [(now, "已从 INGEST_KEYS 删除", key_id) for key_id in stale])
+    return len(stale)
 
 
 def get_user(open_id: str, *, conn=None) -> dict | None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import access
@@ -441,6 +441,31 @@ def api_create_account(data: dict, user: dict = Depends(active_admin)):
 def api_invite_account(open_id: str, user: dict = Depends(active_admin)):
     return _op("account.invite", {"open_id": open_id}, user)
 
+
+
+# ── 个人密钥（user_keys.py）：PM 管自己的，管理员看全部、给别人生成、吊销任何一把 ──
+
+@router.get("/api/keys")
+def api_list_keys(owner: str = "", include_revoked: bool = False, user: dict = Depends(staff_user)):
+    return _op("key.list", {"owner": owner or ("all" if access.is_active_admin(user) else ""),
+                            "include_revoked": include_revoked}, user)
+
+
+@router.post("/api/keys")
+def api_create_key(response: Response, data: dict, user: dict = Depends(staff_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return _op("key.create", {k: data.get(k) for k in ("scopes", "label", "channel", "owner")}, user)
+
+
+@router.post("/api/keys/{key_id}/rotate")
+def api_rotate_key(key_id: str, response: Response, user: dict = Depends(staff_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return _op("key.rotate", {"id": key_id}, user)
+
+
+@router.post("/api/keys/{key_id}/revoke")
+def api_revoke_key(key_id: str, data: dict | None = None, user: dict = Depends(staff_user)):
+    return _op("key.revoke", {"id": key_id, "reason": (data or {}).get("reason", "")}, user)
 
 # ── Assumptions ───────────────────────────────────────────────
 # 部门、全局、客户范围的预设是大家共用的：PM 能看、只有管理员能改；项目范围的只给负责该项目的人。

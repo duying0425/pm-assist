@@ -285,7 +285,7 @@ v1.22.0 起：
 
 会议命令供 PM 和管理员在私聊使用。待分拣会议可通过 `/meeting list` 核对，归属确认后才进入自然语言检索。
 
-豆包工作流接入按[豆包会议纪要接入说明](docs/项目自动化/豆包接入说明.md)执行：先用 `python -m intake check 文件.md` 或 `POST /api/ingest?dry_run=1` 调整输出，确认 `errors` 为空；再正式推送三场样例并重复推送一场验证 `duplicate`；最后在飞书用 `/meeting list`、`/meeting show` 核对。接口回执中的 `item_id` 与 `meeting_id` 均为会议编号。接入密钥由管理员生成并写入服务器 `.env`，不要发在群里或放进 URL。
+豆包工作流接入按[豆包会议纪要接入说明](docs/项目自动化/豆包接入说明.md)执行：先用 `python -m intake check 文件.md` 或 `POST /api/ingest?dry_run=1` 调整输出，确认 `errors` 为空；再正式推送三场样例并重复推送一场验证 `duplicate`；最后在飞书用 `/meeting list`、`/meeting show` 核对。接口回执中的 `item_id` 与 `meeting_id` 均为会议编号。接入密钥在网页端右上角「个人密钥」自己生成：勾「会议投递」，渠道填 `doubao`，生成后只显示一次，复制到豆包 HTTP 节点的 `Authorization: Bearer <密钥>`。一个工具用一把，不要发在群里或放进 URL。最后使用时间可以在同一页看；怀疑泄露就点「吊销」或「重新生成」（旧的默认再用 24 小时）。飞书私聊 `/key` 也能查看和吊销。以前管理员写在服务器 `.env` 里的密钥照样能用，也会出现在这一页。
 
 ### 直接问会议和人员（v1.8.2）
 

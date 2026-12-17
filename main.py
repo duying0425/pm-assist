@@ -44,6 +44,7 @@ import projects
 import reports
 import sessions
 import sources
+import user_keys
 import workspace
 from intake_handlers import meetings
 from web_admin import router as admin_router
@@ -276,6 +277,10 @@ async def lifespan(app: FastAPI):
     global BOT_OPEN_ID
     db.init_db()
     log.info("DB initialized")
+    user_keys.install_log_filter()
+    imported = user_keys.sync_config()
+    if imported:
+        log.info("INGEST_KEYS: %d key(s) imported as user keys", imported)
     background.install()
     BOT_OPEN_ID = await feishu.get_bot_open_id(FEISHU_APP_ID, FEISHU_APP_SECRET)
     log.info("Bot open_id fetched: %s", BOT_OPEN_ID)
@@ -351,7 +356,8 @@ async def api_ingest(request: Request):
         return JSONResponse(status_code=422, content={"detail": "Content-Length 格式无效"})
 
     try:
-        credential = intake.authenticate(request.headers.get("authorization", ""))
+        credential = await asyncio.to_thread(intake.authenticate, request.headers.get("authorization", ""),
+                                             source=user_keys.client_address(request))
     except intake.IntakeError as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
@@ -2472,6 +2478,12 @@ async def _cmd_status(inv: commands.Invocation):
         await feishu.send_reply(inv.chat_id, "开始生成项目状态汇报，完成后会发送结果。", FEISHU_APP_ID, FEISHU_APP_SECRET)
         return await _handle_status_run(project=inv.project, user_role=inv.role, requested_by=inv.open_id)
     return _STATUS_HELP
+
+
+@commands.command("key", level=commands.ACTIVE, summary="个人密钥：查看、吊销（私聊）", help=user_keys.HELP,
+                  subcommands=("list", "revoke", "new"), p2p_only=True)
+async def _cmd_key(inv: commands.Invocation):
+    return await asyncio.to_thread(user_keys.command, inv.args, _inv_principal(inv))
 
 
 @commands.command("meeting", level=commands.STAFF, summary="查看和调整会议（私聊）", help=meetings.HELP,

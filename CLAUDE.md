@@ -111,6 +111,7 @@ pm-assist/
 ├── main.py          # FastAPI 主入口，Webhook 处理，命令表（各斜杠命令的 handler），卡片回调，_agent_turn 对话入口
 ├── commands.py      # 斜杠命令注册表：命令判定、权限与私聊检查、/help 生成、打错命令和子命令时的建议
 ├── access.py         # 启用用户与项目权限、资料可见范围
+├── user_keys.py      # 个人密钥：用途登记表、只存哈希、认证与使用记录、key.* 操作、/key 命令、INGEST_KEYS 导入（docs/架构/个人密钥.md）
 ├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
 ├── routing.py        # 规则与模型分拣（名称、参会人、模型）、卡片归属动作、给模型和待分拣卡的参会人线索
@@ -667,7 +668,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 ```
 - `ADMIN_OPEN_IDS`：有权使用 `/admin` 命令；审批卡片发给所有管理员
 - `NOTIFY_OPEN_IDS`：收全部项目的早报，无管理权限
-- `INGEST_KEYS`：统一收件密钥，格式 `渠道:上传人open_id:密钥`，多项逗号分隔。格式错误项启动时跳过并只记录位置，不打印密钥。密钥对应的上传人必须是 active 的 `pm` 或 `super_admin`。
+- `INGEST_KEYS`：统一收件密钥，格式 `渠道:上传人open_id:密钥`，多项逗号分隔。格式错误项启动时跳过并只记录位置，不打印密钥。密钥对应的上传人必须是 active 的 `pm` 或 `super_admin`。v1.23.0 起这只是兼容入口：启动时导入 `user_keys` 表（只存哈希），在库里吊销的不再生效，从 `.env` 删掉的下次启动自动吊销。新密钥由本人在网页端「个人密钥」生成，见 `docs/架构/个人密钥.md`。
 - `INTAKE_STORE_DIR` 是统一收件的托管原件目录，默认 `<仓库>/data/intake`。原件按 `<kind>/<YYYY-MM>/<来源编号>-<哈希前 8 位>.<扩展名>` 存放。托管来源保存相对路径，读取兼容已有绝对路径。
 - APScheduler 早报：每个项目一张，发给负责该项目的人（`main._lead_ids`，即 `access.project_staff`：项目的 PM 和自己加入了该项目的管理员）和 `NOTIFY_OPEN_IDS`；管理员不因为是管理员而收到（2026-12-15 定）；洗盘提的改动和其他待审建议一样推给项目的人（`access.project_reviewers`），负责多个项目的人收一张合并卡，未绑定项目的管理员在收件箱里看
 - 手动 `/review run` 发送给 `.env ADMIN_OPEN_IDS` + 数据库中 active 的 `super_admin` 和 `pm`
@@ -806,7 +807,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 飞书更新卡片消息：必须用 `PATCH /im/v1/messages/{id}`（不带 `/body`），`/body` 子路径只支持 text/post，不支持 interactive；schema 2.0 卡片更新时 config 中须加 `"update_multi": true`
 - 飞书私聊文件下载依赖 `im:resource` 权限；开通后需用真实 `.md` 文件验证资源下载。其他文件类型和非 PM/管理员保持原行为。
 - 公网 nginx/Cloudflare 网关必须把 `/api/ingest` 转发到业务实例；仅本机接口测试通过不代表豆包能从公网调用。
-- `INGEST_KEYS` 不绑定项目。生成密钥可用 `python -c "import secrets; print(secrets.token_urlsafe(32))"`；写入服务器 `.env` 后重启服务，不要把密钥放在 URL、日志或仓库。
+- 投递密钥不绑定项目。v1.23.0 起优先用网页端「个人密钥」生成（`pk_` 开头，只显示一次）；`INGEST_KEYS` 仍可用，生成可用 `python -c "import secrets; print(secrets.token_urlsafe(32))"`，写入服务器 `.env` 后重启服务。投递密钥只放在 `Authorization` 请求头，放进 URL 会返回 400；不要放进日志或仓库。
 - `python -m intake check` 刻意不连接台账，因此不会执行关联会议、名称或别名分拣，报告注明「未连接台账，项目分拣未执行」。
 - **scp 注意**：本地路径必须用正斜杠 `/c/Users/...`，反斜杠在 bash 中会导致 scp 静默失败
 - AI 洗盘 `direct` 模式自动执行，请先用 `/review run report` 观察建议质量再切换；`report_only` 为默认推荐模式

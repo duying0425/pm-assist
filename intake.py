@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hmac
 import json
 import logging
 import os
@@ -35,6 +34,7 @@ import access
 import background
 import notify
 import settings
+import user_keys
 
 log = logging.getLogger(__name__)
 RECEIPT = settings.define(
@@ -51,32 +51,29 @@ class IntakeError(RuntimeError):
         self.status_code = status_code
 
 
+INGEST = user_keys.scope(
+    "ingest", label="会议投递", allow=access.is_active_staff, deny_message="不是启用的 PM 或管理员，不能投递",
+    description="豆包等工作流调用 POST /api/ingest 投递会议资料；回执发给密钥所属的人。只能放在 Authorization 请求头里。")
+
+
 @dataclass
 class Credential:
-    channel: str
+    channel: str | None
     uploader: dict
+    key_id: int = 0
 
 
-def authenticate(authorization: str) -> Credential:
-    import config
-    import db
+def authenticate(authorization: str, *, source: str = "") -> Credential:
+    """核对投递密钥（个人密钥的「会议投递」用途，旧的 INGEST_KEYS 已导入其中）。
 
+    密钥没设生成工具时 channel 为 None，按资料文件头登记。"""
     supplied = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
-    matched = None
-    for entry in config.INGEST_KEYS:
-        # Compare every configured key, independent of its position.
-        if hmac.compare_digest(supplied.encode("utf-8"), entry["key"].encode("utf-8")):
-            matched = entry
-    if not matched:
-        raise IntakeError("接入密钥无效", 401)
-    uploader = db.get_user(matched["uploader_open_id"])
-    if not uploader:
-        raise IntakeError("密钥登记的上传人尚未注册", 403)
-    if not access.is_active_staff(uploader):
-        if uploader.get("status") != "active":
-            raise IntakeError(f"密钥登记的上传人账号状态为 {uploader.get('status') or '未知'}，必须为 active", 403)
-        raise IntakeError(f"密钥登记的上传人角色为 {uploader.get('role') or '未知'}，只允许 pm 或 super_admin", 403)
-    return Credential(matched["channel"], uploader)
+    try:
+        found = user_keys.authenticate(supplied, INGEST.name, source=source)
+    except user_keys.KeyRefused as exc:
+        message = {"缺少密钥": "接入密钥无效", "密钥无效": "接入密钥无效"}.get(str(exc), str(exc))
+        raise IntakeError(message.replace("密钥登记的账号", "密钥登记的上传人"), exc.status_code) from None
+    return Credential(found.channel or None, found.user, found.key_id)
 
 
 @dataclass

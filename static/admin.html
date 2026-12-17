@@ -116,6 +116,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
   <button class="tab-btn"        data-tab="todos"       onclick="showTab('todos')">待办</button>
   <button class="tab-btn"        data-tab="projects"    onclick="showTab('projects')">项目</button>
   <button class="tab-btn"        data-tab="users"       onclick="showTab('users')">用户</button>
+  <button class="tab-btn"        data-tab="keys"        onclick="showTab('keys')">密钥</button>
   <button class="tab-btn"        data-tab="org"         onclick="showTab('org')">组织</button>
   <button class="tab-btn"        data-tab="assumptions" onclick="showTab('assumptions')">预设</button>
   <button class="tab-btn"        data-tab="settings"    onclick="showTab('settings')">配置</button>
@@ -281,6 +282,22 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
   </div>
 
   <!-- 组织结构 -->
+  <!-- 个人密钥（user_keys.py）：PM 看自己的，管理员看全部、给别人生成、吊销任何一把 -->
+  <div id="tab-keys" class="tab-content" style="display:none">
+    <div class="toolbar">
+      <span class="toolbar-label">个人密钥</span>
+      <span id="keys-count" style="font-size:12px;color:var(--muted)"></span>
+      <label style="display:flex;align-items:center;gap:5px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="keys-revoked" onchange="loadKeys()"> 含已吊销、已过期</label>
+      <button class="btn btn-sm" style="margin-left:auto" onclick="openAddKey()">生成密钥</button>
+    </div>
+    <p class="body-preview" style="margin:0 0 8px">密钥只存哈希，明文只在生成时显示一次。从 INGEST_KEYS 导入的标为「配置导入」：在这里吊销即失效，从 .env 删掉也会在下次启动时吊销；建议重新生成成网页密钥后，把它从 .env 删掉。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th style="width:50px">编号</th><th>所属</th><th>前缀 / 备注</th><th>用途</th><th>最后使用</th><th style="width:110px">状态</th><th style="width:150px">操作</th></tr></thead>
+      <tbody id="keys-tbody"></tbody>
+    </table></div>
+  </div>
+
   <div id="tab-org" class="tab-content" style="display:none">
     <div class="toolbar">
       <span class="toolbar-label">组织结构</span>
@@ -461,6 +478,7 @@ async function showTab(name, push=true){
   else if(name==='users') await loadUsers();
   else if(name==='projects') await loadProjects();
   else if(name==='org') await loadOrg();
+  else if(name==='keys') await loadKeys();
   else if(name==='assumptions') await loadAssumptions();
   else if(name==='settings') await loadSettings();
   else if(name==='logs') await loadLogs();
@@ -633,6 +651,41 @@ function userForm(u={}){return`
   </div>
   <div class="fg"><label>项目</label><select id="u-project"><option value="">—</option>${projects.filter(p=>p.active).map(p=>`<option value="${escA(p.name)}"${u.project===p.name?' selected':''}>${esc(p.name)}</option>`).join('')}</select></div>`;}
 function collectUser(){return{name:document.getElementById('u-name').value.trim(),role:document.getElementById('u-role').value,status:document.getElementById('u-status').value,project:document.getElementById('u-project').value};}
+
+// ── 个人密钥 ──────────────────────────────────────────────
+let lastKeys={items:[],available_scopes:[]};
+const KEY_S={active:['#d1fae5','#065f46'],expiring:['#fef3c7','#92400e'],expired:['#f1f5f9','#64748b'],revoked:['#fee2e2','#991b1b']};
+async function loadKeys(){
+  const rev=document.getElementById('keys-revoked').checked;
+  lastKeys=await api('GET','/keys'+(rev?'?include_revoked=true':''));
+  document.getElementById('keys-count').textContent=lastKeys.items.length+' 把';
+  document.getElementById('keys-tbody').innerHTML=lastKeys.items.map(k=>{const[bg,fg]=KEY_S[k.state]||['#f1f5f9','#374151'];
+    const live=k.state==='active'||k.state==='expiring';
+    return`<tr>
+    <td>K${k.id}</td>
+    <td>${esc(k.owner_name||k.owner)}<div class="body-preview" style="font-family:monospace;font-size:11px">${esc(k.owner)}</div></td>
+    <td><code>${esc(k.prefix)}…</code>${k.source==='config'?' '+bdg('配置导入','#e0e7ff','#3730a3'):''}<div class="body-preview">${esc(k.label)}</div></td>
+    <td>${esc(k.scopes.map(s=>s.label).join('、'))}${k.channel?`<div class="body-preview">生成工具 ${esc(k.channel)}</div>`:''}</td>
+    <td class="date">${k.last_used_at?esc(k.last_used_at.slice(0,16))+`<div class="body-preview">${esc(k.last_used_from)} · ${k.use_count} 次</div>`:'—'}</td>
+    <td>${bdg(k.state_name,bg,fg)}${k.expires_at?`<div class="body-preview">${esc(k.expires_at.slice(0,16))}</div>`:''}${k.revoke_reason?`<div class="body-preview">${esc(k.revoke_reason)}</div>`:''}</td>
+    <td><div class="actions">${live?`<button class="btn btn-sm" onclick="rotateKey(${k.id})">重新生成</button><button class="btn btn-sm btn-danger-ghost" onclick="revokeKey(${k.id})">吊销</button>`:''}</div></td></tr>`;}).join('')||'<tr><td colspan="7" class="body-preview">还没有密钥。</td></tr>';
+}
+function showKey(r){setTimeout(()=>openModal('密钥只显示这一次',`<p>${esc(r.message)}</p><div class="fg"><input readonly value="${escA(r.key)}" onclick="this.select()" style="font-family:monospace"></div>`,null),0);}
+async function openAddKey(){
+  if(isAdmin()&&!lastUsers.length) lastUsers=await api('GET','/users');
+  const owners=isAdmin()?lastUsers.filter(u=>u.status==='active'):[];
+  openModal('生成个人密钥',`
+  ${owners.length?`<div class="fg"><label>所属账号</label><select id="k-owner">${owners.map(u=>`<option value="${escA(u.open_id)}"${u.open_id===currentUser.open_id?' selected':''}>${esc(u.name||u.open_id)}（${esc(ROLE_ZH[u.role]||u.role)}）</option>`).join('')}</select></div>`:''}
+  <div class="fg"><label>用途</label>${lastKeys.available_scopes.map(s=>`<label style="display:block;font-weight:normal"><input type="checkbox" class="k-scope" value="${escA(s.name)}"> ${esc(s.label)} <span class="body-preview">${esc(s.description)}</span></label>`).join('')||'<p class="body-preview">没有可开通的用途。</p>'}</div>
+  <div class="form-row"><div class="fg"><label>备注</label><input id="k-label" maxlength="40" placeholder="如 张三的豆包工作流"></div>
+  <div class="fg"><label>生成工具（投递用，可空）</label><input id="k-channel" maxlength="32" placeholder="doubao"></div></div>`,
+  async()=>{const scopes=[...document.querySelectorAll('.k-scope:checked')].map(i=>i.value);
+    const body={scopes,label:document.getElementById('k-label').value,channel:document.getElementById('k-channel').value};
+    const o=document.getElementById('k-owner');if(o)body.owner=o.value;
+    const r=await api('POST','/keys',body);loadKeys();showKey(r);});
+}
+async function rotateKey(id){if(!confirm(`重新生成 K${id}？新密钥只显示一次，旧密钥按「配置」里的保留时间后失效。`))return;const r=await api('POST',`/keys/${id}/rotate`);loadKeys();showKey(r);}
+async function revokeKey(id){const reason=prompt(`吊销 K${id}，立即失效、不能恢复。原因（可空）：`);if(reason===null)return;const r=await api('POST',`/keys/${id}/revoke`,{reason});loadKeys();alert(r.message);}
 
 // ── Assumptions ───────────────────────────────────────────
 async function loadAssumptions(){

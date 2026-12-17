@@ -45,6 +45,7 @@ EXPECTED = {
     "trust_rest_days", "trust_routing_samples",
     "onboarding_existing_mode", "existing_thin_items", "existing_many_docs", "existing_stale_days",
     "existing_stale_percent", "existing_undated_percent", "existing_quiet_days", "existing_backlog_limit",
+    "user_key_max_per_user", "user_key_rotate_grace_hours", "user_key_expire_days",
 }
 
 

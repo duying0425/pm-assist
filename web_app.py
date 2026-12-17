@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 import accounts
@@ -116,3 +116,27 @@ def notices(unread: bool = False, before_id: int = 0, user: dict = Depends(web_a
 @router.post("/app/api/notices/read")
 def read_notices(ids: list[int] | None = Body(None, embed=True), user: dict = Depends(web_auth.require_user)):
     return _op("notice.read", {"ids": ids} if ids else {}, user)
+
+
+# ── 个人密钥（user_keys.py）：生成和重新生成只在这里和后台做，明文只在这次响应里出现 ──
+
+@router.get("/app/api/keys")
+def list_keys(include_revoked: bool = False, user: dict = Depends(web_auth.require_user)):
+    return _op("key.list", {"include_revoked": include_revoked}, user)
+
+
+@router.post("/app/api/keys")
+def create_key(response: Response, data: dict = Body(...), user: dict = Depends(web_auth.require_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return _op("key.create", {k: data.get(k) for k in ("scopes", "label", "channel")}, user)
+
+
+@router.post("/app/api/keys/{key_id}/rotate")
+def rotate_key(key_id: str, response: Response, user: dict = Depends(web_auth.require_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return _op("key.rotate", {"id": key_id}, user)
+
+
+@router.post("/app/api/keys/{key_id}/revoke")
+def revoke_key(key_id: str, reason: str = Body("", embed=True), user: dict = Depends(web_auth.require_user)):
+    return _op("key.revoke", {"id": key_id, "reason": reason}, user)
