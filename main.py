@@ -19,10 +19,12 @@ import accounts
 import agent
 import ai_client
 import absorb
+import actions
 import adoption
 import agent_work
 import bootstrap
 import candidates
+import chat
 import commands
 import db
 import feishu
@@ -39,9 +41,8 @@ import people
 import project_profile
 import projects
 import reports
-import routing
+import sessions
 import sources
-import trust
 import workspace
 from intake_handlers import meetings
 from web_admin import router as admin_router
@@ -80,55 +81,6 @@ _SCOPE_LABELS = {"dept": "部门", "project": "项目", "client": "客户", "glo
 
 
 _scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
-def _extract_clarify(text: str) -> dict | None:
-    """从 AI 回复中解析 ===CLARIFY=== 块，返回 {q, opts} 或 None。"""
-    start = text.find("===CLARIFY===")
-    end   = text.find("===END_CLARIFY===")
-    if start < 0 or end < 0 or end <= start:
-        return None
-    raw = text[start + len("===CLARIFY==="):end].strip()
-    try:
-        return json.loads(raw)
-    except Exception:
-        log.warning("failed to parse CLARIFY JSON: %r", raw[:200])
-        return None
-
-
-def _strip_clarify(text: str) -> str:
-    """从 AI 回复中剔除 ===CLARIFY=== 块。"""
-    start = text.find("===CLARIFY===")
-    end   = text.find("===END_CLARIFY===")
-    if start >= 0 and end > start:
-        text = (text[:start] + text[end + len("===END_CLARIFY==="):]).strip()
-    return text
-
-
-# Only first-person claims that the assistant itself wrote something; quoted material ("会议已确认") is not a claim.
-_EXECUTION_CLAIM_RE = re.compile(
-    r"((我|已经?)(为你|帮你)?(记录|保存|写入|录入|存档|收录)(好|了|下来)|已(为你|帮你)(记录|保存|更新|写入|添加)"
-    r"|已(写入|录入|存入)(台账|系统|数据库)|我会记住|已稳定记录|系统中已|已在系统)")
-
-
-def _sanitize_ai_execution_claims(text: str, will_send_card: bool = False) -> str:
-    """Prevent AI from claiming DB changes were already executed in chat mode."""
-    has_claim = bool(_EXECUTION_CLAIM_RE.search(text))
-    has_command = any(
-        line.strip().startswith(("/todo", "/risk", "/admin"))
-        for line in text.splitlines()
-    )
-    if not has_claim or has_command:
-        return text
-    if will_send_card:
-        return (
-            "**提示：** 下面提到的内容还没入库，已作为待审建议发卡片，点「入库」后才会写进台账。\n\n"
-            + text
-        )
-    return (
-        "**提示：** AI 提及了可记录的信息，但本次没有生成待审建议，台账未改动。如需保存，请用 `/note`、`/risk add` 或 `/todo` 命令手动记录。\n\n"
-        + text
-    )
-
-
 def _get_project_pm_ids(project: str) -> set[str]:
     """Active PMs of a project, including PMs for whom it is an additional project."""
     return {user["open_id"] for user in access.project_staff(project) if user["role"] == "pm" and user["open_id"]}
@@ -541,30 +493,16 @@ async def _answer_in_time(work: Callable[[], dict], message_id: str) -> dict:
     return {"toast": {"type": "info", "content": "正在处理，完成后卡片会自动更新"}}
 
 
-# 按钮动作按前缀交给各模块：处理函数(按钮 value, 点击人, 消息编号, 表单内容)，同步执行，回 toast 和要换上的卡片。
-_CARD_MODULES: dict[str, Callable[[dict, str, str, dict | None], dict]] = {
-    "intake_assign": lambda value, actor, message_id, form: routing.handle_assign(value, actor),
-    "candidate_": lambda value, actor, message_id, form: candidates.handle_card(value, actor),
-    "absorb_": lambda value, actor, message_id, form: absorb.handle_card(value, actor, message_id),
-    "onboarding_": lambda value, actor, message_id, form: onboarding.handle_card(value, form, actor),
-    "bootstrap_": lambda value, actor, message_id, form: bootstrap.handle_card(value, form, actor),
-    "adopt_": lambda value, actor, message_id, form: adoption.handle_card(value, form, actor),
-    "handover_": lambda value, actor, message_id, form: handover.handle_card(value, actor),
-    "trial_": lambda value, actor, message_id, form: trust.handle_trial_card(value, actor),
-    "trust_": lambda value, actor, message_id, form: trust.handle_card(value, actor),
-}
-
-
 def _module_card(action, value: dict, actor: str, message_id: str, form: dict | None):
     """动作属于哪个模块就返回它的处理过程（待 await），都不是时返回 None。"""
-    handler = next((run for prefix, run in _CARD_MODULES.items() if str(action).startswith(prefix)), None)
+    handler = actions.handler(action)
     return handler and _answer_in_time(lambda: handler(value, actor, message_id, form), message_id)
 
 
 async def _dispatch_continuation(payload: dict, background_tasks: BackgroundTasks) -> dict | None:
     value = payload.get("action", {}).get("value", {})
     action = value.get("action") if isinstance(value, dict) else None
-    if not isinstance(action, str) or action not in feishu.CONTINUATION_ACTIONS:
+    if not isinstance(action, str) or action not in chat.CONTINUATION_ACTIONS:
         return None
     chat_id = payload.get("context", {}).get("open_chat_id") or payload.get("open_chat_id") or ""
     status, saved = await asyncio.to_thread(agent.decide_continuation, str(value.get("continuation_id", "")),
@@ -644,33 +582,6 @@ async def _handle_card_callback(body: dict) -> dict:
         return refusal
 
     return feishu.card_skipped_response()
-
-
-# ── AI 建议（===SUGGESTIONS===）解析与保存 ──────────────────────
-
-def _extract_suggestions(text: str) -> list[dict] | None:
-    """从 AI 回复中解析 ===SUGGESTIONS=== 块，返回 items 或 None。"""
-    start = text.find("===SUGGESTIONS===")
-    end   = text.find("===END_SUGGESTIONS===")
-    if start < 0 or end < 0 or end <= start:
-        return None
-    raw = text[start + len("===SUGGESTIONS==="):end].strip()
-    try:
-        data = json.loads(raw)
-        items = data.get("items", [])
-        return items if isinstance(items, list) else None
-    except Exception:
-        log.warning("failed to parse SUGGESTIONS JSON: %r", raw[:200])
-        return None
-
-
-def _strip_suggestions(text: str) -> str:
-    """从 AI 回复中剔除 ===SUGGESTIONS=== 块。"""
-    start = text.find("===SUGGESTIONS===")
-    end   = text.find("===END_SUGGESTIONS===")
-    if start >= 0 and end > start:
-        text = (text[:start] + text[end + len("===END_SUGGESTIONS==="):]).strip()
-    return text
 
 
 async def _handle_card_trigger(event: dict) -> dict:
@@ -897,7 +808,7 @@ async def _handle_bot_menu(event: dict):
             all_chat_ids = db.get_chat_ids_for_user(open_id, chat_types=("p2p", ""))
             all_chat_ids.append(open_id)  # 兼容旧存量 / P2P
             for cid in dict.fromkeys(all_chat_ids):
-                _clear_chat(cid)
+                sessions.end(cid)
             await send(_CLEARED)
             return
 
@@ -1037,11 +948,6 @@ def _get_or_init_user(open_id: str, name: str) -> dict:
                                          "role": "super_admin", "project": "", "status": "active"}
     return {"open_id": open_id, "name": name, "role": "unknown",
             "project": "", "status": "unknown"}
-
-
-def _sender_info(user: dict, project: str | None = None, chat_type: str = "p2p") -> str:
-    """注入 AI 的说话人描述（memory.sender_line：身份一行，私聊再加「我的档案」里的别名、职务和上级）。"""
-    return memory.sender_line(user, project, chat_type)
 
 
 _CONFIRM_SAVE_TEXTS = {
@@ -1319,14 +1225,7 @@ async def _handle_message(event: dict):
 
     ai_text = _compose_ai_user_text(text, reference_context)
 
-    # 若有待处理澄清问题，把上下文拼入用户消息，然后清除
-    pending_clarify = db.get_pending_clarify(chat_id)
-    if pending_clarify:
-        db.clear_pending_clarify(chat_id)
-        clarify_ctx = pending_clarify.get("context", "")
-        if clarify_ctx:
-            ai_text = f"[补充信息：{ai_text}]（关于之前的问题：{clarify_ctx}）"
-
+    ai_text = chat.with_pending_clarify(chat_id, ai_text)
     question_id = db.add_message(chat_id, "user", ai_text, project=project or "")
     await _agent_turn(chat_id, chat_type, user, project, ai_text, question_id)
 
@@ -1368,10 +1267,6 @@ async def _dispatch_command(parsed: commands.Parsed, chat_id: str, chat_type: st
             reply = await cmd.handler(inv)
     if reply is not None:
         await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
-
-def _history_limit() -> int:
-    return ai_client.HISTORY.get()
-
 
 _THINKING_HEARTBEAT_SECONDS = 20
 
@@ -1418,107 +1313,29 @@ async def _thinking_updater(msg_id: str):
 
 
 async def _resume_agent_turn(saved: dict):
-    chat_id = saved["chat_id"]
-    try:
-        user = db.get_user(saved["open_id"])
-        if not access.is_active_user(user):
-            await _deliver_chat_reply(chat_id, "", "当前账号已停用，无法继续查询。")
-            return
-        state = json.loads(saved["context"])
-        await _agent_turn(chat_id, saved["chat_type"], user, saved["project"], state["ai_text"],
-                          state["question_id"], continuation=saved)
-    finally:
-        db.finish_agent_continuation(saved["id"])
+    await _feishu_turn(saved["chat_id"], lambda progress: chat.resume(saved, progress=progress), thinking=False)
 
 
 async def _agent_turn(chat_id: str, chat_type: str, user: dict, project: str | None, ai_text: str,
                       question_id: int | None, *, continuation: dict | None = None):
-    """One user message → one agent loop → reply, history, confirmation and clarify cards."""
-    user_role = user.get("role", "member")
-    history, summary = ([], "") if continuation else agent.history_messages(chat_id, user, _history_limit(), project)
+    """飞书里的一轮对话：先发「思考中」卡片并刷新进度，chat.run 跑完后原地换成答复，再发后续卡片。"""
+    await _feishu_turn(chat_id, lambda progress: chat.run(
+        chat_id, chat_type, user, project, ai_text, question_id, continuation=continuation, progress=progress))
 
-    # 先发"思考中"卡片占位，拿到 message_id 以便后续原地更新进度和答复
+
+async def _feishu_turn(chat_id: str, run, *, thinking: bool = True):
     msg_id = ""
-    try:
-        msg_id = await feishu.send_card_return_id(
-            chat_id, feishu.build_thinking_card(), FEISHU_APP_ID, FEISHU_APP_SECRET
-        )
-    except Exception:
-        log.warning("failed to send thinking indicator for chat_id=%s", chat_id)
-
-    result = None
-    try:
-        budget = agent.Budget.from_settings()
-        async with _thinking_updater(msg_id) as progress:
-            result = await asyncio.wait_for(ai_client.converse(
-                history=history, user=user, role=user_role, chat_id=chat_id, chat_type=chat_type,
-                project=project, sender_info=_sender_info(user, project, chat_type), summary=summary, progress=progress,
-                budget=budget, continuation=continuation, question_id=question_id, ai_text=ai_text), budget.seconds + 30)
-        reply = result.text
-    except agent.ContinuationUnavailable as exc:
-        reply = str(exc)
-    except asyncio.TimeoutError:
-        reply = "AI 响应超时，请稍后重试，或把问题拆小一些。"
-        log.warning("AI chat timeout chat_id=%s", chat_id)
-    except Exception:
-        reply = "AI 响应出错，请稍后重试。"
-        log.exception("AI chat error chat_id=%s", chat_id)
-
-    # 兼容：模型仍可能在正文里写旧的 ===CLARIFY=== / ===SUGGESTIONS=== 块
-    clarify_data = (result.clarify if result else None) or _extract_clarify(reply)
-    clean_reply = _strip_clarify(reply)
-    if result and result.proposals:
-        suggestions = list(result.proposals)
-    else:
-        suggestions = [item for item in (_extract_suggestions(clean_reply) or [])
-                       if isinstance(item, dict) and "meeting_item_id" not in item]
-    clean_reply = _strip_suggestions(clean_reply)
-    if result and result.memory_notes:
-        clean_reply = clean_reply.rstrip() + "\n\n" + "\n".join(result.memory_notes)
-    suggestion_project = (result.proposal_project if result and result.proposals else None) or project
-    staff = user_role in ("pm", "super_admin")
-
-    # 历史保存用户看到的答复和工具轨迹（不含工具正文）；/clear 之后迟到的答复不写入
-    if result:
-        if continuation:
-            db.add_message(chat_id, "user", "继续查", project=project or "", after_id=question_id)
-        db.add_message(chat_id, "assistant", clean_reply, project=result.project, uses_files=result.used_files,
-                       trace=result.trace, after_id=question_id)
-        log.info("agent turn=%s chat=%s rounds_trace=%d proposals=%d clarify=%s",
-                 result.turn_id, chat_id, len(result.trace.splitlines()), len(suggestions), bool(clarify_data))
-    display_reply = _sanitize_ai_execution_claims(clean_reply, will_send_card=bool(suggestions) and staff)
-    await _deliver_chat_reply(chat_id, msg_id, display_reply, private=bool(result and result.used_files))
-
-    if result and result.continuation:
-        card = feishu.build_continuation_card(**result.continuation)
+    if thinking:
+        try:
+            msg_id = await feishu.send_card_return_id(
+                chat_id, feishu.build_thinking_card(), FEISHU_APP_ID, FEISHU_APP_SECRET)
+        except Exception:
+            log.warning("failed to send thinking indicator for chat_id=%s", chat_id)
+    async with _thinking_updater(msg_id) as progress:
+        turn = await run(progress)
+    await _deliver_chat_reply(chat_id, msg_id, turn.reply, private=turn.private)
+    for card in turn.followups:
         await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-
-    if suggestions and staff:
-        card = await asyncio.to_thread(
-            candidates.submit, chat_id, suggestion_project or "", user.get("open_id", ""), suggestions)
-        log.info("queued suggestions chat_id=%s raw=%d card=%s", chat_id, len(suggestions), bool(card))
-        if card:
-            await feishu.send_reply(chat_id, card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-
-    if clarify_data and staff:
-        question = clarify_data.get("q", "")
-        opts = clarify_data.get("opts", [])
-        if question:
-            db.save_pending_clarify(chat_id, question, context=ai_text)
-            clarify_card = feishu.build_clarify_card(
-                question, opts, chat_id, sender_open_id=user.get("open_id", ""), chat_type=chat_type
-            )
-            await feishu.send_reply(chat_id, clarify_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-            log.info("clarify card sent chat_id=%s question=%r", chat_id, question[:60])
-
-    # 本轮用 answer_question 记下的启动问题：答复后发带「撤销」的卡片
-    if result and result.answered:
-        answered_card = await asyncio.to_thread(onboarding.answered_card, result.answered)
-        await feishu.send_reply(chat_id, answered_card, FEISHU_APP_ID, FEISHU_APP_SECRET)
-        log.info("onboarding answered card sent chat_id=%s questions=%d", chat_id, len(result.answered))
-
-    if result:
-        asyncio.create_task(ai_client.compact_history(chat_id, _history_limit(), project))
 
 
 async def _deliver_chat_reply(chat_id: str, msg_id: str, text: str, private: bool = False):
@@ -2753,11 +2570,6 @@ async def _cmd_project(inv: commands.Invocation):
     return _handle_project_switch(inv.text, inv.open_id, inv.user)
 
 
-def _clear_chat(chat_id: str):
-    db.end_session(chat_id, "clear")
-    db.clear_pending_clarify(chat_id)
-
-
 _CLEARED = "当前会话已结束，接下来的对话从头开始。之前的会话存档在 /history，需要删除时发 /history delete。"
 _SESSION_HELP = ("**会话**\n\n"
                  "- 私聊可直接发消息与 AI 对话；同一个聊天连续的对话是一个会话，空闲 12 小时（可在后台调整）自动结束\n"
@@ -2770,7 +2582,7 @@ _SESSION_HELP = ("**会话**\n\n"
 
 @commands.command("clear", level=commands.ACTIVE, takes_args=False, summary="结束当前会话", help=_SESSION_HELP)
 async def _cmd_clear(inv: commands.Invocation):
-    await asyncio.to_thread(_clear_chat, inv.chat_id)
+    await asyncio.to_thread(sessions.end, inv.chat_id)
     return _CLEARED
 
 

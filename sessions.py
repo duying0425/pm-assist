@@ -189,6 +189,19 @@ def _session_id(value) -> int:
     return int(match.group(1))
 
 
+def end(chat_id: str) -> None:
+    """结束本聊天的当前会话（/clear、网页端「新对话」）：消息留在存档里，待回答的追问清掉。"""
+    db.end_session(chat_id, "clear")
+    db.clear_pending_clarify(chat_id)
+
+
+@ops.op("conversation.end", "结束本聊天的当前会话，接下来的对话从头开始；消息留在会话存档里。", mode="action",
+        allow=lambda p: p.via in ("command", "web"))
+def end_conversation(args, principal):
+    end(_chat(principal))
+    return {"ended": True}
+
+
 @ops.op("conversation.list", "本聊天的会话存档，新的在前。", {
     "date_from": _DATE, "date_to": _DATE, "limit": {"type": "integer", "description": "默认 10，最多 30"}})
 def list_conversations(args, principal):

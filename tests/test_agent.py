@@ -16,6 +16,7 @@ import agent
 import agent_tools
 import agent_work
 import candidates
+import chat as chat_mod
 import db
 import workspace
 
@@ -38,7 +39,7 @@ class AgentHarnessTests(unittest.TestCase):
         with patch.object(ai_client._client.chat.completions, "create", api):
             result = asyncio.run(ai_client.converse(history=messages, user=user, role=user["role"], chat_id=chat,
                                                     chat_type=chat_type, project=project,
-                                                    sender_info=main._sender_info(user)))
+                                                    sender_info=chat_mod.sender_info(user)))
         return result, api
 
     @staticmethod
@@ -569,9 +570,9 @@ class ConversationFlowTests(unittest.TestCase):
 
     def test_execution_claim_hint_only_for_first_person_claims(self):
         for text in ("11-28 周会已确认调整为 12-12", "文件此后已更新", "已生成确认卡片，请确认"):
-            self.assertEqual(main._sanitize_ai_execution_claims(text), text)
+            self.assertEqual(chat_mod.sanitize_execution_claims(text), text)
         for text in ("我已经帮你记录好了", "已为你保存这条待办", "已写入台账", "我会记住"):
-            self.assertIn("提示", main._sanitize_ai_execution_claims(text))
+            self.assertIn("提示", chat_mod.sanitize_execution_claims(text))
 
     def test_clarify_card_carries_chat_type(self):
         self.turn("帮我安排", [reply(calls=[("ask_user", {"question": "哪周？", "options": ["本周", "下周"]})]),

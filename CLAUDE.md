@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.20.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.21.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -151,7 +151,9 @@ pm-assist/
 ├── notify.py        # 发件箱：所有主动推送先记 outbox 再按渠道发，失败退避重试；网页通知列表（notice.list/read）
 ├── accounts.py      # 账号：编号和登录方式分开；飞书是一种绑定（user_identities），中性账号 u_…、登录名+口令、一次性设置链接
 ├── web_auth.py      # 网页登录和会话（/admin 与 /app 共用）：飞书授权、登录名口令、设置口令链接、绑定飞书
-├── web_app.py       # 成员网页端 /app（不依赖飞书）
+├── web_app.py       # 成员网页端 /app（不依赖飞书）：对话、按钮、通知；页面 static/app.html
+├── chat.py          # 渠道无关的一轮对话：Agent 循环、历史、待审建议、追问、继续查；飞书（main._agent_turn）和网页共用
+├── actions.py       # 卡片按钮动作分发表（按 action 前缀交给模块）；飞书回调和网页动作接口共用
 ├── hub_resource.py  # 受保护资源一侧：用 Hub 的 JWKS 核对访问令牌（MCP 用，以后 Web 聊天、App 接口共用）
 ├── skills/          # 按需加载的工作方法（Markdown）
 ├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow] [--fill]）；已有项目分类（python -m evals.adoption 备份库，不调模型）

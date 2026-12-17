@@ -26,7 +26,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.messages = []
 
         async def send(chat, card, *_):
-            self.messages.append(("send", card))
+            self.messages.append(("send", main.feishu.render(card) if main.views.is_view(card) else card))
 
         async def update(message_id, card, *_):
             self.messages.append(("update", card))
@@ -52,7 +52,7 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
     async def click(self, index=0, *, actor="pm", event_id="evt_click", chat=None):
         row = self.cards()[-1]["body"]["elements"][-2]
         button = row["columns"][index]["elements"][0]
-        value = button["behaviors"][0]["value"]
+        value = button["value"]
         body = {"schema": "2.0", "header": {"event_type": "card.action.trigger", "event_id": event_id,
                   "token": main.FEISHU_VERIFICATION_TOKEN}, "event": {
                       "operator": {"open_id": actor}, "action": {"tag": "button", "value": value},

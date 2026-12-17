@@ -898,47 +898,6 @@ def build_milestone_show_card(fact: dict, open_todos: list) -> dict:
 
 # ── AI 澄清问题卡片 ───────────────────────────────────────────
 
-def build_clarify_card(question: str, opts: list[str], chat_id: str,
-                       sender_open_id: str = "", chat_type: str = "group") -> dict:
-    """AI 需要澄清时发送的问题卡片，含可选选项按钮。"""
-    elements: list = [_md(f"**❓ {question}**")]
-    if opts:
-        elements.append({"tag": "hr"})
-        btn_actions = []
-        for opt in opts[:4]:
-            btn_actions.append({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": opt},
-                "type": "default",
-                "value": {
-                    "action": "clarify_option",
-                    "text": opt,
-                    "chat_id": chat_id,
-                    "sender_open_id": sender_open_id,
-                    "chat_type": chat_type,
-                },
-            })
-        elements.append(_button_row(btn_actions))
-    elements.append({"tag": "hr"})
-    elements.append(_md("💬 也可以直接发送文字回复，我会根据你的回复继续作答。"))
-    return _card(elements, header=_header("需要确认一些信息", "yellow"), forward=False)
-
-
-CONTINUATION_ACTIONS = {"agent_continue", "agent_decline"}
-
-
-def build_continuation_card(id: str, calls: int, rounds: int, seconds: int, uncovered: str) -> dict:
-    text = f"本次查询已用完额度：工具调用 {calls} 次、{rounds} 轮、约 {seconds} 秒。"
-    elements = [_md(text)]
-    if uncovered:
-        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": f"未覆盖范围：{uncovered}"}})
-    buttons = [{"tag": "button", "type": style, "text": {"tag": "plain_text", "content": label},
-                "behaviors": [{"type": "callback", "value": {"action": action, "continuation_id": id}}]}
-               for action, label, style in (("agent_continue", "继续查", "primary"), ("agent_decline", "到此为止", "default"))]
-    elements.extend([_button_row(buttons), _md("仅提问人可操作，30 分钟内有效。")])
-    return _card(elements, header=_header("是否继续查询", "yellow"), forward=False)
-
-
 def continuation_response(status: str) -> dict:
     if status == "running":
         return _resp("success", "已开始继续查询", [_md("已开始继续查询。结果会作为新消息发出。")])
