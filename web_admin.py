@@ -375,7 +375,7 @@ def api_create_project(data: dict, user: dict = Depends(active_admin)):
 # ── Facts ────────────────────────────────────────────────────
 # PM 只看、只改自己负责的项目；新建时项目必填（不再默认写进已关闭的「默认」）。
 
-_FACT_TYPES = tuple(t for t in db.TYPE_TO_DIMENSION if t != "report")
+_FACT_TYPES = tuple(db.TYPE_TO_DIMENSION)
 
 
 def _fact(user: dict, fact_id: int) -> dict:

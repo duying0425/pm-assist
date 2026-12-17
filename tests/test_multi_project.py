@@ -9,9 +9,26 @@ import agent
 import agent_tools
 import candidates
 import meetings
+import reports
 from agent import ToolError
 
 TEN_AM = datetime(2026, 12, 8, 2, 0, tzinfo=timezone.utc)  # 10:00 Beijing
+
+
+def card_projects(card) -> set[str]:
+    """Projects of the candidates a 待审建议 card shows (its buttons carry their ids)."""
+    ids = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            ids.update(node.get("ids") or ())
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk(card)
+    return {c["project"] for c in db.get_candidates(sorted(ids))}
 
 
 class MultiProjectTests(IntakeTestCase):
@@ -95,57 +112,57 @@ class MultiProjectTests(IntakeTestCase):
         self.assertIn("无权限", meetings.command(self.pm, f"/meeting move {meeting} 第三个"))
         self.assertIn("已移动到「719」", meetings.command(self.pm, f"/meeting move {meeting} 719"))
 
-    async def test_morning_review_sends_one_card_per_reviewer_scoped_to_their_projects(self):
+    def queue_reviews(self, *projects):
+        ids = []
+        for name in projects:
+            fact = db.add_fact("risk", f"{name} 的风险", "", project=name)
+            ids += candidates.queue(name, "review", [{"kind": "update_fact", "id": fact, "field": "priority",
+                                                      "value": "high", "title": name}])[0]
+        return ids
+
+    async def delivered(self, ids):
         sent = AsyncMock()
-        with patch.object(main, "_broadcast_suggestion_items", sent):
-            await main._send_review_suggestion_cards({
-                "719": [{"kind": "merge_fact", "title": "a", "project": "719"}],
-                "雅迪2": [{"kind": "merge_fact", "title": "b", "project": "雅迪2"}],
-                "第三个": [{"kind": "merge_fact", "title": "c", "project": "第三个"}],
-            })
-        calls = {next(iter(c.args[0])): [i["title"] for i in c.args[1]] for c in sent.await_args_list}
-        # 负责多个项目的 PM 收一张合并卡；未绑定项目的管理员仍收全部项目；other-pm 没有可审条目就不发卡
-        self.assertEqual({"pm": ["a", "b"], "admin": ["a", "b", "c"]}, calls)
+        with patch.object(main.feishu, "send_reply_to_user", sent):
+            await candidates.deliver(ids)
+        return {call.args[0]: card_projects(call.args[1]) for call in sent.await_args_list}
+
+    async def test_morning_review_sends_one_card_per_reviewer_scoped_to_their_projects(self):
+        # 负责多个项目的 PM 收一张合并卡；other-pm 没有可审条目就不发卡。洗盘建议和其他待审建议一样只推给
+        # 项目的人（access.project_reviewers）：没绑定项目的管理员不收推送，在收件箱里看全部项目的
+        ids = self.queue_reviews("719", "雅迪2", "第三个")
+        cards = await self.delivered(ids)
+        self.assertEqual({"pm": {"719", "雅迪2"}}, cards)
+        self.assertEqual(set(ids), {c["id"] for c in candidates.reviewable(db.get_user("admin"))})
 
     async def test_bound_admin_does_not_get_suggestions_for_unjoined_projects(self):
         db.update_user("admin", project="719")
-        sent = AsyncMock()
-        with patch.object(main, "_broadcast_suggestion_items", sent):
-            await main._send_review_suggestion_cards({
-                "719": [{"kind": "merge_fact", "title": "a", "project": "719"}],
-                "第三个": [{"kind": "merge_fact", "title": "c", "project": "第三个"}],
-            })
-        calls = {next(iter(c.args[0])): [i["title"] for i in c.args[1]] for c in sent.await_args_list}
-        self.assertEqual({"pm": ["a"], "admin": ["a"]}, calls)
-
-    def test_suggestion_card_names_projects_when_it_mixes_them(self):
-        mixed = main.feishu.build_ai_suggestions_card([
-            {"kind": "merge_fact", "keep_id": 1, "merge_ids": [2], "project": "719", "title": "a"},
-            {"kind": "merge_fact", "keep_id": 3, "merge_ids": [4], "project": "雅迪2", "title": "b"},
-        ], "pm")
-        self.assertIn("项目：719", str(mixed))
-        self.assertIn("项目：雅迪2", str(mixed))
-        single = main.feishu.build_ai_suggestions_card([
-            {"kind": "merge_fact", "keep_id": 1, "merge_ids": [2], "project": "719", "title": "a"},
-        ], "pm")
-        self.assertIn("洗盘建议 · 719", str(single))
+        cards = await self.delivered(self.queue_reviews("719", "第三个"))
+        self.assertEqual({"pm": {"719"}, "admin": {"719"}}, cards)
 
     async def test_morning_report_goes_to_project_leads_not_to_admins_as_such(self):
+        for name in ("雅迪2", "第三个"):
+            db.add_fact("risk", f"{name} 的风险", "", project=name)
+
+        runs = iter(range(10))
+
         async def run():
-            cards, items = AsyncMock(), AsyncMock()
+            sent, n = AsyncMock(), next(runs)
+            review = AsyncMock(side_effect=lambda name, *a, **k: (
+                {"summary": "", "report": "报告",
+                 "changes": [{"kind": "new_todo", "title": f"跟进 {name} 第{n}次"}]}, {}))
             with patch.object(main, "ADMIN_OPEN_IDS", {"admin"}), patch("config.NOTIFY_OPEN_IDS", {"watcher"}), \
-                    patch.object(main, "_build_and_save_review", AsyncMock(return_value="报告")), \
-                    patch.object(main, "_collect_review_suggestion_items",
-                                 lambda report, name: [{"kind": "merge_fact", "title": name}]), \
-                    patch.object(main.ai_client, "generate_project_status", AsyncMock(return_value="正常")), \
-                    patch.object(main, "_broadcast_suggestion_items", items), \
-                    patch.object(main.feishu, "send_reply_to_user", cards):
+                    patch.object(reports.ai_client, "review_project", review), \
+                    patch.object(reports.ai_client, "project_status", AsyncMock(return_value=("正常", {}))), \
+                    patch.object(main.feishu, "send_reply_to_user", sent):
                 await main._morning_review_and_report()
-            sent = {}
-            for call in cards.await_args_list:
-                name = call.args[1]["header"]["title"]["content"].split()[-1].removesuffix("早报")
-                sent.setdefault(call.args[0], set()).add(name)
-            return sent, {next(iter(c.args[0])): {i["title"] for i in c.args[1]} for c in items.await_args_list}
+            morning, items = {}, {}
+            for call in sent.await_args_list:
+                title = call.args[1]["header"]["title"]["content"]
+                if "早报" in title:
+                    morning.setdefault(call.args[0], set()).add(title.split()[-1].removesuffix("早报"))
+                else:
+                    items.setdefault(call.args[0], set()).update(card_projects(call.args[1]))
+            return morning, items
 
         every = {p["name"] for p in db.list_projects()}
         db.update_user("admin", project="")
@@ -153,7 +170,7 @@ class MultiProjectTests(IntakeTestCase):
         self.assertEqual(every, cards["watcher"])
         self.assertEqual({"719", "雅迪2"}, cards["pm"])
         self.assertNotIn("admin", cards)
-        self.assertEqual(every, items["admin"])      # 没绑定项目的管理员可审全部（access.review_projects），同收件箱
+        self.assertNotIn("admin", items)              # 没绑定项目的管理员在收件箱里审，不收推送
         db.update_user("admin", project="第三个")
         cards, items = await run()
         self.assertEqual(({"第三个"}, {"第三个"}), (cards["admin"], items["admin"]))

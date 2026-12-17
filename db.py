@@ -28,7 +28,6 @@ TYPE_TO_DIMENSION = {
     "client":      "stakeholder",
     "org":         "stakeholder",
     "knowledge":   "scope",
-    "report":      "system",
 }
 
 _CATEGORY_TYPE_MAP = {
@@ -53,9 +52,8 @@ ACTIONABLE_TYPES = {"risk", "issue", "blocker", "dependency", "milestone", "deci
 KNOWLEDGE_TYPES  = {"org", "process", "client", "knowledge", "team"}
 
 PENDING_TTL = settings.define(
-    "pending_ttl", group="系统", label="确认卡片有效期", kind="int", default=1800, minimum=60, maximum=86400,
-    unit="秒", description="洗盘建议、合并、清洗等确认卡片发出后多久内可点；过期后点击无效。"
-                         "待审建议（收件箱）另有有效期。")
+    "pending_ttl", group="系统", label="追问有效期", kind="int", default=1800, minimum=60, maximum=86400,
+    unit="秒", description="AI 追问（澄清问题）等多久内回答有效。待审建议（收件箱）另有有效期。")
 TODO_OPEN_LIMIT = settings.define(
     "todo_open_limit", group="AI 洗盘", label="带入的进行中待办", kind="int", default=30, minimum=0, maximum=500,
     unit="条", description="洗盘、状态汇报（以及整份台账模式的对话）带入的进行中待办最多条数。")
@@ -483,6 +481,7 @@ def init_db(conn=None):
         _migrate_dimension(conn)
         _seed_initial_project(conn)
         _migrate_project_names(conn)
+        apply_migrations(conn)
 
 
 
@@ -539,6 +538,92 @@ def check_schema(conn) -> tuple[list[str], list[str]]:
         reference.row_factory = sqlite3.Row
         init_db(reference)
         return schema_drift(conn, reference)
+
+# ── 数据迁移：搬数据的改动，每项都有 up 和 down ─────────────────────────────
+# 新建表、补列照旧写在 init_db 里；要搬数据或删数据的改动登记在 MIGRATIONS，init_db 按顺序执行没做过的，
+# 记在 schema_migrations。回滚到旧版本前用 `python migrate.py down <名字>` 撤回（migrate.py）。
+
+def _up_project_reports(conn):
+    """洗盘和状态汇报是运行记录，从 facts（type=report / morning_status）移到 project_reports。"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS project_reports (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            project       TEXT    NOT NULL,
+            kind          TEXT    NOT NULL,
+            day           TEXT    NOT NULL DEFAULT '',
+            trigger       TEXT    NOT NULL DEFAULT 'schedule',
+            requested_by  TEXT    NOT NULL DEFAULT '',
+            mode          TEXT    NOT NULL DEFAULT '',
+            input         TEXT    NOT NULL DEFAULT '{}',
+            summary       TEXT    NOT NULL DEFAULT '',
+            body          TEXT    NOT NULL DEFAULT '',
+            status        TEXT    NOT NULL DEFAULT 'ok',
+            error         TEXT    NOT NULL DEFAULT '',
+            usage         TEXT    NOT NULL DEFAULT '{}',
+            created_at    TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_project_reports ON project_reports(project, kind, created_at)")
+    conn.execute(
+        "INSERT INTO project_reports(project, kind, day, trigger, input, body, status, created_at)"
+        " SELECT project, CASE type WHEN 'report' THEN 'review' ELSE 'status' END, substr(created_at, 1, 10),"
+        " 'legacy', json_object('legacy_fact_id', id), body, 'ok', created_at"
+        " FROM facts WHERE type IN ('report', 'morning_status') ORDER BY id")
+    conn.execute("DELETE FROM facts WHERE type IN ('report', 'morning_status')")
+
+
+def _down_project_reports(conn):
+    """撤回：报告放回 facts（迁来的保留原编号），删掉 project_reports。新版写的报告也放回去，旧版照样能看。"""
+    rows = conn.execute("SELECT * FROM project_reports WHERE status='ok' ORDER BY id").fetchall()
+    for row in rows:
+        fact_type = "report" if row["kind"] == "review" else "morning_status"
+        title = ("AI数据洗盘 " if fact_type == "report" else "AI早报状态 ") + row["day"]
+        legacy_id = _json.loads(row["input"] or "{}").get("legacy_fact_id")
+        conn.execute(
+            "INSERT INTO facts(id,type,dimension,title,body,status,project,source,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (legacy_id, fact_type, "system", title, row["body"], "active", row["project"], "ai",
+             row["created_at"], row["created_at"]))
+    conn.execute("DROP TABLE project_reports")
+
+
+MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),)
+
+
+def _migration_table(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations ("
+                 "name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))")
+
+
+def applied_migrations(conn=None) -> list[str]:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        _migration_table(conn)
+        return [row[0] for row in conn.execute("SELECT name FROM schema_migrations ORDER BY rowid")]
+
+
+def apply_migrations(conn) -> list[str]:
+    """Run the migrations `conn` has not had yet, in order; returns their names."""
+    done = set(applied_migrations(conn))
+    ran = []
+    for name, up, _ in MIGRATIONS:
+        if name not in done:
+            up(conn)
+            conn.execute("INSERT INTO schema_migrations(name) VALUES(?)", (name,))
+            ran.append(name)
+    return ran
+
+
+def revert_migration(name: str, conn=None) -> None:
+    """Undo one migration and every later one (newest first), in one transaction."""
+    names = [m[0] for m in MIGRATIONS]
+    if name not in names:
+        raise ValueError(f"没有名为 {name} 的迁移；可选：{'、'.join(names)}")
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn, conn:
+        done = set(applied_migrations(conn))
+        for later, _, down in reversed(MIGRATIONS[names.index(name):]):
+            if later in done:
+                down(conn)
+                conn.execute("DELETE FROM schema_migrations WHERE name=?", (later,))
+
 
 def _migrate_legacy(conn):
     """从 knowledge_blocks + risks 一次性迁移到 facts，幂等。"""
@@ -893,7 +978,7 @@ def delete_fact(fact_id: int):
 
 def list_facts(type_: str | None = None, dimension: str | None = None,
                status: str | None = "active", project: str | None = None) -> list:
-    clauses, params = ["type NOT IN ('report', 'morning_status')"], []
+    clauses, params = [], []
     if type_:
         clauses.append("type=?")
         params.append(type_)
@@ -1339,7 +1424,6 @@ def query_facts(project: str | None = None, *, ids: list[int] | None = None, typ
                 sort: str = "priority", limit: int = 30) -> dict:
     clauses, params = _ledger_filters(project, ids, status, owner, keyword, due_from, due_to,
                                       updated_from, updated_to)
-    clauses.append("type NOT IN ('report', 'morning_status')")
     if types:
         clauses.append(f"type IN ({','.join('?' * len(types))})")
         params.extend(types)
@@ -1382,7 +1466,7 @@ def get_context_overview(project: str | None = None, dimensions: tuple[str, ...]
     with get_conn() as conn:
         rows = conn.execute(
             f"SELECT dimension, COUNT(*) n, SUM(priority='high') high FROM facts WHERE {scope}"
-            " AND status='active' AND type NOT IN ('report','morning_status') GROUP BY dimension", base).fetchall()
+            " AND status='active' GROUP BY dimension", base).fetchall()
         labels = {"risk": "风险/问题", "schedule": "里程碑", "decision": "决策/流程", "resource": "人员",
                   "stakeholder": "相关方", "scope": "知识"}
         parts = []
@@ -1566,37 +1650,24 @@ def get_full_context(project: str | None = None) -> dict:
     }
 
 
-# ── 旧版兼容：知识库 / 风险文本（供 nightly review 等使用）───
+# ── 洗盘和状态汇报的输入 ───────────────────────────────
 
-def get_all_facts_for_review(project: str) -> str:
-    _TYPE_ZH = {
-        "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
-        "milestone": "里程碑", "decision": "决策", "team": "人员",
-        "client": "客户", "org": "组织", "process": "流程", "knowledge": "知识",
-    }
-    _PRIO_ZH = {"high": "高", "medium": "中", "low": "低"}
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, type, dimension, title, body, priority, owner, due_date, project, updated_at"
-            " FROM facts WHERE status='active' AND type NOT IN ('report', 'morning_status') AND project=?"
-            " ORDER BY dimension, type, id",
-            (project,)
-        ).fetchall()
-    if not rows:
-        return ""
-    lines = []
-    for r in rows:
-        type_label = _TYPE_ZH.get(r["type"], r["type"])
-        prio  = f" 优先级:{_PRIO_ZH.get(r['priority'], r['priority'])}" if r["priority"] else ""
-        owner = f" 负责人:{r['owner']}" if r["owner"] else ""
-        due   = f" 截止:{r['due_date']}" if r["due_date"] else ""
-        project = f" 项目:{r['project']}" if r["project"] else ""
-        updated = r["updated_at"][:10] if r["updated_at"] else "未知"
-        lines.append(f"#{r['id']} [{type_label}/{r['dimension']}]{project}{prio}{owner}{due} 最后更新:{updated}")
-        lines.append(f"  标题: {r['title']}")
-        lines.append(f"  正文: {r['body'][:200]}")
-        lines.append("")
-    return "\n".join(lines)
+_PRIORITY_ORDER = "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END"
+
+
+def review_rows(project: str, *, todo_limit: int | None = None) -> tuple[list[dict], list[dict]]:
+    """洗盘和状态汇报的输入：项目的在用事项和进行中待办，重要的在前（优先级高、最近更新）。只读。"""
+    with closing(get_conn()) as conn:
+        facts = conn.execute(
+            "SELECT id, type, dimension, title, body, priority, owner, due_date, updated_at FROM facts"
+            f" WHERE status='active' AND project=? ORDER BY {_PRIORITY_ORDER}, updated_at DESC, id DESC",
+            (project,)).fetchall()
+        todos = conn.execute(
+            "SELECT id, title, body, priority, owner, due_date, source_fact_id, plan_id, updated_at FROM todos"
+            f" WHERE status='open' AND project=? ORDER BY {_PRIORITY_ORDER},"
+            " CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id LIMIT ?",
+            (project, TODO_OPEN_LIMIT.get() if todo_limit is None else todo_limit)).fetchall()
+    return [dict(r) for r in facts], [dict(r) for r in todos]
 
 
 # ── 旧版兼容：knowledge_blocks 接口 ───────────────────────
@@ -1716,56 +1787,6 @@ def clear_pending(chat_id: str):
         conn.execute("DELETE FROM pending_notes WHERE chat_id=?", (chat_id,))
 
 
-_TODO_PENDING_PREFIX = "todo|"
-_MERGE_PENDING_PREFIX = "merge|"
-_ACTION_PENDING_PREFIX = "action|"
-_COMMAND_PENDING_PREFIX = "command|"
-
-
-def get_pending_todos(chat_id: str) -> list[dict]:
-    return get_pending(_TODO_PENDING_PREFIX + chat_id)
-
-
-def clear_pending_todos(chat_id: str):
-    clear_pending(_TODO_PENDING_PREFIX + chat_id)
-
-
-def get_pending_merges(chat_id: str) -> list[dict]:
-    return get_pending(_MERGE_PENDING_PREFIX + chat_id)
-
-
-def pop_pending_merge(chat_id: str, index: int) -> tuple[dict | None, list[dict]]:
-    return pop_pending_item(_MERGE_PENDING_PREFIX + chat_id, index)
-
-
-def clear_pending_merges(chat_id: str):
-    clear_pending(_MERGE_PENDING_PREFIX + chat_id)
-
-
-def get_pending_actions(chat_id: str) -> list[dict]:
-    return get_pending(_ACTION_PENDING_PREFIX + chat_id)
-
-
-def pop_pending_action(chat_id: str, index: int) -> tuple[dict | None, list[dict]]:
-    return pop_pending_item(_ACTION_PENDING_PREFIX + chat_id, index)
-
-
-def clear_pending_actions(chat_id: str):
-    clear_pending(_ACTION_PENDING_PREFIX + chat_id)
-
-
-def save_pending_commands(chat_id: str, commands: list[dict]):
-    save_pending(_COMMAND_PENDING_PREFIX + chat_id, commands)
-
-
-def get_pending_commands(chat_id: str) -> list[dict]:
-    return get_pending(_COMMAND_PENDING_PREFIX + chat_id)
-
-
-def clear_pending_commands(chat_id: str):
-    clear_pending(_COMMAND_PENDING_PREFIX + chat_id)
-
-
 # ── AI 澄清问题待处理状态 ──────────────────────────────────
 
 _CLARIFY_PREFIX = "clarify:"
@@ -1785,56 +1806,72 @@ def clear_pending_clarify(chat_id: str):
     clear_pending(_CLARIFY_PREFIX + chat_id)
 
 
-def save_nightly_review(content: str, project: str) -> int:
-    today = datetime.now().strftime("%Y-%m-%d")
-    with get_conn() as conn:
-        cur = conn.execute(
-            "INSERT INTO facts(type,dimension,title,body,status,project,source)"
-            " VALUES(?,?,?,?,?,?,?)",
-            ("report", "system", f"AI数据洗盘 {today}", content, "active", project, "ai"),
-        )
-        return cur.lastrowid
+# ── 洗盘与状态汇报（运行记录，见 reports.py）────────────────────────────
+
+_REPORT_FIELDS = ("project", "kind", "day", "trigger", "requested_by", "mode", "input", "summary", "body", "status",
+                  "error", "usage")
+_REPORT_JSON = ("input", "usage")
 
 
-def get_latest_nightly_review(project: str | None = None) -> str | None:
-    with get_conn() as conn:
-        if project:
-            row = conn.execute(
-                "SELECT body FROM facts WHERE type='report' AND project=?"
-                " ORDER BY id DESC LIMIT 1", (project,)
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT body FROM facts WHERE type='report'"
-                " ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-    return row["body"] if row else None
+def _report_row(row) -> dict | None:
+    if not row:
+        return None
+    item = dict(row)
+    for key in _REPORT_JSON:
+        try:
+            item[key] = _json.loads(item.get(key) or "{}")
+        except ValueError:
+            item[key] = {}
+    return item
 
 
-def save_morning_status(content: str, project: str) -> int:
-    today = datetime.now().strftime("%Y-%m-%d")
-    with get_conn() as conn:
-        cur = conn.execute(
-            "INSERT INTO facts(type,dimension,title,body,status,project,source)"
-            " VALUES(?,?,?,?,?,?,?)",
-            ("morning_status", "system", f"AI早报状态 {today}", content, "active", project, "ai"),
-        )
-        return cur.lastrowid
+def _report_values(fields: dict) -> dict:
+    unknown = set(fields) - set(_REPORT_FIELDS)
+    if unknown:
+        raise ValueError(f"project_reports 没有字段：{'、'.join(sorted(unknown))}")
+    return {key: _json.dumps(value, ensure_ascii=False) if key in _REPORT_JSON else value
+            for key, value in fields.items()}
 
 
-def get_latest_morning_status(project: str | None = None) -> str | None:
-    with get_conn() as conn:
-        if project:
-            row = conn.execute(
-                "SELECT body FROM facts WHERE type='morning_status' AND project=?"
-                " ORDER BY id DESC LIMIT 1", (project,)
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT body FROM facts WHERE type='morning_status'"
-                " ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-    return row["body"] if row else None
+def add_report(**fields) -> int:
+    values = _report_values(fields)
+    with closing(get_conn()) as conn, conn:
+        return conn.execute(f"INSERT INTO project_reports({','.join(values)}) VALUES({','.join('?' * len(values))})",
+                            tuple(values.values())).lastrowid
+
+
+def update_report(report_id: int, **fields) -> None:
+    values = _report_values(fields)
+    if values:
+        with closing(get_conn()) as conn, conn:
+            conn.execute(f"UPDATE project_reports SET {', '.join(f'{k}=?' for k in values)} WHERE id=?",
+                         (*values.values(), report_id))
+
+
+def get_report(report_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        return _report_row(conn.execute("SELECT * FROM project_reports WHERE id=?", (report_id,)).fetchone())
+
+
+def list_reports(project: str | None = None, kind: str | None = None, *, status: str | None = "ok",
+                 limit: int = 20) -> list[dict]:
+    """最近的报告，新的在前。project=None 表示全部项目。"""
+    clauses, params = [], []
+    for column, value in (("project", project), ("kind", kind), ("status", status)):
+        if value is not None:
+            clauses.append(f"{column}=?")
+            params.append(value)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    with closing(get_conn()) as conn:
+        rows = conn.execute(f"SELECT * FROM project_reports{where} ORDER BY id DESC LIMIT ?", (*params, limit))
+        return [_report_row(r) for r in rows]
+
+
+def prune_reports(keep_days: int) -> int:
+    """删掉 keep_days 天以前的报告（每天备份时调用）。"""
+    with closing(get_conn()) as conn, conn:
+        return conn.execute("DELETE FROM project_reports WHERE created_at < datetime('now','localtime',?)",
+                            (f"-{int(keep_days)} days",)).rowcount
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -2550,14 +2587,14 @@ def get_system_stats(projects: list[str] | None = None) -> dict:
             f"SELECT COUNT(*) FROM projects WHERE active=1 AND {scope.replace('project IN', 'name IN')}", args
         ).fetchone()[0]
         fact_rows = conn.execute(
-            "SELECT type, COUNT(*) as cnt FROM facts WHERE status='active' AND type NOT IN ('report', 'morning_status')"
-            f" AND {scope} GROUP BY type", args
+            f"SELECT type, COUNT(*) as cnt FROM facts WHERE status='active' AND {scope} GROUP BY type", args
         ).fetchall()
         todo_rows = conn.execute(
             f"SELECT status, COUNT(*) as cnt FROM todos WHERE {scope} GROUP BY status", args
         ).fetchall()
         review_row = conn.execute(
-            f"SELECT created_at FROM facts WHERE type='report' AND {scope} ORDER BY id DESC LIMIT 1", args
+            f"SELECT created_at FROM project_reports WHERE kind='review' AND status='ok' AND {scope}"
+            " ORDER BY id DESC LIMIT 1", args
         ).fetchone()
         if projects is None:
             conv_chat_count = conn.execute(
@@ -2578,28 +2615,6 @@ def get_system_stats(projects: list[str] | None = None) -> dict:
         "conv_chat_count": conv_chat_count,
         "conv_msg_count": conv_msg_count,
     }
-
-
-def pop_pending_item(chat_id: str, index: int) -> tuple[dict | None, list[dict]]:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT items_json, created_at FROM pending_notes WHERE chat_id=?", (chat_id,)
-        ).fetchone()
-        if not row or _time.time() - row["created_at"] > PENDING_TTL.get():
-            conn.execute("DELETE FROM pending_notes WHERE chat_id=?", (chat_id,))
-            return None, []
-        items: list[dict] = _json.loads(row["items_json"])
-        if index < 0 or index >= len(items):
-            return None, items
-        saved = items.pop(index)
-        if items:
-            conn.execute(
-                "UPDATE pending_notes SET items_json=? WHERE chat_id=?",
-                (_json.dumps(items, ensure_ascii=False), chat_id),
-            )
-        else:
-            conn.execute("DELETE FROM pending_notes WHERE chat_id=?", (chat_id,))
-        return saved, items
 
 
 # ── 温故知新：待审队列 candidates ──────────────────────────────
@@ -3365,7 +3380,6 @@ def count_dated_milestones(project: str) -> int:
 _OVERDUE = "(due_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND due_date<:today)"
 _TOUCHED = "substr(MAX(COALESCE(updated_at, created_at, ''), COALESCE(last_verified_at, '')), 1, 10)"
 _STALE = f"({_TOUCHED}<:stale_before)"
-_LEDGER_FACT = "type NOT IN ('report', 'morning_status')"
 
 
 def project_signals(project: str, *, today: str, stale_before: str, recent_since: str) -> dict:
@@ -3376,11 +3390,11 @@ def project_signals(project: str, *, today: str, stale_before: str, recent_since
             SELECT (SELECT substr(created_at, 1, 10) FROM projects WHERE name=:project) AS created,
                    f.facts, f.milestones, f.undated, t.todos, t.overdue, t.stale, t.outdated,
                    m.meetings, m.recent_meetings, m.first_meeting, m.last_meeting, s.docs, s.absorbed,
-                   (SELECT MAX(day) FROM (SELECT MAX({_TOUCHED}) AS day FROM facts WHERE project=:project AND {_LEDGER_FACT}
+                   (SELECT MAX(day) FROM (SELECT MAX({_TOUCHED}) AS day FROM facts WHERE project=:project
                      UNION ALL SELECT MAX({_TOUCHED}) FROM todos WHERE project=:project)) AS last_update
             FROM (SELECT COUNT(*) AS facts, COALESCE(SUM(type='milestone'), 0) AS milestones,
                          COALESCE(SUM(type='milestone' AND COALESCE(due_date, '')=''), 0) AS undated
-                    FROM facts WHERE project=:project AND status='active' AND {_LEDGER_FACT}) f,
+                    FROM facts WHERE project=:project AND status='active') f,
                  (SELECT COUNT(*) AS todos, COALESCE(SUM({_OVERDUE}), 0) AS overdue, COALESCE(SUM({_STALE}), 0) AS stale,
                          COALESCE(SUM({_OVERDUE} OR {_STALE}), 0) AS outdated
                     FROM todos WHERE project=:project AND status='open') t,

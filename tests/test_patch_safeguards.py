@@ -1,6 +1,5 @@
 """v1.8.1 patch: originals backup, clicker checks on older cards, Beijing-time routing history."""
 import shutil
-from unittest.mock import patch
 
 from support import db, main
 from intake_support import IntakeTestCase, meeting_doc
@@ -50,7 +49,7 @@ class CardGateTests(IntakeTestCase):
         for actor, chat_id, text in cases:
             for route in ("trigger", "callback"):
                 with self.subTest(actor=actor, route=route):
-                    value = {"action": "suggestion_save_all", "chat_id": chat_id}
+                    value = {"action": "clarify_option", "chat_id": chat_id}
                     if route == "trigger":
                         response = await main._handle_card_trigger({"operator": {"open_id": actor}, "action": {"value": value}})
                     else:
@@ -60,13 +59,20 @@ class CardGateTests(IntakeTestCase):
 
     async def test_allowed_clicks_reach_the_original_handler(self):
         db.set_chat_binding("group-719", "719")
-        with patch.object(main, "_card_suggestion_save_all", return_value={"toast": {"type": "success", "content": "ok"}}) as save:
-            for actor in ("pm", "admin"):
-                response = await main._handle_card_trigger(
-                    {"operator": {"open_id": actor},
-                     "action": {"value": {"action": "suggestion_save_all", "chat_id": "group-719"}}})
-                self.assertEqual("ok", response["toast"]["content"])
-        self.assertEqual(2, save.call_count)
+        for actor in ("pm", "admin"):
+            response = await main._handle_card_trigger(
+                {"operator": {"open_id": actor}, "action": {"value": {"action": "clarify_option", "chat_id": "group-719"}}})
+            self.assertEqual(main.feishu.card_skipped_response(), response)     # 没带选项文字：原处理函数跳过
+
+    async def test_retired_review_buttons_answer_everyone_with_the_inbox(self):
+        for actor in ("member", "other-pm", "pm"):
+            for route in ("trigger", "callback"):
+                with self.subTest(actor=actor, route=route):
+                    value = {"action": "merge_all", "chat_id": "group-719"}
+                    body = {"action": {"value": value}}
+                    body.update({"operator": {"open_id": actor}} if route == "trigger" else {"open_id": actor})
+                    handler = main._handle_card_trigger if route == "trigger" else main._handle_card_callback
+                    self.assertIs(main._RETIRED_CARD, await handler(body))
 
 
 class RoutingHistoryTimeTests(IntakeTestCase):
