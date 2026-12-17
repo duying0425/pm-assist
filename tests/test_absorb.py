@@ -187,7 +187,7 @@ class ConflictTests(AbsorbCase):
         self.assertIn("截止：2026-12-20", conflict["old"])
         self.assertIn("计划/基线.md", conflict["basis"])
         self.assertIn("需与客户确认", conflict["note"])
-        text = json.dumps(main.feishu.build_candidates_card(self.queued()), ensure_ascii=False)
+        text = json.dumps(main.feishu.render(candidates.view(self.queued())), ensure_ascii=False)
         self.assertIn("说法不一致", text)
         self.assertIn("原说法", text)
 

@@ -38,6 +38,7 @@ import ledger
 import notify
 import settings
 import sources
+import views
 import workspace
 
 log = logging.getLogger(__name__)
@@ -1124,10 +1125,12 @@ def _plan_lines(run: dict, now: datetime) -> list[str]:
     return lines
 
 
-def card(run: dict, *, now: datetime | None = None) -> dict:
-    """The confirmation card for a run, in its current state (feishu.build_absorb_card draws it)."""
-    import feishu
+_TONES = {"待确认": "blue", "排队中": "wathet", "进行中": "wathet", "已完成": "green", "今天不吸收": "grey",
+          "已过期": "grey", "失败": "red"}
 
+
+def card(run: dict, *, now: datetime | None = None) -> dict:
+    """The confirmation card for a run, in its current state, as a view (views.py). Buttons carry the run id only."""
     now = now or _now()
     project, status = run["project"], run["status"]
     lines: list[str] = []
@@ -1169,8 +1172,13 @@ def card(run: dict, *, now: datetime | None = None) -> dict:
     decider = db.get_user(run["decided_by"]) if run["decided_by"] else None
     if decider and status in ("queued", "running", "done", "declined"):
         lines.append(f"（{decider.get('name') or '审核人'} 处理）")
-    return feishu.build_absorb_card(project, STATUS_TEXT.get(status, status), "\n".join(lines),
-                                    run_id=run["id"], actionable=status == "pending")
+    label = STATUS_TEXT.get(status, status)
+    buttons = views.actions([
+        views.button("开始吸收", {"action": "absorb_start", "run": run["id"]}, "primary"),
+        views.button("今天不吸收", {"action": "absorb_decline", "run": run["id"]}),
+    ]) if status == "pending" else None
+    return views.card(f"📚 资料吸收 · {project}（{label}）", [views.text("\n".join(lines)), views.divider(), buttons],
+                      tone=_TONES.get(label, "blue"))
 
 
 def handle_card(value: dict, actor: str, message_id: str = "") -> dict:

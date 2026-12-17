@@ -21,6 +21,7 @@ import access
 import accounts
 import db
 import ops
+import views
 
 log = logging.getLogger(__name__)
 
@@ -76,17 +77,24 @@ def _now() -> datetime:
 
 
 def _pack(content: str | dict) -> dict:
+    if views.is_view(content):
+        return {"view": content}
     if isinstance(content, dict):
         return {"card": content}
     return {"text": str(content)}
 
 
 def _unpack(stored: dict) -> str | dict:
-    return stored["card"] if "card" in stored else stored.get("text", "")
+    for key in ("view", "card"):
+        if key in stored:
+            return stored[key]
+    return stored.get("text", "")
 
 
 def preview(content: str | dict, limit: int = 500) -> str:
     """纯文本摘要。"""
+    if views.is_view(content):
+        return views.plain(content, limit)
     if isinstance(content, dict):
         import feishu
         return feishu.card_text(content, limit)
@@ -163,7 +171,8 @@ def _reader(principal) -> str:
 def _notice(row: dict) -> dict:
     return {"id": row["id"], "kind": row["kind"], "kind_name": KINDS.get(row["kind"], row["kind"]),
             "project": row["project"], "preview": row["preview"], "status": row["status"],
-            "created_at": row["created_at"], "read": bool(row["read_at"])}
+            "created_at": row["created_at"], "read": bool(row["read_at"]),
+            **({"view": row["content"]["view"]} if "view" in (row.get("content") or {}) else {})}
 
 
 @ops.op("notice.list", "本人收到的通知（审批结果、汇报、待审建议等主动推送），新的在前，带未读数。", {

@@ -26,6 +26,7 @@ import candidates
 import commands
 import db
 import feishu
+import views
 import handover
 import intake
 import ledger
@@ -503,6 +504,14 @@ CARD_ANSWER_SECONDS = 2.5  # Feishu shows an error when a card callback is not a
 _late_card_updates: set[asyncio.Task] = set()
 
 
+def _feishu_answer(result: dict) -> dict:
+    """模块回的卡片可以是视图（views.py），回给飞书前画成卡片。"""
+    data = (result or {}).get("card", {}).get("data") if isinstance((result or {}).get("card"), dict) else None
+    if views.is_view(data):
+        result = {**result, "card": {**result["card"], "data": feishu.render(data)}}
+    return result
+
+
 async def _answer_in_time(work: Callable[[], dict], message_id: str) -> dict:
     """Run a synchronous card handler (database writes) off the event loop and answer Feishu in time.
 
@@ -513,7 +522,7 @@ async def _answer_in_time(work: Callable[[], dict], message_id: str) -> dict:
     task = asyncio.ensure_future(asyncio.to_thread(work))
     done, _ = await asyncio.wait({task}, timeout=CARD_ANSWER_SECONDS)
     if done:
-        return task.result()
+        return _feishu_answer(task.result())
 
     async def update_when_done():
         try:

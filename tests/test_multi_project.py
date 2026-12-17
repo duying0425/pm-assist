@@ -10,6 +10,7 @@ import agent_tools
 import candidates
 import meetings
 import reports
+import views
 from agent import ToolError
 
 TEN_AM = datetime(2026, 12, 8, 2, 0, tzinfo=timezone.utc)  # 10:00 Beijing
@@ -157,11 +158,12 @@ class MultiProjectTests(IntakeTestCase):
                 await main._morning_review_and_report()
             morning, items = {}, {}
             for call in sent.await_args_list:
-                title = call.args[1]["header"]["title"]["content"]
+                card = main.feishu.render(call.args[1]) if views.is_view(call.args[1]) else call.args[1]
+                title = card["header"]["title"]["content"]
                 if "早报" in title:
                     morning.setdefault(call.args[0], set()).add(title.split()[-1].removesuffix("早报"))
                 else:
-                    items.setdefault(call.args[0], set()).update(card_projects(call.args[1]))
+                    items.setdefault(call.args[0], set()).update(card_projects(card))
             return morning, items
 
         every = {p["name"] for p in db.list_projects()}

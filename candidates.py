@@ -28,6 +28,8 @@ import db
 import ledger
 import notify
 import settings
+import views
+import wording
 import workspace
 
 log = logging.getLogger(__name__)
@@ -128,7 +130,7 @@ def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = 
 
 
 def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict], *, origin: str = CHAT) -> dict | None:
-    """Queue one turn's proposals as a batch for this chat; returns the review card, or None if none was valid."""
+    """Queue one turn's proposals as a batch for this chat; returns the review card (a view), or None if none was valid."""
     batch = uuid.uuid4().hex[:12]
     ids: list[int] = []
     with db.transaction(write=True) as conn:
@@ -144,8 +146,7 @@ def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict],
                 ids.append(chosen)
     if not ids:
         return None
-    import feishu
-    return feishu.build_candidates_card(db.get_candidates(ids))
+    return view(db.get_candidates(ids))
 
 
 def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = False,
@@ -336,13 +337,12 @@ def handle_card(value: dict, actor: str) -> dict:
         content = f"已{verb} {done} 项" + (f"，另外 {handled_before} 项之前已处理" if handled_before else "")
         content += f"，{len(failed)} 项未处理：{failed[0]['message'][:30]}" if failed else ""
         toast = {"type": "error" if failed else "success", "content": content}
-    import feishu
     shown = ids or targets
     remaining = None
     if value.get("inbox"):
         user = db.get_user(actor) if actor else None
         remaining = sum(1 for c in reviewable(user) if c["id"] not in set(shown) and not _stale(c))
-    card = feishu.build_candidates_card(db.get_candidates(shown), remaining=remaining)
+    card = view(db.get_candidates(shown), remaining=remaining)
     return {"toast": toast, "card": {"type": "raw", "data": card}}
 
 
@@ -415,8 +415,6 @@ async def _send_to_reviewers(by_project: dict[str, list[dict]], now: datetime) -
     """One card per reviewer with the changes they may approve, across all the given projects (someone who
     reviews several projects gets one card): project changes go to the project's staff, organization changes
     (people) to the admins. Marks what was delivered as pushed; returns how many projects had something delivered."""
-    import feishu
-
     recipients: dict[str, tuple[dict, list[dict]]] = {}
     for project, fresh in by_project.items():
         reached = False
@@ -432,9 +430,8 @@ async def _send_to_reviewers(by_project: dict[str, list[dict]], now: datetime) -
         shown = items[:PAGE]
         shown_ids = {c["id"] for c in shown}
         others = sum(1 for c in reviewable(user) if c["id"] not in shown_ids and not _stale(c, now))
-        card = feishu.build_candidates_card(shown, remaining=others)
         projects = {c["project"] for c in items}
-        await notify.push(open_id, card, kind="candidates", project=projects.pop() if len(projects) == 1 else "")
+        await notify.push(open_id, view(shown, remaining=others), kind="candidates", project=projects.pop() if len(projects) == 1 else "")
         delivered.update(c["id"] for c in items)  # 记进发件箱就算交付，发送失败由发件箱重试
     if delivered:
         db.mark_candidates_pushed(sorted(delivered), _stamp(now))
@@ -444,7 +441,6 @@ async def _send_to_reviewers(by_project: dict[str, list[dict]], now: datetime) -
 async def send_to(open_id: str, ids: list[int]) -> bool:
     """Send one person the changes they asked for right away (an absorption they started), outside the push
     rhythm; marks them pushed so the regular push does not repeat them. Returns whether a card went out."""
-    import feishu
 
     def reviewable() -> list[dict]:
         user = db.get_user(open_id)
@@ -455,8 +451,7 @@ async def send_to(open_id: str, ids: list[int]) -> bool:
     if not items:
         return False
     shown = items[:PAGE]
-    await notify.push(open_id, feishu.build_candidates_card(shown, remaining=len(items) - len(shown)),
-                      kind="candidates")
+    await notify.push(open_id, view(shown, remaining=len(items) - len(shown)), kind="candidates")
     await asyncio.to_thread(db.mark_candidates_pushed, [c["id"] for c in items], _stamp(_now()))
     return True
 
@@ -489,13 +484,11 @@ def reviewable(user: dict | None, project: str | None = None) -> list[dict]:
 
 
 def inbox_card(user: dict | None, *, exclude: list[int] | None = None) -> dict | None:
-    """The user's reviewable pending changes, first page; None when there are none."""
-    import feishu
-
+    """The user's reviewable pending changes, first page, as a view; None when there are none."""
     pending = [c for c in reviewable(user) if c["id"] not in set(exclude or ()) and not _stale(c)]
     if not pending:
         return None
-    return feishu.build_candidates_card(pending[:PAGE], remaining=len(pending) - PAGE)
+    return view(pending[:PAGE], remaining=len(pending) - PAGE)
 
 
 def command(user: dict, text: str) -> dict | str:
@@ -516,3 +509,55 @@ def command(user: dict, text: str) -> dict | str:
             lines.append(f"- {c['project']} {title[:30]}：{_done_text(c)}{target}")
         return "\n".join(lines)
     return inbox_card(user) or "没有待审建议。"
+
+
+# ── 待审建议卡（视图）──────────────────────────────────────────
+
+def view(items: list[dict], *, remaining: int | None = None) -> dict:
+    """待审建议卡（温故知新统一审核卡），所有来源共用，渠道无关（views.py）。按钮只带内部编号，状态每次从库里读出后重画。
+
+    remaining 不是 None 的是收件箱式的卡（私聊推送、/inbox、吸收后发给点开始的人）：按钮带上 inbox，
+    点完后重画时重新数收件箱里还有多少，「下一批」一直在；对话里的卡不带，群里也不显示收件箱数量。"""
+    base = {"ids": [c["id"] for c in items], **({"inbox": 1} if remaining is not None else {})}
+    mixed = len({c.get("project") or "" for c in items}) > 1
+    groups: dict[str, list[dict]] = {key: [] for key, _ in wording.SUGGESTION_SECTIONS}
+    for candidate in items:
+        groups[wording.suggestion_group(candidate["payload"])].append(candidate)
+
+    blocks: list = []
+    for key, title in wording.SUGGESTION_SECTIONS:
+        if not groups[key]:
+            continue
+        blocks.append(views.heading(title))
+        for candidate in groups[key]:
+            pending = candidate["status"] == "pending"
+            blocks.append(views.item(wording.candidate_row_text(candidate, show_project=mixed), [
+                views.button("入库", {"action": "candidate_approve", "id": candidate["id"], **base}, "primary"),
+                views.button("忽略", {"action": "candidate_ignore", "id": candidate["id"], **base}),
+            ] if pending else []))
+        blocks.append(views.divider())
+
+    pending = sum(1 for c in items if c["status"] == "pending")
+    projects = "、".join(sorted({c["project"] for c in items if c.get("project")}))
+    label = f"待审建议 · {projects}" if projects else "待审建议"
+    if items and not pending:
+        title, tone = f"✅ {label}（已处理 {len(items)} 项）", "green"
+    else:
+        title, tone = f"💡 {label}（{pending} 项待确认）", "blue"
+    buttons, notes = [], []
+    if pending:
+        # 待审建议还不是待办：入库前不在 /todo list 里（用词约定见 CLAUDE.md「界面用词」）
+        new_todo = any(c["status"] == "pending" and c.get("target_type") == "todo" and c.get("op") == "add"
+                       for c in items)
+        notes.append("点「入库」后才写进台账" + ("，新增待办入库后才会出现在 /todo list。" if new_todo else "。"))
+        buttons += [views.button("本页全部入库", {"action": "candidate_approve_all", **base}, "primary"),
+                    views.button("本页全部忽略", {"action": "candidate_ignore_all", **base}, "danger")]
+    if (remaining or 0) > 0:
+        notes.append(f"收件箱里还有 {remaining} 条待审建议，可随时私聊发 /inbox 查看。")
+        buttons.append(views.button("下一批", {"action": "candidate_more", **base}))
+    if notes:
+        blocks += [views.divider(), views.text("\n".join(notes))]
+    if buttons:
+        blocks += [views.divider(), views.actions(buttons)]
+    return views.card(title, blocks, tone=tone)
+

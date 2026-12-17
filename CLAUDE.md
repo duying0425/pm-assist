@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.19.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.20.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -155,7 +155,9 @@ pm-assist/
 ├── hub_resource.py  # 受保护资源一侧：用 Hub 的 JWKS 核对访问令牌（MCP 用，以后 Web 聊天、App 接口共用）
 ├── skills/          # 按需加载的工作方法（Markdown）
 ├── evals/           # 真实模型回放题集、脱敏样本和运行器（python -m evals.run）；分拣回放（python -m evals.routing 备份库）；冷启动回放（python -m evals.coldstart [--slow] [--fill]）；已有项目分类（python -m evals.adoption 备份库，不调模型）
-├── feishu.py        # 飞书 API：send_reply（会话）/send_reply_to_user（私聊，失败会抛，主动推送经 notify）、所有卡片 builder、卡片响应格式
+├── views.py         # 渠道无关的卡片（视图）：业务模块描述卡上有什么，飞书（feishu.render）和网页各自画；发件箱存视图
+├── wording.py       # 卡片和通知共用的用词：事项类型、优先级、字段名、待审建议每行文字
+├── feishu.py        # 飞书 API（render 画视图，发送和更新卡片都直接收视图）：send_reply（会话）/send_reply_to_user（私聊，失败会抛，主动推送经 notify）、所有卡片 builder、卡片响应格式
 ├── db.py            # SQLite CRUD：四层数据（assumptions/org_units/facts/todos）+ 用户/项目 + 历史/审计/定时任务
 ├── web_admin.py     # Web 管理后台 REST API（FastAPI Router，挂载于 /admin）
 ├── settings.py      # 运行参数注册表：各模块 settings.define 声明设置项，后台配置页、校验和修改记录都从声明来
