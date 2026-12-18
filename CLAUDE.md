@@ -25,7 +25,7 @@
 - 镜像：`pm-assist:<版本>-<提交>`，每版 `FROM` 上一版镜像，只复制变化的文件；离线构建（`--network=none`），新增 Python 依赖用固定哈希的 wheel 放进发布目录
 - 公网：`https://pm.tmhcorps.cn` → Cloudflare → NAS 反向代理 → `127.0.0.1:18080` gateway
 - 飞书 Webhook：`https://pm.tmhcorps.cn/webhook/feishu`；统一收件：`https://pm.tmhcorps.cn/api/ingest`
-- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），更早的模板仍断言单独的 719 挂载，不要再用。`releases/admin-scope-93ed8ce/ship.py` 起切换后等网关就绪最长 240 秒（原 55 秒，NAS 磁盘慢时冷启动要 1–2 分钟，见「已知坑」），`releases/schema-check-65ec44c/ship.py` 起迁移演练另比对表结构（`db.check_schema`，见「已知坑」），`releases/coldstart-ux-8465979/ship.py` 两者都有，并逐个比对镜像和发布包里的文件、在库副本上演练已打开「接入」的项目的接入卡，以它为模板
+- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），更早的模板仍断言单独的 719 挂载，不要再用。`releases/admin-scope-93ed8ce/ship.py` 起切换后等网关就绪最长 240 秒（原 55 秒，NAS 磁盘慢时冷启动要 1–2 分钟，见「已知坑」），`releases/schema-check-65ec44c/ship.py` 起迁移演练另比对表结构（`db.check_schema`，见「已知坑」），`releases/coldstart-ux-8465979/ship.py` 两者都有，并逐个比对镜像和发布包里的文件、在库副本上演练已打开「接入」的项目的接入卡；`releases/mcp-keys-f51a939/ship.py` 在此之上按 `manifest.json` 核对全部运行文件、离线装固定哈希的 wheel、演练数据迁移和回滚（`migrate.py down` 后旧镜像启动），切换失败自动撤回迁移再切回，另有 `python3 ship.py rollback`，以它为模板
 
 ## AI 调用规范
 **必须用 OpenRouter 兼容接口，不得使用 anthropic 包。**
@@ -82,15 +82,15 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 日志：`docker logs --tail 200 -f pm-assist-business-1`
 - 重启业务：`docker-compose -p pm-assist -f compose.yaml up -d --no-deps business`（只改 `.env` 时也用这条，容器重建后才读到新值）
 - 发布新版本：
-  1. 本地组装 `releases/<名称>-<提交>/`：`Dockerfile`（`FROM` 当前镜像 + `COPY app/ /app/`）、`app/`（`git diff --name-only <上一版提交> HEAD` 中的运行文件）、`tests/`、`ship.py`、`live.py`。`ship.py` 以上一版为模板，改 `old`、`new` 镜像名；`live.py` 写本版上线后的只读检查
-  2. 打包后用 `scp -O`（Synology 的 SFTP 路径不同，需用旧协议）上传并解压到 `releases/`
+  1. 本地组装 `releases/<名称>-<提交>/`：`Dockerfile`（`FROM` 当前镜像 + `COPY app/ /app/`）、`app/`（`git diff --name-only <上一版提交> HEAD` 中的运行文件）、`tests/`（连同测试要读的 `hub_config.json.example`）、`ship.py`、`live.py`。导出文件用 `git -c core.autocrlf=false archive`（本机开了 autocrlf，直接 `git archive` 会得到 CRLF，见「已知坑」）。`ship.py` 以上一版为模板，改 `old`、`new` 镜像名；`live.py` 写本版上线后的只读检查。新增 Python 依赖：在 NAS 上用一次性容器 `pip download`（以当前镜像的 `pip freeze` 为约束），写 `requirements.lock`（sha256），本机另下一遍核对哈希
+  2. 打包后用 `cat 包 | ssh nas-cf 'cat > …'` 在前台上传并核对 md5（`scp -O` 经隧道常卡住），解压到 `releases/`
   3. `nohup sh -c "python3 ship.py check > check.log 2>&1; echo \$? > check.status" &`：离线构建镜像并在隔离容器内跑全量测试，不碰生产。经 Cloudflare 的 SSH 长连接会断，长任务一律 `nohup` 后台运行再查状态文件
   4. 同样方式运行 `ship.py switch`：备份数据库、compose 和 `.env`，只切换 business，检查网关就绪和 `/api/ingest` 返回 401，在新容器内执行 `live.py`；任一步失败自动切回旧镜像
-- 回退：把 `compose.yaml` 中 business 的镜像改回上一版（或用 `backups/<时间>-pre-*/compose.yaml`），再执行重启业务命令
+- 回退：把 `compose.yaml` 中 business 的镜像改回上一版（或用 `backups/<时间>-pre-*/compose.yaml`），再执行重启业务命令。带数据迁移的版本（1.13.0 起，`db.MIGRATIONS`）要先停 business、用新镜像执行 `python /app/migrate.py down <本版之后第一个迁移>`（加 `DB_JOURNAL_MODE=delete` 换回旧日志模式）再换镜像；回退到 1.12.0 直接在 `releases/mcp-keys-f51a939` 执行 `python3 ship.py rollback`（撤回 7 个迁移，`.env`、`hub_config.json`、`nginx.conf`、compose 按备份写回）
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.22.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.24.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -822,13 +822,15 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **回退到 v1.7.1**：直接运行旧镜像即可，v1.8.0 的表和列都是新增；只想恢复整份台账注入时设 `agent_context=full`。
 - **NAS 磁盘慢时容器冷启动慢**：2026-12-10 实测 `import main` 约 33 秒，business 从启动到就绪约 1 分 50 秒（同日另一次 32 秒）。`ship.py switch` 的就绪等待原为 55 秒，曾因此误判失败并回退（回退的容器同样慢，服务中断约 5 分钟）；`releases/admin-scope-93ed8ce/ship.py` 起放宽到 240 秒。切换前可先用 `docker run --rm … python -X importtime -c "import main"` 估一下冷启动时间。
 - **发布包里的文件时间不能写成固定值**：Docker 按大小和修改时间判断文件有没有变，两版的时间都写成 0、大小又一样时（如 `VERSION` 从 1.11.0 改成 1.11.1），构建时会漏掉这个文件。2026-12-16 v1.11.1 第一次切换因此被 `live.py` 的版本检查拦下并自动退回。打包时用提交时间；`ship.py check` 自 v1.11.1 起用 `--no-cache` 构建，并逐个比对镜像和发布包里的文件（`FILES_OK`）。
+- **本机导出发布文件会变成 CRLF**：本机 `core.autocrlf=true`，`git archive` 也按它转换。1.12.0 及以前的镜像里文件都是 CRLF（Python 照常运行），1.24.0 起改用 `git -c core.autocrlf=false archive`，全部运行文件按 `manifest.json`（sha256）与提交逐字节一致。NAS 宿主机是 Python 3.8，`ship.py` 要 `from __future__ import annotations`，不能用 3.9+ 的写法。
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 - **线上表结构可能与 `init_db` 的建表语句不同**：`CREATE TABLE IF NOT EXISTS` 不改旧表，测试用的新库与线上库的列默认值会不一致。时间列尤其注意：`conversations`、`processed_events`、`agent_continuations` 默认 `CURRENT_TIMESTAMP`（UTC），facts、todos、meetings、agent_traces 等默认 `datetime('now','localtime')`，随容器 `TZ`。business 自 2026-12-02 起设 `TZ: Asia/Shanghai`；2026-11-28 迁入 NAS 至 12-02 09:34 之间，按本地时间写的列实为 UTC。读写时间前用 `sqlite_master` 查线上实际定义。
   - 发布检查自 `releases/schema-check-65ec44c/ship.py` 起在线上库副本上跑 `db.check_schema`：迁移后与内存里新建的表结构逐列、逐索引比较，缺表、缺列、缺索引或列定义不同就停止发布。线上已知的 3 处差异（`conversations.created_at`、`processed_events.created_at` 允许为空，后者按 UTC；`projects.updated_at` 默认值为 `''`）登记在 `db.KNOWN_SCHEMA_DRIFT`，都不影响读写；线上还留着 `knowledge_blocks`、`risks` 两张旧表，只在台账为空时迁移一次。新增列的迁移要在 `tests/test_schema.py` 的 `MIGRATED_COLUMNS` 里登记，测试会删掉这些列再跑 `init_db`，确认能补回来且定义与新建库一致。
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.12.0，镜像 `pm-assist:1.12.0-8465979`（2026-12-16 23:24 切换，发布目录 `releases/coldstart-ux-8465979`，上一版 `1.11.1-6801224`）**；以飞书 `/version` 为准。冷启动体验优化（先读后问、按阶段提问、表单式问答卡、查漏、请管理员处理、少推送，见 `docs/项目自动化/冷启动.md`「P5f」），不改表结构，加 2 个设置项（共 81 项）。真实模型查漏连跑 5 遍全过；发布检查 563 项测试在 Linux 通过，切换前备份 `backups/20261216T152416Z-pre-coldstart-ux-e4j3fnx3`。上线时 719 的「已有项目接入」已在后台设为「接入」，接入卡应随 2026-12-17 的早报发出（待确认）；雅迪、本田为关闭。下次发版以 `releases/coldstart-ux-8465979/ship.py` 为模板，测试目录不带 `test_hub_oauth*.py`。
+- **线上版本：v1.24.0，镜像 `pm-assist:1.24.0-f51a939`（2026-12-18 10:04 切换，发布目录 `releases/mcp-keys-f51a939`，上一版 `1.12.0-8465979`）**；以飞书 `/version` 为准。1.12.1–1.24.0 一起上线（操作层、洗盘运行记录、对话存档与个人记忆、MCP、发件箱、中性账号、视图、网页端对话、会议投递、WAL、个人密钥、日程订阅和只读看板），启动时执行 7 个数据迁移。新依赖 18 个 wheel 固定哈希离线安装（idna 3.16→3.22）。发布检查 845 项测试在 Linux 通过，线上库副本上演练了迁移、密钥/订阅/MCP 调用和回滚。一并配置 `.env` 的 `MCP_PUBLIC_URL`、`MCP_JWKS_URL`，Hub 资源 `https://pm.tmhcorps.cn/mcp`（pm.read、pm.write），网关 `/feed/` 关访问日志。第一次切换（09:57）因发布脚本取响应头分大小写误判，自动撤回迁移切回 1.12.0，修正后 10:04 第二次切换通过；切换前备份 `backups/20261218T020306Z-pre-mcp-keys-q2f_b12s`。上线后 `live.py`、公网 `/mcp`（401 带 resource_metadata）、`/.well-known/oauth-protected-resource/mcp`、`/feed/*`（401）、`/app/login`、`/api/ingest`（401）均通过。飞书里的人工验收（CHANGELOG 各版「验证」）待做。下次发版以 `releases/mcp-keys-f51a939/ship.py` 为模板。
+- 上一版 `1.12.0-8465979`（2026-12-16 23:24 切换，发布目录 `releases/coldstart-ux-8465979`，上一版 `1.11.1-6801224`）：冷启动体验优化（先读后问、按阶段提问、表单式问答卡、查漏、请管理员处理、少推送，见 `docs/项目自动化/冷启动.md`「P5f」），不改表结构，加 2 个设置项（共 81 项）。真实模型查漏连跑 5 遍全过；发布检查 563 项测试在 Linux 通过，切换前备份 `backups/20261216T152416Z-pre-coldstart-ux-e4j3fnx3`。上线时 719 的「已有项目接入」已在后台设为「接入」，接入卡应随 2026-12-17 的早报发出（待确认）；雅迪、本田为关闭。下次发版以 `releases/coldstart-ux-8465979/ship.py` 为模板，测试目录不带 `test_hub_oauth*.py`。
 - 上一版 `1.11.1-6801224`（2026-12-16 21:09 切换，发布目录 `releases/draft-merge-6801224`，上一版 `1.11.0-3292d95`）：只改起草档案的合并规则：重要资料优先，会随时间变的栏目才新的在前，具体角色优先于「核心成员」，放不下的内容在卡上写明；真实模型验收 5 遍全过。发布检查 533 项测试在 Linux 通过，切换前备份 `backups/20261216T130933Z-pre-draft-merge-q81jfhz1`。
 - 上一版 `1.11.0-3292d95`（2026-12-16 12:44 切换，发布目录 `releases/coldstart-3292d95`，上一版 `1.10.1-ddf8c8e`）：上线冷启动 P5a–P5e（说明见 `docs/项目自动化/冷启动.md`）：新建的项目自动进入启动流程，已有项目的开关 `onboarding_mode`、`onboarding_existing_mode`、`absorb_requires_profile` 全部关闭；早报只发给负责该项目的人和 `NOTIFY_OPEN_IDS`。发布检查 527 项测试在 Linux 通过，库副本上新的定时推送不发任何卡片；切换前备份 `backups/20261216T044345Z-pre-coldstart-hbe1u15z`。真实模型验收一遍通过、一遍未过（见 CHANGELOG）。
 - 上一版 `1.10.1-ddf8c8e`（2026-12-16 10:15 切换，发布目录 `releases/suggestion-scope-ddf8c8e`，上一版 `1.10.0-9a1c009`）：洗盘建议卡片按 `access.review_projects` 只发本人可审的项目，混排时每条注明项目。
