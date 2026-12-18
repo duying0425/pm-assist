@@ -2882,8 +2882,8 @@ def _meeting_row(row) -> dict | None:
     return item
 
 
-def get_meeting(meeting_id: int) -> dict | None:
-    with closing(get_conn()) as conn:
+def get_meeting(meeting_id: int, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM meetings WHERE id=?", (meeting_id,)).fetchone()
     return _meeting_row(row)
 
@@ -3125,8 +3125,15 @@ def get_visible_meeting_action(conn, user: dict, item_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def set_meeting_action_todo(conn, item_id: int, todo_id: int) -> None:
+def set_meeting_action_todo(conn, item_id: int, todo_id: int | None) -> None:
     conn.execute("UPDATE meeting_items SET todo_id=? WHERE id=?", (todo_id, item_id))
+
+
+def candidate_status(project: str, fingerprint: str, *, conn=None) -> str | None:
+    """The newest candidate with this fingerprint: its status, or None when there is none."""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = find_candidate(conn, project, fingerprint)
+    return row["status"] if row else None
 
 
 def set_meeting_route(meeting_id: int, *, project: str = "", visibility: str = "project",

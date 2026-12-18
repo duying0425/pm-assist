@@ -223,7 +223,7 @@ async def _dedupe(project: str, changes: list[dict], now: datetime) -> tuple[lis
     usages: list[dict] = []
     checked = await reconcile.run(project, changes, model_call=absorb.call_model, calls_left=1,
                                   record_call=usages.append, now=now)
-    await asyncio.to_thread(reconcile.settle, checked, now)
+    await asyncio.to_thread(reconcile.settle, checked, project, now)
     return checked.proposals, checked.repeats(), usages
 
 

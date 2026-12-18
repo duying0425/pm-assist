@@ -1,7 +1,7 @@
 """Ledger write targets: the one place that checks and writes AI-proposed ledger changes.
 
 A proposal has the shape the model tools produce: `kind` is new_fact, new_todo, update_fact, update_todo,
-supersede_fact, merge_fact, merge_todo, new_person, update_person, new_schedule, update_profile (project_profile.py) or link_person
+supersede_fact, merge_fact, merge_todo, link_todo, new_person, update_person, new_schedule, update_profile (project_profile.py) or link_person
 (stakeholders.py). `from_proposal` turns it into a `Change` whose payload is the cleaned proposal (it keeps `kind`,
 so cards can render it), and `apply` writes it inside the caller's transaction. Each target type registers
 validate / apply / fingerprint / similar once. The chat tools, the review queue (candidates.py) and the older
@@ -291,11 +291,26 @@ def _meeting_action(raw: dict) -> dict | None:
             "item_id": item["id"]}
 
 
+def _link_validate(raw: dict, project: str) -> dict:
+    """关联：会议行动项说的就是这条已有待办，把会议记为它的出处，不新建、不改待办。"""
+    action = _meeting_action(raw)
+    if not action:
+        raise ValueError("link_todo 要带 meeting_action 或 meeting_item_id（会议行动项）")
+    todo = _existing("todo", raw, project)
+    label = f"M{action['meeting_id']}"
+    return {"id": todo["id"], "meeting_action": action, "entity_title": todo["title"],
+            "headline": f"关联到 #T{todo['id']} {todo['title'][:30]}",
+            "detail": f"会议 {label} 的行动项「{action['text'][:40]}」就是这条待办，记为它的出处，不新建",
+            "section": "merge"}
+
+
 def _todo_validate(op: str, raw: dict, project: str) -> dict:
     if op == "update":
         return _update("todo", raw, project)
     if op == "merge":
         return _merge_validate("todo", raw, project)
+    if op == "link":
+        return _link_validate(raw, project)
     clean = _new_entry(raw, default_priority="medium")
     for link in ("source_fact_id", "plan_id"):
         if raw.get(link):
@@ -317,6 +332,9 @@ def _todo_apply(op: str, payload: dict, *, project: str, actor: str, conn) -> in
         return _apply_update("todos", payload, conn)
     if op == "merge":
         return _merge_apply("todo", payload, conn)
+    if op == "link":
+        import meetings
+        return meetings.link_action_todo(actor, payload["meeting_action"], payload["id"], project=project, conn=conn)
     fields = {key: payload[key] for key in _TODO_FIELDS if payload.get(key) not in (None, "")}
     fields["source"] = "ai"
     if payload.get("meeting_action"):
@@ -329,11 +347,18 @@ def meeting_action_fingerprint(action: dict) -> str:
     return f"meeting:{action['meeting_id']}:{digest(action['owner'], action['due'], action['text'])}"
 
 
+def link_fingerprint(action: dict, todo_id: int) -> str:
+    """关联建议带上待办编号：关联到这条被忽略了，换一条相近的还能再提。"""
+    return f"{meeting_action_fingerprint(action)}:link:T{todo_id}"
+
+
 def _todo_fingerprint(op: str, payload: dict) -> str:
     if op == "update":
         return _update_fingerprint("todo", payload)
     if op == "merge":
         return _merge_fingerprint("todo", payload)
+    if op == "link":
+        return link_fingerprint(payload["meeting_action"], payload["id"])
     if payload.get("meeting_action"):
         return meeting_action_fingerprint(payload["meeting_action"])
     return f"todo:add:{digest(payload['title'])}"
@@ -342,7 +367,7 @@ def _todo_fingerprint(op: str, payload: dict) -> str:
 def _todo_similar(op: str, payload: dict, project: str) -> dict | None:
     if op == "update":
         return _unchanged("todo", payload)
-    if op == "merge":
+    if op in ("merge", "link"):
         return None
     return near("todo", payload["title"], project)
 
@@ -500,6 +525,9 @@ def _with_merge_undo(target_type: str) -> Callable[..., None]:
     def undo(op: str, payload: dict, *, project: str, target_id: int | None, actor: str, conn) -> None:
         if op == "merge":
             return _undo_merge(target_type, payload, conn)
+        if op == "link":
+            import meetings
+            return meetings.unlink_action_todo(payload["meeting_action"], payload["id"], conn=conn)
         return plain(op, payload, project=project, target_id=target_id, actor=actor, conn=conn)
 
     return undo
@@ -641,7 +669,7 @@ def _schedule_fingerprint(op: str, payload: dict) -> str:
     return f"schedule:{payload['open_id']}:{digest(payload['prompt'], json.dumps(payload['rule'], sort_keys=True))}"
 
 
-register(Target("todo", {"new_todo": "add", "update_todo": "update", "merge_todo": "merge"},
+register(Target("todo", {"new_todo": "add", "update_todo": "update", "merge_todo": "merge", "link_todo": "link"},
                 _todo_validate, _todo_apply, _todo_fingerprint, _todo_similar, undo=_with_merge_undo("todo")))
 register(Target("fact", {"new_fact": "add", "update_fact": "update", "supersede_fact": "supersede",
                          "merge_fact": "merge"},

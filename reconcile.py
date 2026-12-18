@@ -12,10 +12,14 @@
 
 改已有条目的建议（update、supersede、merge 等）不在这里比。
 
+会议行动项（带 ``meeting_action`` 的新增待办）是会议原话，同一件事已有待办时不新建，而是关联过去，会议就成了那条
+待办的又一个出处：和一条待办基本一样（在用的，或近期关闭的）就自动关联；只是像，提一条「关联到 #T…」的待审建议
+（link_todo），不调模型；这条关联被忽略或撤回过的，改按新增待办提，卡上标可能重复。
+
 三个入口，各来源按自己的情况选：
 - ``check``：只做比对，不调模型、不写库，逐条给结论。对话工具拿它当场退回重复的、提示相近的。
 - ``run``：比对加最多一次模型调用。洗盘、资料吸收、会议 AI 建议、基线建档用它。
-- ``screen``：比对后直接定（像的按新的提），顺手记印证。candidates.queue 入队前都过它，任何后台来源都不会漏。
+- ``screen``：比对后直接定（像的按新的提），顺手记印证、关联行动项。candidates.queue 入队前都过它，任何后台来源都不会漏。
 阈值和「像不像」的判断在 similarity.py，各处共用。
 """
 from __future__ import annotations
@@ -27,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import db
+import ledger
 import settings
 import similarity
 
@@ -67,11 +72,13 @@ class Result:
     verified: dict[str, list[int]] = field(default_factory=lambda: {"facts": [], "todos": []})
     dropped: list[str] = field(default_factory=list)
     calls: int = 0                                                            # 用掉的模型调用次数
+    links: list[tuple[dict, int]] = field(default_factory=list)              # 会议行动项 → 已有待办，settle 时关联
 
     def repeats(self) -> list[str]:
-        """没再提的原因，含印证了已有条目的（洗盘、吸收的统计用）。"""
+        """没再提的原因，含印证了已有条目、关联了已有待办的（洗盘、吸收的统计用）。"""
         return [*self.dropped, *(f"和已有的 {_PREFIX[table]}{number} 是同一件，没再提"
-                                 for table, ids in self.verified.items() for number in dict.fromkeys(ids))]
+                                 for table, ids in self.verified.items() for number in dict.fromkeys(ids)),
+                *(f"会议行动项「{action['text'][:20]}」就是 #T{todo_id}，关联过去，没新建" for action, todo_id in self.links)]
 
 
 @dataclass(frozen=True)
@@ -200,12 +207,33 @@ def check(project: str, proposals: list[dict], *, now: datetime | None = None, r
 def _settle_same(out: Result, verdict: Verdict) -> None:
     title = str(verdict.proposal.get("title") or "")[:20]
     match = verdict.match
+    action = verdict.proposal.get("meeting_action")
+    if action and match.table == "todos":
+        out.links.append((action, match.number))
+        if match.live:
+            out.verified["todos"].append(match.number)
+        return
     if match.live:
         out.verified[match.table].append(match.number)
     elif match.table:
         out.dropped.append(f"「{title}」和{match.state}的 {match.ref} 是同一件")
     else:
         out.dropped.append(f"「{title}」之前提过（{match.state}）")
+
+
+def _link(verdict: Verdict, project: str, revive: bool) -> dict | None:
+    """像某条待办的会议行动项：提「关联到」那条待办的建议。没有像的待办，或这条关联被人忽略、撤回过（过期、失败的
+    在重新起草时可以再提），返回 None，按新增待办提。"""
+    action = verdict.proposal.get("meeting_action")
+    todo = next((item for item in verdict.near if item.table == "todos"), None)
+    if not action or not todo:
+        return None
+    status = db.candidate_status(project, ledger.link_fingerprint(action, todo.number))
+    if status and status not in ("pending", "approved") and not (revive and status in UNDECIDED):
+        return None
+    keep = {key: value for key, value in verdict.proposal.items()
+            if key in ("evidence", "origin_ref", "reason", "meeting_action")}
+    return {**keep, "kind": "link_todo", "id": f"T{todo.number}"}
 
 
 async def run(project: str, proposals: list[dict], *,
@@ -221,7 +249,11 @@ async def run(project: str, proposals: list[dict], *,
         if verdict.kind == "same":
             _settle_same(out, verdict)
         elif verdict.kind == "near":
-            unsure.append((verdict.proposal, verdict.near))
+            link = await asyncio.to_thread(_link, verdict, project, revive)
+            if link:
+                out.proposals.append(link)
+            else:
+                unsure.append((verdict.proposal, verdict.near))
         else:
             out.proposals.append(verdict.proposal)
     decisions = {}
@@ -233,12 +265,21 @@ async def run(project: str, proposals: list[dict], *,
     return out
 
 
-def settle(result: Result, now: datetime | None = None, *, conn=None) -> None:
-    """记印证：和在用条目是同一件的，只刷新它的核对时间。"""
+def settle(result: Result, project: str, now: datetime | None = None, *, conn=None) -> None:
+    """记结论：和在用条目是同一件的，只刷新它的核对时间；会议行动项关联到它说的那条待办。"""
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for table, ids in result.verified.items():
         if ids:
             db.mark_verified(table, sorted(set(ids)), stamp, conn=conn)
+    link_actions(project, result.links, conn=conn)
+
+
+def link_actions(project: str, links: list[tuple[dict, int]], *, conn=None) -> int:
+    """会议行动项关联到对账认定的那条待办（基本一样的才在这里，像的走待审建议）。返回关联上的条数。"""
+    if not links:
+        return 0
+    import meetings   # meetings 经 absorb、candidates 引用本模块
+    return sum(meetings.auto_link_action(action, todo_id, project=project, conn=conn) for action, todo_id in links)
 
 
 def screen(project: str, proposals: list[dict], *, now: datetime | None = None, revive: bool = False) -> Result:
@@ -248,8 +289,9 @@ def screen(project: str, proposals: list[dict], *, now: datetime | None = None, 
         if verdict.kind == "same":
             _settle_same(out, verdict)
         else:
-            out.proposals.append(verdict.proposal)
-    settle(out, now)
+            link = _link(verdict, project, revive) if verdict.kind == "near" else None
+            out.proposals.append(link or verdict.proposal)
+    settle(out, project, now)
     return out
 
 

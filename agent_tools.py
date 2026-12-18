@@ -545,8 +545,8 @@ def query_people(args, ctx):
 
 # ── 交互工具 ────────────────────────────────────────────────────
 
-_LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo", "merge_todo", "merge_fact", "update_profile",
-                 "link_person")
+_LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo", "merge_todo", "merge_fact", "link_todo",
+                 "update_profile", "link_person")
 _NOUNS = {"todos": "待办", "facts": "事项"}
 
 
@@ -560,7 +560,16 @@ def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[
     dropped, similar = set(), []
     for (index, clean), verdict in zip(adds, verdicts):
         match = verdict.match
-        if verdict.kind == "same" and match.live:
+        action = clean.get("meeting_action")
+        todo = next((item for item in [match, *verdict.near] if item and item.table == "todos"), None)
+        link = (f"link_todo（id {todo.ref.lstrip('#')}，meeting_item_id {action.get('item_id') or ''}）"
+                if action and todo else "")
+        if link and verdict.kind == "same":
+            # 会议行动项说的就是已有待办：不新建，关联过去（会议记为那条待办的出处）
+            reason = (f"这条会议行动项和{todo.state}的待办 {todo.ref}「{todo.title[:30]}」是同一件，不要新建，改用 {link}"
+                      "把会议记为那条待办的出处；要补进展或改日期、负责人，另加 update_todo。")
+            match = todo
+        elif verdict.kind == "same" and match.live:
             reason = (f"和已有的{_NOUNS[match.table]} {match.ref}「{match.title[:30]}」是同一件，不要再新增。要补充进展或改"
                       f"负责人、日期，用 update_{'todo' if match.table == 'todos' else 'fact'}（field note|owner|due_date）。")
         elif verdict.kind == "same" and match.table:
@@ -573,7 +582,8 @@ def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[
         else:
             if verdict.kind == "near":
                 similar.append({"index": index, "similar_to": [f"{item.ref}（{item.state}）{item.title[:30]}"
-                                                               for item in verdict.near]})
+                                                               for item in verdict.near]}
+                               | ({"hint": f"如果这条行动项说的就是 {todo.ref}，撤回新增，改用 {link}"} if link else {}))
             continue
         dropped.add(index)
         rejected.append({"index": index, "existing": match.ref, "reason": reason})
@@ -588,6 +598,7 @@ def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[
       "update_fact / update_todo：id、field（owner|priority|due_date|status|note）、value；"
       "merge_todo / merge_fact：keep_id（保留的那条，选信息最全的）、merge_ids（重复的编号列表），可带 append_text"
       "（并入时补充的说明）；"
+      "link_todo：id（已有待办 T 编号）、meeting_item_id（会议行动项）——会议行动项说的就是已有待办时用它，不新建；"
       "update_profile：field（档案栏目名）、value；"
       "link_person：person（P 编号或姓名）、role，可带 side、duty、influence、new_person。"
       "被退回时按 reason 改正。",
@@ -605,8 +616,9 @@ def propose_ledger_changes(args, ctx):
         try:
             if not isinstance(item, dict) or item.get("kind") not in _LEDGER_KINDS:
                 raise ValueError("kind 只能是 " + "、".join(_LEDGER_KINDS))
-            clean = ledger.from_proposal({k: v for k, v in item.items() if k != "meeting_item_id"}, project).payload
-            if clean["kind"] == "new_todo" and item.get("meeting_item_id") is not None:
+            raw = {k: v for k, v in item.items() if k != "meeting_item_id"}
+            if item["kind"] in ("new_todo", "link_todo") and item.get("meeting_item_id") is not None:
+                # 会议行动项先按提问人能看到的范围查一遍，再交给台账校验（新建待办，或关联到已有待办）
                 if not _meeting_offer(ctx):
                     raise ValueError("会议行动项请在私聊中查询后再提出入库建议。")
                 value = str(item["meeting_item_id"])
@@ -621,8 +633,10 @@ def propose_ledger_changes(args, ctx):
                     continue
                 if action_id in action_ids:
                     raise ValueError("该行动项已在待审建议里，请提示用户在卡片上确认或发 /inbox 查看。")
-                clean = ledger.from_proposal({**clean, "meeting_item_id": action_id}, project).payload
-                action_ids.add(action_id)
+                raw["meeting_item_id"] = action_id
+            clean = ledger.from_proposal(raw, project).payload
+            if clean.get("meeting_action"):
+                action_ids.add(clean["meeting_action"]["item_id"])
             accepted.append((index, clean))
         except (ValueError, workspace.WorkspaceError) as exc:
             rejected.append({"index": index, "reason": str(exc)})
