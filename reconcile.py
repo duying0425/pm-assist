@@ -1,15 +1,22 @@
-"""对账：新提的待办、事项先和已有的比一遍，同一件事不重复新增。
+"""对账：新提的待办、事项先和已有的比一遍，同一件事不重复新增。台账是大脑，资料、会议、对话、洗盘都往里提新东西，
+说法难免重复，由这里统一判断。
 
-比对对象是本项目台账（所有状态）和近 90 天提过的建议（待审、已处理的）。分三档，阈值可在后台改：
+比对对象：本项目在用的待办和事项；``reconcile_closed_days`` 天内完成、作废、归档的（更早的不比，周期性的事可以再提）；
+近 90 天提过、还没入库的建议（待审、已忽略、已过期……）。分三档，阈值可在后台改：
 
-- 基本一样（≥ ``reconcile_same``）：台账里已有的算印证，只刷新核对时间；之前提过或被忽略的不再提。
-  字母数字对不上（A 样 / B 样、719 / 720）或日期、负责人不同的不算一样，按「像」处理。
-- 像（≥ ``reconcile_near``）：一次模型调用判断整批，答 add（新的）/ merge（并入已有，写一句进展或改日期、负责人）/
-  noop（重复，不提）。没有额度或调用失败时按新的处理。
+- 基本一样（≥ ``reconcile_same``）：在用的算印证，只刷新核对时间；近期关闭的、之前提过或被忽略的不再提。
+  字母数字对不上（A 样 / B 样、719 / 720）或负责人、日期和在用条目不同的不算一样，按「像」处理。
+- 像（≥ ``reconcile_near``）：有模型额度时一次调用判断整批，答 add（新的）/ merge（并入已有，写一句进展或改日期、
+  负责人）/ noop（重复，不提）；没有额度、调用失败或调用方不给模型时按新的提，待审卡上标「可能重复」。
 - 不像：直接按新的提。
 
-改已有条目的建议（update、supersede 等）不在这里比。基线建档和洗盘（reports.run_review）用它；日常吸收改用它属于
-吸收方案 P2。阈值和「像不像」的判断在 similarity.py，各处共用。
+改已有条目的建议（update、supersede、merge 等）不在这里比。
+
+三个入口，各来源按自己的情况选：
+- ``check``：只做比对，不调模型、不写库，逐条给结论。对话工具拿它当场退回重复的、提示相近的。
+- ``run``：比对加最多一次模型调用。洗盘、资料吸收、会议 AI 建议、基线建档用它。
+- ``screen``：比对后直接定（像的按新的提），顺手记印证。candidates.queue 入队前都过它，任何后台来源都不会漏。
+阈值和「像不像」的判断在 similarity.py，各处共用。
 """
 from __future__ import annotations
 
@@ -19,19 +26,27 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-import absorb
 import db
+import settings
 import similarity
 
 log = logging.getLogger(__name__)
 
 SAME, NEAR = similarity.SAME, similarity.NEAR   # 声明在 similarity.py；这里留名字给已有调用
+CLOSED_DAYS = settings.define(
+    "reconcile_closed_days", group="资料吸收", label="对账：近期关闭的也算重复", kind="int", default=14, minimum=0,
+    maximum=90, unit="天",
+    description="新提的待办、事项和这么多天内完成、作废、归档的条目基本一样时不再提，洗盘也把这期间关闭的待办给模型看。"
+                "更早关闭的不比，周期性的事可以照常再提。0 表示只和在用的、提过的建议比。")
 
 HISTORY_DAYS = 90
 MAX_TOKENS = 3000
+UNDECIDED = ("expired", "failed")   # 和 candidates.UNDECIDED 一致：没人做过决定的建议
 _ADDS = {"new_todo": "todos", "new_fact": "facts"}
 _UPDATES = {"todos": "update_todo", "facts": "update_fact"}
 _PREFIX = {"todos": "T", "facts": "F"}
+_LIVE = {"todos": "open", "facts": "active"}
+_CLOSED = {"done": "已完成", "cancelled": "已作废", "resolved": "已解决", "archived": "已归档", "superseded": "已替代"}
 _SUGGESTED = {"pending": "待审", "approved": "已入库", "ignored": "已忽略", "expired": "已过期", "failed": "未入库",
               "reverted": "入库后已撤回"}
 
@@ -51,10 +66,16 @@ class Result:
     proposals: list[dict] = field(default_factory=list)                       # 要送审的（新增，或改成更新已有的）
     verified: dict[str, list[int]] = field(default_factory=lambda: {"facts": [], "todos": []})
     dropped: list[str] = field(default_factory=list)
+    calls: int = 0                                                            # 用掉的模型调用次数
+
+    def repeats(self) -> list[str]:
+        """没再提的原因，含印证了已有条目的（洗盘、吸收的统计用）。"""
+        return [*self.dropped, *(f"和已有的 {_PREFIX[table]}{number} 是同一件，没再提"
+                                 for table, ids in self.verified.items() for number in dict.fromkeys(ids))]
 
 
 @dataclass(frozen=True)
-class _Known:
+class Known:
     """一条已有的：台账条目（table 有值）或提过的建议。"""
     label: str
     title: str
@@ -63,21 +84,51 @@ class _Known:
     state: str
     table: str = ""
     number: int = 0
+    live: bool = False      # 在用的台账条目（未完成的待办、在用的事项）
+
+    @property
+    def ref(self) -> str:
+        """给人看的编号：#T12、#34，建议是「建议 5」。"""
+        if not self.table:
+            return self.label.replace("建议", "建议 ")
+        return f"#T{self.number}" if self.table == "todos" else f"#{self.number}"
 
 
-def _known(project: str, now: datetime) -> list[_Known]:
-    rows = [(table, row) for table, listed in (("todos", db.list_todos(status=None, project=project)),
-                                               ("facts", db.list_facts(status=None, project=project)))
-            for row in map(dict, listed)]
-    found = [_Known(f"{_PREFIX[table]}{row['id']}", row["title"], row.get("owner") or "", str(row.get("due_date") or "")[:10],
-                    row["status"], table, row["id"]) for table, row in rows]
-    since = (now - timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+@dataclass
+class Verdict:
+    """一条建议的比对结论。kind：other（不是新增，不比）、new、same（基本一样，match 是那条）、near（像，near 是候选）。"""
+    proposal: dict
+    kind: str
+    match: Known | None = None
+    near: list[Known] = field(default_factory=list)
+
+
+def closed_since(now: datetime) -> str | None:
+    """近期关闭从哪天算起（和台账 updated_at 一样是本机时间）；设为 0 天时为 None。"""
+    days = CLOSED_DAYS.get()
+    return (now.astimezone() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S") if days > 0 else None
+
+
+def _known(project: str, now: datetime, *, revive: bool = False) -> list[Known]:
+    since_closed = closed_since(now)
+    found = []
+    for table, listed in (("todos", db.list_todos(status=None, project=project)),
+                          ("facts", db.list_facts(status=None, project=project))):
+        for row in map(dict, listed):
+            live = row["status"] == _LIVE[table]
+            if not live and (not since_closed or str(row.get("updated_at") or "") < since_closed):
+                continue
+            found.append(Known(f"{_PREFIX[table]}{row['id']}", row["title"], row.get("owner") or "",
+                               str(row.get("due_date") or "")[:10],
+                               "在用" if live else _CLOSED.get(row["status"], row["status"]), table, row["id"], live))
+    since = (now - timedelta(days=HISTORY_DAYS)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for item in db.list_candidates(projects=[project], status=None):
         payload = item["payload"]
-        # 已入库的已经在台账里比过了
-        if payload.get("kind") in _ADDS and item["status"] != "approved" and item["created_at"] >= since:
-            found.append(_Known(f"建议{item['id']}", payload.get("title", ""), payload.get("owner", ""),
-                                payload.get("due_date", ""), _SUGGESTED.get(item["status"], item["status"])))
+        # 已入库的已经在台账里比过了；重新起草时，没人做过决定的可以再提
+        if (payload.get("kind") in _ADDS and item["status"] != "approved" and item["created_at"] >= since
+                and not (revive and item["status"] in UNDECIDED)):
+            found.append(Known(f"建议{item['id']}", payload.get("title", ""), payload.get("owner", ""),
+                               payload.get("due_date", ""), _SUGGESTED.get(item["status"], item["status"])))
     return found
 
 
@@ -85,8 +136,8 @@ _marks = similarity.marks
 alike = similarity.alike
 
 
-def _news(proposal: dict, known: _Known) -> bool:
-    """标题基本一样，但负责人或日期和已有的不同：可能是更新，不能当重复丢掉。"""
+def _news(proposal: dict, known: Known) -> bool:
+    """标题基本一样，但负责人或日期和在用条目不同：可能是更新，不能当重复丢掉。"""
     return any(new and new != old for new, old in ((str(proposal.get("owner") or ""), known.owner),
                                                    (str(proposal.get("due_date") or "")[:10], known.due)))
 
@@ -101,7 +152,7 @@ def _repeats(one: dict, other: dict) -> bool:
             and alike(str(one.get("value") or ""), str(other.get("value") or "")))
 
 
-def _within(proposals: list[dict], out: Result) -> list[dict]:
+def _within(proposals: list[dict], dropped: list[str]) -> list[dict]:
     """同一批里几份资料提到同一件事的只留一条：留资料日期最新的，它没写的负责人、日期由其他几条补上。"""
     def dated(proposal: dict) -> str:
         return str((proposal.get("evidence") or {}).get("date") or "")
@@ -115,40 +166,95 @@ def _within(proposals: list[dict], out: Result) -> list[dict]:
         for key in ("owner", "due_date", "priority"):
             if proposal.get(key) and not same.get(key):
                 same[key] = proposal[key]
-        out.dropped.append(f"「{str(proposal.get('title') or proposal.get('value') or '')[:20]}」几份资料都提到，合成一条")
+        dropped.append(f"「{str(proposal.get('title') or proposal.get('value') or '')[:20]}」几份资料都提到，合成一条")
     return kept
 
 
-async def run(project: str, proposals: list[dict], *, model_call: Callable[..., Awaitable[tuple[str, dict]]],
-              calls_left: int, record_call: Callable[[dict], None], now: datetime | None = None) -> Result:
-    """对一批建议对账：先合并批内重复的，再和台账、提过的建议比。非新增的原样放行；最多用一次模型调用。"""
+def _verdict(proposal: dict, index: similarity.Index, known: list[Known]) -> Verdict:
+    if proposal.get("kind") not in _ADDS:
+        return Verdict(proposal, "other")
+    title = str(proposal.get("title") or "")
+    near = [(known[hit.key], hit.score) for hit in index.nearest(title, 4) if hit.score >= NEAR.get()]
+    same = next((item for item, score in near if score >= SAME.get() and _marks(item.title) == _marks(title)
+                 and not (item.live and _news(proposal, item))), None)
+    if same:
+        return Verdict(proposal, "same", same, [item for item, _ in near])
+    if near:
+        return Verdict(proposal, "near", None, [item for item, _ in near])
+    return Verdict(proposal, "new")
+
+
+def check(project: str, proposals: list[dict], *, now: datetime | None = None, revive: bool = False,
+          dropped: list[str] | None = None, merge_batch: bool = True) -> list[Verdict]:
+    """只比对，不调模型、不写库：先合并批内重复的（原因记进 dropped；merge_batch=False 时不合并，结论和
+    proposals 一一对应），再逐条给结论。"""
     now = now or datetime.now(timezone.utc)
-    known = await asyncio.to_thread(_known, project, now)
+    batch = _within(proposals, dropped if dropped is not None else []) if merge_batch else list(proposals)
+    if not any(item.get("kind") in _ADDS for item in batch):
+        return [Verdict(item, "other") for item in batch]
+    known = _known(project, now, revive=revive)
     index = similarity.Index(list(enumerate(item.title for item in known)))
-    out, unsure = Result(), []
-    for proposal in _within(proposals, out):
-        if proposal.get("kind") not in _ADDS:
-            out.proposals.append(proposal)
-            continue
-        title = str(proposal.get("title") or "")
-        near = [(known[hit.key], hit.score) for hit in index.nearest(title, 4) if hit.score >= NEAR.get()]
-        same = next((item for item, score in near if score >= SAME.get() and _marks(item.title) == _marks(title)
-                     and not (item.table and _news(proposal, item))), None)
-        if same and same.table:
-            out.verified[same.table].append(same.number)
-        elif same:
-            out.dropped.append(f"「{title[:20]}」之前提过（{same.state}）")
-        elif near:
-            unsure.append((proposal, [item for item, _ in near]))
+    return [_verdict(item, index, known) for item in batch]
+
+
+def _settle_same(out: Result, verdict: Verdict) -> None:
+    title = str(verdict.proposal.get("title") or "")[:20]
+    match = verdict.match
+    if match.live:
+        out.verified[match.table].append(match.number)
+    elif match.table:
+        out.dropped.append(f"「{title}」和{match.state}的 {match.ref} 是同一件")
+    else:
+        out.dropped.append(f"「{title}」之前提过（{match.state}）")
+
+
+async def run(project: str, proposals: list[dict], *,
+              model_call: Callable[..., Awaitable[tuple[str, dict]]] | None = None, calls_left: int = 1,
+              record_call: Callable[[dict], None] | None = None, now: datetime | None = None,
+              revive: bool = False) -> Result:
+    """对一批建议对账：先合并批内重复的，再和已有的比。非新增的原样放行；像的最多用一次模型调用判断（没有 model_call
+    或额度时按新的提）。不写库：印证的编号在 verified 里，由调用方用 settle 记。"""
+    out = Result()
+    verdicts = await asyncio.to_thread(check, project, proposals, now=now, revive=revive, dropped=out.dropped)
+    unsure = []
+    for verdict in verdicts:
+        if verdict.kind == "same":
+            _settle_same(out, verdict)
+        elif verdict.kind == "near":
+            unsure.append((verdict.proposal, verdict.near))
         else:
-            out.proposals.append(proposal)
-    decisions = await _ask(unsure, model_call, record_call) if unsure and calls_left > 0 else {}
+            out.proposals.append(verdict.proposal)
+    decisions = {}
+    if unsure and model_call and calls_left > 0:
+        decisions = await _ask(unsure, model_call, record_call or (lambda usage: None))
+        out.calls = 1
     for number, (proposal, near) in enumerate(unsure, 1):
         _apply(out, proposal, near, decisions.get(number, {}))
     return out
 
 
-async def _ask(unsure: list[tuple[dict, list[_Known]]], model_call, record_call) -> dict[int, dict]:
+def settle(result: Result, now: datetime | None = None, *, conn=None) -> None:
+    """记印证：和在用条目是同一件的，只刷新它的核对时间。"""
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for table, ids in result.verified.items():
+        if ids:
+            db.mark_verified(table, sorted(set(ids)), stamp, conn=conn)
+
+
+def screen(project: str, proposals: list[dict], *, now: datetime | None = None, revive: bool = False) -> Result:
+    """不调模型的对账，结论直接定：基本一样的不提（在用的记印证），像的按新的提（待审卡上标可能重复）。"""
+    out = Result()
+    for verdict in check(project, proposals, now=now, revive=revive, dropped=out.dropped):
+        if verdict.kind == "same":
+            _settle_same(out, verdict)
+        else:
+            out.proposals.append(verdict.proposal)
+    settle(out, now)
+    return out
+
+
+async def _ask(unsure: list[tuple[dict, list[Known]]], model_call, record_call) -> dict[int, dict]:
+    import absorb   # absorb 经 candidates 引用本模块，这里晚一点再引
     lines = []
     for number, (proposal, near) in enumerate(unsure, 1):
         lines.append(f"新条目 {number}：{_line(proposal)}\n相似的已有条目：" + "".join(
@@ -176,18 +282,14 @@ def _line(proposal: dict) -> str:
     return " · ".join(filter(None, parts))
 
 
-def _apply(out: Result, proposal: dict, near: list[_Known], decision: dict) -> None:
+def _apply(out: Result, proposal: dict, near: list[Known], decision: dict) -> None:
     target = next((item for item in near if item.label == str(decision.get("n") or "").strip().lstrip("#")), None)
     kind = decision.get("decision")
     if kind == "noop" and (target or len(near) == 1):
-        target = target or near[0]
-        if target.table:
-            out.verified[target.table].append(target.number)
-        else:
-            out.dropped.append(f"「{str(proposal['title'])[:20]}」之前提过（{target.state}）")
+        _settle_same(out, Verdict(proposal, "same", target or near[0]))
         return
-    if kind != "merge" or not target or not target.table:
-        out.proposals.append(proposal)   # 新的、判断不了，或像的只是一条还没入库的建议
+    if kind != "merge" or not target or not target.live:
+        out.proposals.append(proposal)   # 新的、判断不了，或像的是一条已关闭的条目、还没入库的建议
         return
     keep = {key: value for key, value in proposal.items() if key in ("evidence", "origin_ref", "importance", "reason")}
     base = {**keep, "kind": _UPDATES[target.table], "id": target.number}

@@ -132,8 +132,44 @@ def todo_add(args, principal, conn):
             if not fact or fact.get("project") != project:
                 raise OpError("not_found", f"找不到{label} #{args[key]}")
             fields[key] = args[key]
+    similar = ledger.near("todo", fields["title"], project)
     todo_id = db.add_todo(project=project, source="manual", conn=conn, **fields)
-    return {"id": todo_id, "ref": f"#T{todo_id}", "project": project, "item": db.get_todo(todo_id, conn=conn)}
+    return _with_similar({"id": todo_id, "ref": f"#T{todo_id}", "project": project,
+                          "item": db.get_todo(todo_id, conn=conn)}, similar)
+
+
+def _with_similar(result: dict, similar: dict | None) -> dict:
+    """新建前在用的里已有像的：照建，但在结果里带上那条，命令回复和外部 AI 都能提醒人是否要合并（todo.merge）。"""
+    return {**result, "similar": similar} if similar else result
+
+
+def _merge(kind: str, args: dict, principal: Principal, conn) -> dict:
+    """合并重复条目：和待审建议里的 merge_todo / merge_fact 是同一套校验和写法（ledger），这里由人直接执行并记审计。"""
+    keep = item(kind, args["keep_id"], principal)
+    _same_project(keep, args)
+    project = keep["project"]
+    try:
+        change = ledger.from_proposal({"kind": f"merge_{kind}", "keep_id": keep["id"], "merge_ids": args["merge_ids"],
+                                       "append_text": args.get("append_text", "")}, project)
+    except ValueError as exc:
+        raise OpError("invalid_argument", str(exc)) from None
+    ledger.apply(change, project=project, actor=principal.user.get("open_id", ""), conn=conn)
+    merged = change.payload["merge_ids"]
+    return {"id": keep["id"], "ref": _ref(kind, keep["id"]), "project": project, "before": keep,
+            "merged": [_ref(kind, number) for number in merged], "item": _GETTERS[kind](keep["id"], conn=conn)}
+
+
+_MERGE_PARAMS = {"keep_id": {"type": "integer", "description": "保留的那条（选信息最全的）"},
+                 "merge_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 20,
+                               "description": "重复的条目编号"},
+                 "append_text": {"type": "string", "maxLength": 1000, "description": "并入时补充到保留条目的说明"},
+                 "project": _SAME_PROJECT}
+
+
+@op("todo.merge", "合并重复的待办：保留 keep_id 那条，merge_ids 里的作废并注明合到哪条，来源写进保留条目的正文。",
+    _MERGE_PARAMS, required=("keep_id", "merge_ids"), mode="write", allow=staff)
+def todo_merge(args, principal, conn):
+    return _merge("todo", args, principal, conn)
 
 
 @op("todo.update", "修改待办的标题、正文、优先级、负责人、截止日期或状态（open、done、cancelled）。",
@@ -211,9 +247,17 @@ _FACT_FIELDS = {"type": {"type": "string", "enum": ledger.FACT_TYPES},
 def fact_add(args, principal, conn):
     project = write_project(principal, args.get("project", ""))
     fields = ledger.clean_edit("fact", args, creating=True)
+    similar = ledger.near("fact", fields["title"], project, fact_type=fields["type"])
     fact_id = db.add_fact(fields.pop("type"), fields.pop("title"), fields.pop("body", ""), project=project,
                           source="manual", conn=conn, **fields)
-    return {"id": fact_id, "ref": f"#{fact_id}", "project": project, "item": db.get_fact(fact_id, conn=conn)}
+    return _with_similar({"id": fact_id, "ref": f"#{fact_id}", "project": project,
+                          "item": db.get_fact(fact_id, conn=conn)}, similar)
+
+
+@op("fact.merge", "合并重复的事项：保留 keep_id 那条，merge_ids 里的归档并注明合到哪条，来源写进保留条目的正文。",
+    _MERGE_PARAMS, required=("keep_id", "merge_ids"), mode="write", allow=staff)
+def fact_merge(args, principal, conn):
+    return _merge("fact", args, principal, conn)
 
 
 @op("fact.update", "修改事项的类型、标题、正文、优先级、负责人、截止日期或状态（active、resolved、archived）。",

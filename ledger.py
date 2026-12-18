@@ -344,7 +344,14 @@ def _todo_similar(op: str, payload: dict, project: str) -> dict | None:
         return _unchanged("todo", payload)
     if op == "merge":
         return None
-    return _near_entry("todo", payload["title"], db.list_todos(status="open", project=project))
+    return near("todo", payload["title"], project)
+
+
+def near(target_type: str, title: str, project: str, *, fact_type: str = "") -> dict | None:
+    """要新建的条目和本项目在用的哪条像：{"ref", "note"} 或 None。人手建条目、外部接口用它提个醒，不拦。"""
+    rows = (db.list_todos(status="open", project=project) if target_type == "todo"
+            else db.list_facts(fact_type, status="active", project=project))
+    return _near_entry(target_type, title, rows)
 
 
 def _near_entry(target_type: str, title: str, rows) -> dict | None:
@@ -416,7 +423,7 @@ def _fact_similar(op: str, payload: dict, project: str) -> dict | None:
         return _unchanged("fact", payload)
     if op in ("supersede", "merge"):
         return None
-    return _near_entry("fact", payload["title"], db.list_facts(payload["type"], status="active", project=project))
+    return near("fact", payload["title"], project, fact_type=payload["type"])
 
 
 # 合并：同一件事记成了几条（事项或待办）。保留一条（keep_id），其余退出使用（事项归档、待办作废）并注明合到哪条；

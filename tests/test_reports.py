@@ -254,7 +254,7 @@ class DuplicateInputTests(unittest.TestCase):
         done = db.add_todo("提交测试报告", project="719")
         db.update_todo(done, status="cancelled")
         self.assertIn("提交测试报告", reports.build_input("719").text)
-        db.set_setting("review_closed_days", "0")
+        db.set_setting("reconcile_closed_days", "0")
         self.assertNotIn("提交测试报告", reports.build_input("719").text)
 
 

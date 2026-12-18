@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 
 import absorb
 import ai_client
@@ -47,11 +47,6 @@ INPUT_CHARS = settings.define(
 MAX_CHANGES = settings.define(
     "review_max_changes", group="AI 洗盘", label="每次最多改动建议", kind="int", default=20, minimum=0, maximum=100,
     unit="条", description="一次洗盘最多提出多少条台账改动（进待审建议，或直接清洗时自动入库）。0 表示只写报告。")
-CLOSED_DAYS = settings.define(
-    "review_closed_days", group="AI 洗盘", label="参考近期关闭的待办", kind="int", default=14, minimum=0, maximum=90,
-    unit="天",
-    description="洗盘时把这么多天内完成或作废的待办标题也给模型看，免得把刚做完的事再提成新待办。0 表示不带。"
-                "不管这里怎么设，新提的待办入队前都会和全部台账、近 90 天的建议对账去重。")
 KEEP_DAYS = settings.define(
     "report_keep_days", group="AI 洗盘", label="报告保留", kind="int", default=180, minimum=7, maximum=3650,
     unit="天", description="洗盘和状态汇报的运行记录保留多少天（每天备份时清理）。")
@@ -140,10 +135,9 @@ def _pending_lines(project: str) -> list[str]:
 
 
 def _closed_lines(project: str, now: datetime) -> list[str]:
-    days = CLOSED_DAYS.get()
-    if days <= 0:
+    since = reconcile.closed_since(now)
+    if not since:
         return []
-    since = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
     return [f"T{row['id']} [{'已完成' if row['status'] == 'done' else '已作废'} {(row['updated_at'] or '')[:10]}]"
             f" {row['title'][:60]}" for row in db.closed_todos(project, since, limit=_LIST_CAP)]
 
@@ -221,21 +215,16 @@ def _start(project: str, kind: str, *, trigger: str, requested_by: str, run_mode
 
 
 async def _dedupe(project: str, changes: list[dict], now: datetime) -> tuple[list[dict], list[str], list[dict]]:
-    """新提的待办、事项先和全部台账、近 90 天的建议对账（reconcile.run，最多一次模型调用）：基本一样的不再提，
-    像的由模型判断新增、并入已有（改成补充进展、日期、负责人）还是重复。改已有条目的原样放行。
-    返回 (要送审的, 没再提的原因, 对账调用的用量)；和已有条目是同一件的，顺手刷新那条的核对时间。"""
+    """新提的待办、事项先对账（reconcile.run，最多一次模型调用）：基本一样的不再提，像的由模型判断新增、并入已有
+    （改成补充进展、日期、负责人）还是重复。改已有条目的原样放行。
+    返回 (要送审的, 没再提的原因, 对账调用的用量)；和在用条目是同一件的，顺手刷新那条的核对时间。"""
     if not any(item.get("kind") in _ADD_KINDS for item in changes):
         return changes, [], []
     usages: list[dict] = []
     checked = await reconcile.run(project, changes, model_call=absorb.call_model, calls_left=1,
                                   record_call=usages.append, now=now)
-    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
-    repeated = list(checked.dropped)
-    for table, ids in checked.verified.items():
-        repeated += [f"和已有的 {'T' if table == 'todos' else 'F'}{number} 是同一件，没再提" for number in ids]
-        if ids:
-            await asyncio.to_thread(db.mark_verified, table, sorted(set(ids)), stamp)
-    return checked.proposals, repeated, usages
+    await asyncio.to_thread(reconcile.settle, checked, now)
+    return checked.proposals, checked.repeats(), usages
 
 
 async def run_review(project: str, *, run_mode: str | None = None, trigger: str = "schedule", requested_by: str = "",

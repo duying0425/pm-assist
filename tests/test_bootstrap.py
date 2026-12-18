@@ -678,7 +678,7 @@ class CardTests(BootstrapCase):
                      "evidence": proof}]
                  + [{"kind": "update_profile", "field": "client", "value": f"客户{n}" + "名称" * 20, "evidence": proof}
                     for n in range(4)]),
-                ("baseline", [{"kind": "new_fact", "type": "risk", "title": f"{long}{chr(0x4e00 + 7 * n)}",
+                ("baseline", [{"kind": "new_fact", "type": "risk", "title": f"{long}第{n}项",
                                "owner": "张三", "evidence": proof} for n in range(45)])):
             db.update_bootstrap_run(run["id"], phase=phase, status="waiting")
             run = self.run_now()
