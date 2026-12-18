@@ -110,7 +110,7 @@ async def summarize_sessions():
         _log.exception("session summaries failed")
 
 
-_REVIEW_PROMPT_TPL = """你是项目数据管家。今天是 {today}。下面是「{project}」项目的在用事项（F 编号）和进行中待办（T 编号），{counts}。
+_REVIEW_PROMPT_TPL = """你是项目数据管家。今天是 {today}。下面是「{project}」项目的在用事项（F 编号）和进行中待办（T 编号），{counts}；后面附有疑似重复的条目、还在等审的新增和近期关闭的待办，供去重参考。
 请从中提炼仍然有用的项目状态，找出可合并、可关闭、缺字段和暗含风险的条目，帮助 PM 掌握全局。
 
 分析原则：
@@ -119,11 +119,12 @@ _REVIEW_PROMPT_TPL = """你是项目数据管家。今天是 {today}。下面是
 3. 状态/里程碑/依赖/客户反馈——关注久未更新、缺负责人、缺下一步行动。
 4. 风险/问题/阻塞——关注超期、无负责人、长期无进展、是否可以关闭。
 5. 决策——固化保存，只在明确缺失关键字段时提示。
-6. 待办——关注超期、无负责人、和事项重复，以及正文已写明完成或不再需要的。
+6. 待办——关注超期、无负责人、和事项重复，以及正文已写明完成或不再需要的。待办之间说的是同一件事的，用 merge_todo 合并（保留信息最全的那条）。
+7. 新增待办前先对照【进行中待办】【已提出、还在等人审的新增】【近期已完成或作废的待办】：同一件事不要再提，换个说法也不要；已有的待办缺负责人、日期或有新进展，用 update_todo 补，不要另建。
 
 只返回一个 JSON 对象，不要其他内容：
 {{"summary": "2-3 句：整体质量（优/良/待改善）、主要问题、最需要 PM 关注的一件事",
- "report": "Markdown 报告正文，按六节写（## 一、建议归档或关闭 / ## 二、建议合并 / ## 三、状态与字段更新建议 / ## 四、潜在风险 / ## 五、建议新增待办 / ## 六、数据健康总结），没有内容的节写「无」；引用条目时写编号和标题",
+ "report": "Markdown 报告正文，按六节写（## 一、建议归档或关闭 / ## 二、建议合并（事项和待办） / ## 三、状态与字段更新建议 / ## 四、潜在风险 / ## 五、建议新增待办 / ## 六、数据健康总结），没有内容的节写「无」；引用条目时写编号和标题",
  "changes": []}}
 
 changes 是报告里能落地的台账改动，交给 PM 审核后入库。每项一条，只能用下面几种 kind；编号只用清单里出现的，事项写 F 编号，待办写 T 编号：
@@ -131,6 +132,8 @@ changes 是报告里能落地的台账改动，交给 PM 审核后入库。每�
 - 补负责人、截止、优先级：{{"kind":"update_fact 或 update_todo","id":"F12 或 T7","field":"owner、due_date 或 priority","value":"...","reason":"..."}}
 - 待办已完成或不再需要：{{"kind":"update_todo","id":"T7","field":"status","value":"done 或 cancelled","reason":"..."}}
 - 合并重复事项：{{"kind":"merge_fact","keep_id":"F12","merge_ids":["F18","F21"],"append_text":"被合入条目里要保留的补充","reason":"..."}}
+- 合并重复待办（被合入的作废，保留的那条追加说明）：{{"kind":"merge_todo","keep_id":"T7","merge_ids":["T9"],"append_text":"被合入条目里要保留的补充","reason":"..."}}
+- 待办补一句进展：{{"kind":"update_todo","id":"T7","field":"note","value":"...","reason":"..."}}
 - 新增待办：{{"kind":"new_todo","title":"...","body":"","priority":"high、medium 或 low","owner":"","due_date":"YYYY-MM-DD 或空","reason":"..."}}
 - 新发现的潜在风险：{{"kind":"new_fact","type":"risk","title":"...","body":"...","priority":"medium","reason":"..."}}
 最多 {max_changes} 条，只提有把握的；没有就给 []。reason 写一句依据，引用相关编号。

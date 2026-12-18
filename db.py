@@ -2229,6 +2229,16 @@ def review_rows(project: str, *, todo_limit: int | None = None) -> tuple[list[di
     return [dict(r) for r in facts], [dict(r) for r in todos]
 
 
+def closed_todos(project: str, since: str, *, limit: int = 50) -> list[dict]:
+    """项目里 since（本地时间文本）之后完成或作废的待办，新的在前。洗盘拿来提醒模型这些不用再提。只读。"""
+    with closing(get_conn()) as conn:
+        rows = conn.execute(
+            "SELECT id, title, status, owner, due_date, updated_at FROM todos"
+            " WHERE project=? AND status IN ('done','cancelled') AND updated_at>=? ORDER BY updated_at DESC, id DESC"
+            " LIMIT ?", (project, since, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
 # ── 旧版兼容：knowledge_blocks 接口 ───────────────────────
 
 def category_type(category: str, content: str) -> str:
@@ -3564,20 +3574,6 @@ def find_meeting_actions(conn, meeting_id: int, *, owner: str, due: str, text: s
 def get_meeting_item(item_id: int, *, conn=None) -> dict | None:
     with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM meeting_items WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
-
-
-def find_open_todo_by_title(project: str, title: str) -> dict | None:
-    with closing(get_conn()) as conn:
-        row = conn.execute("SELECT * FROM todos WHERE project=? AND status='open' AND title=? ORDER BY id LIMIT 1",
-                           (project, title)).fetchone()
-    return dict(row) if row else None
-
-
-def find_active_fact_by_title(project: str, type_: str, title: str) -> dict | None:
-    with closing(get_conn()) as conn:
-        row = conn.execute("SELECT * FROM facts WHERE project=? AND status='active' AND type=? AND title=?"
-                           " ORDER BY id LIMIT 1", (project, type_, title)).fetchone()
     return dict(row) if row else None
 
 

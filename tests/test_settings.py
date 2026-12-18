@@ -25,7 +25,7 @@ EXPECTED = {
     "ai_model", "chat_max_tokens", "chat_timeout", "max_history",
     "agent_max_rounds", "agent_calls_per_round", "agent_seconds", "agent_result_chars", "model_context_tokens",
     "agent_context", "agent_trace_days",
-    "nightly_review_mode", "review_input_chars", "review_max_changes", "report_keep_days",
+    "nightly_review_mode", "review_input_chars", "review_max_changes", "review_closed_days", "report_keep_days",
     "review_max_tokens", "review_timeout", "session_idle_hours", "todo_open_limit", "todo_done_limit",
     "todo_done_days", "pending_ttl",
     "candidate_push_gap_hours", "candidate_quiet_hours", "candidate_ttl_days", "candidate_chat_direct",

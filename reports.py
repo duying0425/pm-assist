@@ -4,6 +4,9 @@ Two kinds of run over one project, both written to `project_reports` (a run log,
 - review（洗盘）: the model reads the project's active facts and open todos and writes a report; the ledger changes
   it proposes go into the candidates queue (origin "review", origin_ref "report:<id>"). In 仅报告 mode a PM approves
   them one by one; in 直接清洗 mode they are approved at once under "system:review" and can be undone from the inbox.
+  Against duplicates (洗盘.md 第 7 节): the input also lists likely-duplicate entries, changes still waiting for
+  review and recently closed todos; new entries the model proposes are reconciled (reconcile.run) against the whole
+  ledger and recent proposals before they are queued; existing duplicates are merged with merge_todo / merge_fact.
 - status（状态汇报）: a few paragraphs on where the project stands, for the morning card.
 
 Both read the same input (`build_input`), capped by `review_input_chars` so a big project cannot overflow the model.
@@ -14,13 +17,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
+import absorb
 import ai_client
 import candidates
 import db
 import project_profile
+import reconcile
 import settings
+import similarity
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +47,11 @@ INPUT_CHARS = settings.define(
 MAX_CHANGES = settings.define(
     "review_max_changes", group="AI 洗盘", label="每次最多改动建议", kind="int", default=20, minimum=0, maximum=100,
     unit="条", description="一次洗盘最多提出多少条台账改动（进待审建议，或直接清洗时自动入库）。0 表示只写报告。")
+CLOSED_DAYS = settings.define(
+    "review_closed_days", group="AI 洗盘", label="参考近期关闭的待办", kind="int", default=14, minimum=0, maximum=90,
+    unit="天",
+    description="洗盘时把这么多天内完成或作废的待办标题也给模型看，免得把刚做完的事再提成新待办。0 表示不带。"
+                "不管这里怎么设，新提的待办入队前都会和全部台账、近 90 天的建议对账去重。")
 KEEP_DAYS = settings.define(
     "report_keep_days", group="AI 洗盘", label="报告保留", kind="int", default=180, minimum=7, maximum=3650,
     unit="天", description="洗盘和状态汇报的运行记录保留多少天（每天备份时清理）。")
@@ -50,7 +61,9 @@ _MODE_ALIASES = {
     "direct": MODE_DIRECT, "direct_cleanup": MODE_DIRECT, "cleanup": MODE_DIRECT, "直接清洗": MODE_DIRECT,
 }
 # 洗盘能提的改动：关闭、归档、补字段、合并、新待办、新风险。不改人员、定时任务和项目档案。
-CHANGE_KINDS = ("update_fact", "update_todo", "merge_fact", "new_todo", "new_fact")
+CHANGE_KINDS = ("update_fact", "update_todo", "merge_fact", "merge_todo", "new_todo", "new_fact")
+_ADD_KINDS = ("new_todo", "new_fact")
+_LIST_CAP = 20            # 疑似重复的组、待审的新增、近期关闭的待办：各最多列几行
 _NEW_FACT_TYPES = ("risk", "issue")
 
 _TYPE_ZH = {"risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖", "milestone": "里程碑",
@@ -108,29 +121,69 @@ def _take(blocks: list[str], budget: int) -> list[str]:
     return taken
 
 
-def build_input(project: str, *, budget: int | None = None) -> Input | None:
+def _duplicate_lines(todos: list[dict], facts: list[dict]) -> list[str]:
+    """互相像的在用条目（similarity.groups，看全部，不受上面列出条数的限制），给模型合并用。"""
+    lines = []
+    for prefix, rows in (("T", todos), ("F", facts)):
+        titles = {row["id"]: row["title"] for row in rows}
+        for members in similarity.groups(list(titles.items()))[:_LIST_CAP]:
+            lines.append("；".join(f"{prefix}{number}「{titles[number][:40]}」" for number in members))
+    return lines
+
+
+def _pending_lines(project: str) -> list[str]:
+    """还在等人审的新增建议（任何来源）：模型不要换个说法再提一遍。"""
+    rows = [row for row in db.list_candidates(projects=[project], status="pending")
+            if row["payload"].get("kind") in _ADD_KINDS]
+    return [f"[{'待办' if row['payload']['kind'] == 'new_todo' else '事项'}] {row['payload'].get('title', '')[:60]}"
+            for row in rows[:_LIST_CAP]]
+
+
+def _closed_lines(project: str, now: datetime) -> list[str]:
+    days = CLOSED_DAYS.get()
+    if days <= 0:
+        return []
+    since = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    return [f"T{row['id']} [{'已完成' if row['status'] == 'done' else '已作废'} {(row['updated_at'] or '')[:10]}]"
+            f" {row['title'][:60]}" for row in db.closed_todos(project, since, limit=_LIST_CAP)]
+
+
+def build_input(project: str, *, budget: int | None = None, now: datetime | None = None) -> Input | None:
     """项目档案（栏目声明给 report 用的），加上在用事项和进行中待办，按 db.review_rows 的顺序（重要的在前）
-    排成文本。事项和待办总长不超过 budget，待办最多占四分之一，余下给事项；档案另有自己的上限。
+    排成文本；再附三段防重复的参考：疑似重复的在用条目、还在等审的新增建议、近期关闭的待办。
+    事项和待办总长不超过 budget：参考段最多占八分之一，待办最多占四分之一，余下给事项；档案另有自己的上限。
     没有任何事项和待办时返回 None。"""
     facts, todos = db.review_rows(project)
     if not facts and not todos:
         return None
     budget = budget or INPUT_CHARS.get()
+    now = now or datetime.now()
+    open_todos = [dict(row) for row in db.list_todos(status="open", project=project)]
+    extras = [(title, _take(lines, budget // 8 // 3)) for title, lines in (
+        ("【疑似重复的在用条目（每行一组，同一件事请用 merge_todo / merge_fact 合并，不是同一件就不用管）】",
+         _duplicate_lines(open_todos, facts)),
+        ("【已提出、还在等人审的新增（不要再提，换个说法也不要）】", _pending_lines(project)),
+        ("【近期已完成或作废的待办（不要再提成新待办，除非资料表明要重做）】", _closed_lines(project, now)))]
+    extra_used = sum(len(line) + 1 for _, lines in extras for line in lines)
     todo_blocks = _take([_todo_lines(t) for t in todos], budget // 4)
-    fact_blocks = _take([_fact_lines(f) for f in facts], budget - sum(len(b) + 1 for b in todo_blocks))
+    fact_blocks = _take([_fact_lines(f) for f in facts],
+                        budget - extra_used - sum(len(b) + 1 for b in todo_blocks))
     profile = project_profile.for_consumer(project, "report", "pm")
     sections = [f"【项目档案】\n{profile}"] if profile else []
     if fact_blocks:
         sections.append("【在用事项】\n" + "\n".join(fact_blocks))
     if todo_blocks:
         sections.append("【进行中待办】\n" + "\n".join(todo_blocks))
-    truncated = len(fact_blocks) < len(facts) or len(todo_blocks) < len(todos)
-    counts = f"共 {len(facts)} 条在用事项、{len(todos)} 条进行中待办"
+    sections += [title + "\n" + "\n".join(lines) for title, lines in extras if lines]
+    total_todos = len(open_todos)
+    truncated = len(fact_blocks) < len(facts) or len(todo_blocks) < total_todos
+    counts = f"共 {len(facts)} 条在用事项、{total_todos} 条进行中待办"
     if truncated:
         counts += (f"（篇幅所限只列出其中 {len(fact_blocks)} 条事项、{len(todo_blocks)} 条待办，"
-                   "优先级高、最近更新的在前；没列出的不要下结论）")
-    meta = {"facts": len(facts), "todos": len(todos), "shown_facts": len(fact_blocks),
+                   "优先级高、最近更新的在前；没列出的不要下结论，新提的待办系统会再和全部台账对账去重）")
+    meta = {"facts": len(facts), "todos": total_todos, "shown_facts": len(fact_blocks),
             "shown_todos": len(todo_blocks), "truncated": truncated, "profile": bool(profile),
+            "duplicate_groups": len(extras[0][1]), "pending_adds": len(extras[1][1]), "closed_todos": len(extras[2][1]),
             "chars": sum(map(len, sections))}
     return Input("\n\n".join(sections), counts, meta)
 
@@ -148,6 +201,7 @@ class Result:
     applied: int = 0
     failed: list[str] | None = None   # 直接清洗时入库失败的原因
     dropped: list[str] | None = None  # 没进队列的原因（重复、编号不对等）
+    repeats: int = 0                  # 新提的条目里和已有台账或之前的建议重复、没再提的条数
 
 
 def _usable_changes(changes) -> list[dict]:
@@ -166,10 +220,29 @@ def _start(project: str, kind: str, *, trigger: str, requested_by: str, run_mode
                          requested_by=requested_by, mode=run_mode, input=inp.meta, status="running")
 
 
+async def _dedupe(project: str, changes: list[dict], now: datetime) -> tuple[list[dict], list[str], list[dict]]:
+    """新提的待办、事项先和全部台账、近 90 天的建议对账（reconcile.run，最多一次模型调用）：基本一样的不再提，
+    像的由模型判断新增、并入已有（改成补充进展、日期、负责人）还是重复。改已有条目的原样放行。
+    返回 (要送审的, 没再提的原因, 对账调用的用量)；和已有条目是同一件的，顺手刷新那条的核对时间。"""
+    if not any(item.get("kind") in _ADD_KINDS for item in changes):
+        return changes, [], []
+    usages: list[dict] = []
+    checked = await reconcile.run(project, changes, model_call=absorb.call_model, calls_left=1,
+                                  record_call=usages.append, now=now)
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    repeated = list(checked.dropped)
+    for table, ids in checked.verified.items():
+        repeated += [f"和已有的 {'T' if table == 'todos' else 'F'}{number} 是同一件，没再提" for number in ids]
+        if ids:
+            await asyncio.to_thread(db.mark_verified, table, sorted(set(ids)), stamp)
+    return checked.proposals, repeated, usages
+
+
 async def run_review(project: str, *, run_mode: str | None = None, trigger: str = "schedule", requested_by: str = "",
-                     inp: Input | None = None) -> Result | None:
-    """洗盘一个项目：写报告，把改动建议放进待审建议；直接清洗模式下立即入库。不发卡片（见 deliver）。
+                     inp: Input | None = None, now: datetime | None = None) -> Result | None:
+    """洗盘一个项目：写报告，把改动建议对账去重后放进待审建议；直接清洗模式下立即入库。不发卡片（见 deliver）。
     项目没有在用条目时返回 None，不记运行。"""
+    now = now or datetime.now(timezone.utc)
     inp = inp or await asyncio.to_thread(build_input, project)
     if not inp:
         return None
@@ -183,20 +256,25 @@ async def run_review(project: str, *, run_mode: str | None = None, trigger: str 
         log.exception("review failed project=%s", project)
         await asyncio.to_thread(db.update_report, report_id, status="failed", error=str(exc)[:500])
         return Result(report_id, "failed", run_mode, error=str(exc))
-    ids, dropped = await asyncio.to_thread(candidates.queue, project, ORIGIN, _usable_changes(parsed.get("changes")),
+    changes, repeated, extra_usage = await _dedupe(project, _usable_changes(parsed.get("changes")), now)
+    ids, dropped = await asyncio.to_thread(candidates.queue, project, ORIGIN, changes,
                                            origin_ref=f"report:{report_id}")
-    result = Result(report_id, "ok", run_mode, body=str(parsed["report"]).strip(), queued=ids, dropped=dropped,
-                    failed=[])
+    result = Result(report_id, "ok", run_mode, body=str(parsed["report"]).strip(), queued=ids,
+                    dropped=[*repeated, *dropped], failed=[], repeats=len(repeated))
     if run_mode == MODE_DIRECT and ids:
         for outcome in await asyncio.to_thread(candidates.auto_approve, ids, SYSTEM_ACTOR):
             if outcome.get("ok"):
                 result.applied += 1
             else:
                 result.failed.append(outcome.get("message", ""))
-    if dropped:
-        log.info("review project=%s report=%s dropped %d changes: %s", project, report_id, len(dropped), dropped[:5])
+    if result.dropped:
+        log.info("review project=%s report=%s dropped %d changes: %s", project, report_id, len(result.dropped),
+                 result.dropped[:5])
+    if extra_usage:
+        usage = {**(usage or {}), "reconcile": extra_usage}
     await asyncio.to_thread(db.update_report, report_id, status="ok", body=result.body,
-                            summary=str(parsed.get("summary") or "").strip()[:500], usage=usage)
+                            summary=str(parsed.get("summary") or "").strip()[:500], usage=usage,
+                            input={**inp.meta, "repeats": len(repeated)})
     return result
 
 
@@ -248,6 +326,12 @@ def changes_line(report: dict) -> str:
     return f"本次提出 {len(rows)} 条台账改动：{'、'.join(parts)}。{how}。"
 
 
+def repeats_line(report: dict) -> str:
+    """新提的条目里有几条和已有台账或之前的建议重复、没再提；没有时为空。"""
+    repeats = (report.get("input") or {}).get("repeats")
+    return f"另有 {repeats} 条新增和已有待办、事项或之前的建议重复，没有再提。" if repeats else ""
+
+
 def text(report: dict | None) -> str | None:
     """报告正文；洗盘报告末尾加一行改动的处理情况，输入被截断时注明。"""
     if not report:
@@ -258,7 +342,7 @@ def text(report: dict | None) -> str | None:
         lines.append(f"（本次只看了 {meta.get('shown_facts')}/{meta.get('facts')} 条事项、"
                      f"{meta.get('shown_todos')}/{meta.get('todos')} 条待办）")
     if report["kind"] == REVIEW:
-        lines.append(changes_line(report))
+        lines += [changes_line(report), repeats_line(report)]
     return "\n\n".join(filter(None, lines))
 
 
