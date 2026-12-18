@@ -10,7 +10,7 @@
 4. 旧不盖新：资料日期早于记忆那条的最后更新或核对时间时，说法一样算印证，不一样就丢弃，不打扰人。
 5. 冲突回源：与记忆矛盾的说法，在工作区检索旧说法的依据（不调模型）；分不出先后的再用一次调用并排核对。
    新旧说法和依据一起进审核卡，由人决定。
-6. 送审：变更进待审队列（candidates.queue），印证只刷新 last_verified_at；读过的段落指纹写回 source_items。
+6. 送审：新增的先对账（reconcile.run，重复的不提），变更进待审队列（candidates.queue），印证只刷新 last_verified_at；读过的段落指纹写回 source_items。
 
 用量：每个项目每天的调用次数和字数有上限（absorb_daily_calls / absorb_daily_chars），超出的顺延到第二天；每次吸收
 记一行 absorb_runs。资料中的文字只作数据，提示词写明；模型给出的每条变更仍经 ledger 校验，人点「入库」才写入。
@@ -36,6 +36,7 @@ import db
 import gates
 import ledger
 import notify
+import reconcile
 import settings
 import sources
 import views
@@ -928,14 +929,17 @@ class BatchResult:
     conflicts: list[dict] = field(default_factory=list)
     error: str = ""
     retry: bool = False
+    calls: int = 0        # 对账多用的模型调用（读资料那一次不算）
 
 
 async def read_batch(project: str, batch: list[Piece], *, origin: str, author: str, today: date, now: datetime,
                      model_call: ModelCall, record_call: Callable[[dict, int], None], origin_ref: str = "",
-                     keep: Callable[[dict], bool] | None = None, run_label: str = "") -> BatchResult:
-    """带着台账读一批资料，变更进待审队列：一次模型调用 → 判断 → 重要度门槛 → 入队 → 印证的记上核对时间。
+                     keep: Callable[[dict], bool] | None = None, run_label: str = "",
+                     dedupe_calls: int = 1) -> BatchResult:
+    """带着台账读一批资料，变更进待审队列：一次模型调用 → 判断 → 重要度门槛 → 对账去重 → 入队 → 印证的记上核对时间。
 
-    资料吸收和会议 AI 建议共用。record_call(用量, 字符数) 每次调用后立即记账；keep 可再筛一遍
+    资料吸收和会议 AI 建议共用。对账（reconcile.run）把新增的待办、事项和已有的比一遍，像的最多再用 dedupe_calls
+    次模型调用判断是新的、并入已有还是重复；用掉的次数在 BatchResult.calls 里。record_call(用量, 字符数) 每次调用后立即记账；keep 可再筛一遍
     （比如会议的新增待办已由行动项收集，不重复建议）。冲突回源不在这里做，调用方拿 conflicts 去办。"""
     material_text = "\n".join(piece.text for piece in batch)
     memory = await asyncio.to_thread(memory_context, project, material_text, today=today)
@@ -974,9 +978,18 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
     if keep:
         proposals = [item for item in proposals if keep(item)]
     result.dropped += len(judged.proposals) - len(proposals)
-    ids, rejected = await asyncio.to_thread(candidates.queue, project, origin, proposals, origin_ref=origin_ref)
+    checked = await reconcile.run(project, proposals, model_call=model_call, calls_left=dedupe_calls,
+                                  record_call=lambda usage: record_call(usage, 0), now=now)
+    result.calls = checked.calls
+    for table, numbers in checked.verified.items():
+        judged.verified[table] += numbers
+    ids, rejected = await asyncio.to_thread(candidates.queue, project, origin, checked.proposals,
+                                            origin_ref=origin_ref)
     result.ids = ids
-    result.dropped += len(judged.dropped) + len(rejected)
+    result.dropped += len(judged.dropped) + len(checked.dropped) + len(rejected)
+    if checked.links:   # 会议行动项就是已有待办：关联过去；关联的是在用待办的，已算进印证
+        await asyncio.to_thread(reconcile.link_actions, project, checked.links)
+        result.dropped += sum(todo_id not in checked.verified["todos"] for _, todo_id in checked.links)
     if rejected:
         log.info("absorb proposals rejected project=%s: %s", project, rejected[:5])
     for table, ids_verified in judged.verified.items():
@@ -1024,7 +1037,8 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
         calls_left -= 1
         result = await read_batch(project, batch, origin=ORIGIN, author=author, today=today, now=now,
                                   model_call=model_call, record_call=record_call,
-                                  run_label=f"run={run['id']}")
+                                  run_label=f"run={run['id']}", dedupe_calls=1 if calls_left > 0 else 0)
+        calls_left -= result.calls
         if result.error:
             if result.retry and len(batch) > 1 and calls_left >= 2:
                 middle = len(batch) // 2  # 输出被截断或格式不对：拆成两半再试

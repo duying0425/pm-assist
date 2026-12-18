@@ -1034,18 +1034,72 @@ def _current_action(conn, user: dict, action: dict, project: str) -> dict:
     return action_for_todo(user, rows[0]["id"], project, conn=conn)
 
 
+def _actor_action(conn, open_id: str, action: dict, project: str) -> dict:
+    """The action item a reviewer acts on, checked against what that reviewer may see in the project."""
+    user = db.get_user(open_id, conn=conn) or {}
+    if not access.can_use_project(user, project, conn=conn):
+        raise ValueError("当前用户无权保存到该项目，请重新查询会议并生成建议。")
+    return _current_action(conn, user, action, project)
+
+
 def save_action_todo(open_id: str, action: dict, *, project: str, conn=None, **fields) -> int:
     """Create the todo for a meeting action item and link them, unless it is linked already."""
     with nullcontext(conn) if conn is not None else db.meeting_transaction(write=True) as conn:
-        user = db.get_user(open_id, conn=conn) or {}
-        if not access.can_use_project(user, project, conn=conn):
-            raise ValueError("当前用户无权保存到该项目，请重新查询会议并生成建议。")
-        item = _current_action(conn, user, action, project)
+        item = _actor_action(conn, open_id, action, project)
         if item["todo_id"]:
             return item["todo_id"]
         todo_id = db.add_todo(project=project, conn=conn, **fields)
         db.set_meeting_action_todo(conn, item["id"], todo_id)
         return todo_id
+
+
+# 行动项是会议原话（输入和出处），待办是台账里那条。同一件事已经有待办时不新建，只把行动项关联过去，
+# 会议就成了那条待办的又一个出处；待办本身不改。基本一样的由对账自动关联（auto_link_action），
+# 只是相近的提成「关联到 #T…」的待审建议（link_action_todo，确认后执行，能撤回）。
+
+def _link(conn, item: dict, todo_id: int, project: str) -> int:
+    todo = db.get_todo(todo_id, conn=conn)
+    if not todo or todo["project"] != project:
+        raise ValueError(f"#T{todo_id} 不是本项目的待办")
+    if item["todo_id"] and item["todo_id"] != todo_id:
+        raise ValueError(f"这条行动项已经关联了 #T{item['todo_id']}")
+    db.set_meeting_action_todo(conn, item["id"], todo_id)
+    return todo_id
+
+
+def link_action_todo(open_id: str, action: dict, todo_id: int, *, project: str, conn) -> int:
+    """确认「关联到 #T…」：把行动项记为这条已有待办的出处。"""
+    return _link(conn, _actor_action(conn, open_id, action, project), todo_id, project)
+
+
+def auto_link_action(action: dict, todo_id: int, *, project: str, conn=None) -> bool:
+    """对账认定行动项和已有待办基本一样时自动关联。只认本项目共享会议里还没关联的行动项（和 action_candidates
+    的范围一样）；找不到或已关联了别的就不动，返回 False。"""
+    with nullcontext(conn) if conn is not None else db.meeting_transaction(write=True) as conn:
+        rows = [row for row in db.find_meeting_actions(conn, action["meeting_id"], owner=action["owner"],
+                                                        due=action["due"], text=action["text"])
+                if not row["todo_id"]]
+        rows.sort(key=lambda row: row["id"] != action.get("item_id"))
+        meeting = db.get_meeting(action["meeting_id"], conn=conn) if rows else None
+        if not meeting or meeting["project"] != project or meeting["visibility"] != "project":
+            return False
+        try:
+            _link(conn, rows[0], todo_id, project)
+        except ValueError:
+            return False
+        log.info("meeting action M%s/%s linked to T%s", action["meeting_id"], rows[0]["id"], todo_id)
+        return True
+
+
+def unlink_action_todo(action: dict, todo_id: int, *, conn) -> None:
+    """撤回一次关联：行动项改回未关联。之后又关联了别的待办的，不动。"""
+    rows = [row for row in db.find_meeting_actions(conn, action["meeting_id"], owner=action["owner"],
+                                                    due=action["due"], text=action["text"])
+            if row["todo_id"] == todo_id]
+    if not rows:
+        raise ValueError("这条行动项之后又改过关联，不能自动撤回，请在后台改。")
+    for row in rows:
+        db.set_meeting_action_todo(conn, row["id"], None)
 
 
 def action_candidates(project: str) -> list[dict]:

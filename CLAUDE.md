@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.24.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.25.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -142,8 +142,8 @@ pm-assist/
 ├── trust.py         # 冷启动 P5d「渐进信任」：新项目资料吸收的试用期（按样本结束，小结卡由 PM 决定）和之后按表现建议放手或收回一档（trust.capability 登记），同一套样本和门槛
 ├── templates.py     # 项目类型模板（templates/projects/*.yaml）和阶段规则（templates/phases.yaml）的读取、校验，发布时必须带上
 ├── gates.py         # 从资料提取的建议送审前的门槛（重要性、引文），gates.register 登记
-├── reconcile.py     # 对账：新提的和已有台账、近期建议比对；目前基线建档使用
-├── similarity.py    # 标题相似度（不调模型）
+├── reconcile.py     # 对账：判断新增是不是已有的重复，唯一一处；所有入队、洗盘、吸收、对话工具都经过它（洗盘.md 第 7 节）
+├── similarity.py    # 标题相似度（不调模型）和判断重复的共同口径（alike / closest / groups，阈值 reconcile_same / reconcile_near 在这里声明）
 ├── absorb.py        # 温故知新 2b 知新：吸收前确认卡、带着记忆读改动段落、旧不盖新、冲突回源、台账缺口、用量上限
 ├── workspace.py     # 项目工作区配置、路径边界、敏感排除、查找/读取/检索、/workspace 命令
 ├── ai_client.py     # 角色文本与模型参数、converse 入口 + 洗盘和状态汇报的模型调用 + 分解(decompose_risk)
@@ -403,8 +403,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **洗盘**（详见 `docs/项目自动化/洗盘.md`）：
 - 代码在 `reports.py`：`build_input` / `run_review` / `run_status` / `deliver` / `latest` / `text`；数据在 `project_reports`（`db.add_report` / `update_report` / `list_reports` / `prune_reports`），输入取自 `db.review_rows(project)`
-- 每次只洗一个项目；输入是项目档案（report 栏目）+ 在用事项（F 编号）+ 进行中待办（T 编号），超出 `review_input_chars` 截断并在报告里注明
-- 改动建议进待审建议（origin `review`，origin_ref `report:<id>`），每条经 `ledger` 按本项目校验，编号前缀和项目不对的丢弃；可提的改动见 `reports.CHANGE_KINDS`（含新增的台账操作 `merge_fact`）
+- 每次只洗一个项目；输入是项目档案（report 栏目）+ 在用事项（F 编号）+ 进行中待办（T 编号），超出 `review_input_chars` 截断并在报告里注明；另附疑似重复的在用条目、还在等审的新增和近期关闭的待办（v1.25.0）
+- 改动建议进待审建议（origin `review`，origin_ref `report:<id>`），每条经 `ledger` 按本项目校验，编号前缀和项目不对的丢弃；新增的先经 `reconcile.run` 对账，重复的不再提（`洗盘.md` 第 7 节）；可提的改动见 `reports.CHANGE_KINDS`（含台账操作 `merge_fact`、`merge_todo`）
 - `report_only`：改动等 PM 在审核卡或收件箱逐条入库；`direct_cleanup`：系统以 `system:review` 自动入库，可在收件箱撤回
 - 管理员触发洗盘 → 遍历所有活跃项目；PM 触发 → 只洗当前项目
 

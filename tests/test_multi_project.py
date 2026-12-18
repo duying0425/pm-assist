@@ -154,6 +154,7 @@ class MultiProjectTests(IntakeTestCase):
             with patch.object(main, "ADMIN_OPEN_IDS", {"admin"}), patch("config.NOTIFY_OPEN_IDS", {"watcher"}), \
                     patch.object(reports.ai_client, "review_project", review), \
                     patch.object(reports.ai_client, "project_status", AsyncMock(return_value=("正常", {}))), \
+                    patch.object(reports.absorb, "call_model", AsyncMock(return_value=('{"results": []}', {}))), \
                     patch.object(main.feishu, "send_reply_to_user", sent):
                 await main._morning_review_and_report()
             morning, items = {}, {}

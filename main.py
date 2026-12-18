@@ -1310,6 +1310,14 @@ def _handle_leave(sender_open_id: str, user: dict) -> str:
             f"如需加入新项目，发 /start 查看可用项目列表。")
 
 
+def _similar_hint(made: dict) -> str:
+    """人手新建的条目和在用的哪条像：照建，回复里提一句（ops 的 todo.add / fact.add 返回 similar）。"""
+    similar = made.get("similar")
+    if not similar:
+        return ""
+    return f"\n提示：{similar['note']}（{similar['ref']}）。是同一件的话，可以在对话里让我合并。"
+
+
 async def _clarify_and_respond(chat_id: str, sender_oid: str, user: dict,
                                project: str | None, user_text: str, *, chat_type: str = "group",
                                question_id: int | None = None):
@@ -1387,7 +1395,7 @@ def _handle_todo(text: str, principal: ops.Principal) -> str | dict:
         made = ops.call("todo.add", {"title": content, **link}, principal)
         suffix = (f"（关联 risk#{link['source_fact_id']}）" if "source_fact_id" in link
                   else f"（挂载到 milestone#{link['plan_id']}）" if link else "")
-        return f"✓ 已新增待办 {made['ref']}：{content}{suffix}"
+        return f"✓ 已新增待办 {made['ref']}：{content}{suffix}{_similar_hint(made)}"
     except ops.OpError as exc:
         return _refused(exc)
 
@@ -1727,7 +1735,7 @@ def _handle_admin_risk(args: list[str], principal: ops.Principal) -> str | dict:
             title = title.strip()
             made = ops.call("fact.add", {"type": type_, "priority": priority, "title": title,
                                          "body": desc.strip() or title}, principal)
-            return f"✓ 已新增 {made['ref']} [{type_}·{priority}] {title}（{made['project']}）"
+            return f"✓ 已新增 {made['ref']} [{type_}·{priority}] {title}（{made['project']}）{_similar_hint(made)}"
     except ops.OpError as exc:
         return _refused(exc)
     return _RISK_HELP
@@ -1799,7 +1807,7 @@ def _handle_admin_fact(args: list[str], principal: ops.Principal) -> str:
             title, _, body = " ".join(args[2:]).partition("|")
             title = title.strip()
             made = ops.call("fact.add", {"type": args[1], "title": title, "body": body.strip() or title}, principal)
-            return f"✓ 已新增 {made['ref']} [{args[1]}] {title}（{made['project']}）"
+            return f"✓ 已新增 {made['ref']} [{args[1]}] {title}（{made['project']}）{_similar_hint(made)}"
     except ops.OpError as exc:
         return _refused(exc)
     return _ADMIN_FACT_HELP

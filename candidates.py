@@ -29,6 +29,7 @@ import access
 import db
 import ledger
 import notify
+import reconcile
 import settings
 import views
 import wording
@@ -118,7 +119,7 @@ def _display(item: dict) -> dict:
     return extra
 
 
-UNDECIDED = ("expired", "failed")   # 没有人做过决定的：重新起草时可以再提
+UNDECIDED = reconcile.UNDECIDED   # 没有人做过决定的：重新起草时可以再提
 
 
 def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = "", batch: str = "",
@@ -199,9 +200,13 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
 
     Returns (new candidate ids, reasons for the ones not queued). A change seen before in any state is not
     queued again, so an ignored change stays quiet until the material says something different. `revive` is for
-    a run somebody asked for: changes that expired or failed before anyone decided are proposed again."""
-    ids, dropped = [], []
-    for item in proposals:
+    a run somebody asked for: changes that expired or failed before anyone decided are proposed again.
+
+    New todos and facts are reconciled first (reconcile.screen): one that repeats a live entry only refreshes its
+    check time, one that repeats a recently closed entry or an earlier suggestion is not queued."""
+    screened = reconcile.screen(project, proposals, revive=revive)
+    ids, dropped = [], screened.repeats()
+    for item in screened.proposals:
         try:
             with db.transaction(write=True) as conn:
                 candidate_id, _ = _insert(conn, project, origin, item, revive=revive, origin_ref=origin_ref)
@@ -226,7 +231,10 @@ def collect() -> int:
             except Exception:
                 log.exception("candidate collector failed origin=%s project=%s", origin, name)
                 continue
-            for item in proposals:
+            screened = reconcile.screen(name, proposals)
+            if screened.dropped:   # 每轮都会再收一遍，不刷日志
+                log.debug("candidate collector origin=%s project=%s repeats: %s", origin, name, screened.dropped[:5])
+            for item in screened.proposals:
                 try:
                     with db.transaction(write=True) as conn:
                         candidate_id, _ = _insert(conn, name, origin, item)

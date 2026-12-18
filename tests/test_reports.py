@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock, patch
 
 from support import db, main, setup_world
 
+import absorb
 import candidates
 import ledger
 import project_profile
 import reports
+import similarity
 
 
 def _review(report="## 一、建议归档或关闭\n无", summary="良", changes=()):
@@ -86,9 +88,17 @@ class InputTests(unittest.TestCase):
         self.assertTrue(inp.meta["profile"])
 
 
+def _no_model(test):
+    """对账若要问模型，答「都是新的」；测试里不会真的去调。"""
+    patcher = patch.object(absorb, "call_model", AsyncMock(return_value=('{"results": []}', {})))
+    test.addCleanup(patcher.stop)
+    return patcher.start()
+
+
 class RunTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         setup_world(self)
+        _no_model(self)
         self.keep = db.add_fact("risk", "本项目风险", "", project="719")
         self.dup = db.add_fact("risk", "本项目重复风险", "", project="719")
         self.old = db.add_fact("knowledge", "过期信息", "", project="719")
@@ -206,6 +216,167 @@ class LedgerMergeTests(unittest.TestCase):
                                   "value": "high"}, "719")
         self.assertEqual(todo, ledger.from_proposal(
             {"kind": "update_todo", "id": f"T{todo}", "field": "status", "value": "done"}, "719").payload["id"])
+
+
+class DuplicateInputTests(unittest.TestCase):
+    """洗盘输入带上防重复的参考：疑似重复的在用条目、还在等审的新增、近期关闭的待办；条数按全部待办算。"""
+
+    def setUp(self):
+        setup_world(self)
+
+    def test_reference_sections(self):
+        first = db.add_todo("跟进华阳 BSP 交付时间", project="719")
+        second = db.add_todo("确认华阳BSP交付时间", project="719")
+        db.add_todo("准备 A 样评审材料", project="719")
+        db.add_todo("准备 B 样评审材料", project="719")                 # 字母不同：不算重复
+        done = db.add_todo("提交测试报告", project="719")
+        db.update_todo(done, status="done")
+        db.add_todo("别的项目的待办", project="other")
+        candidates.queue("719", "review", [{"kind": "new_todo", "title": "催供应商回复排期"}])
+        inp = reports.build_input("719")
+        self.assertIn(f"T{first}「跟进华阳 BSP 交付时间」；T{second}「确认华阳BSP交付时间」", inp.text)
+        self.assertNotIn("A 样评审材料」；", inp.text)
+        self.assertIn("[待办] 催供应商回复排期", inp.text)
+        self.assertIn(f"T{done} [已完成", inp.text)
+        self.assertNotIn("别的项目", inp.text)
+        self.assertEqual((1, 1, 1), (inp.meta["duplicate_groups"], inp.meta["pending_adds"], inp.meta["closed_todos"]))
+
+    def test_counts_use_every_open_todo(self):
+        for i in range(5):
+            db.add_todo(f"待办{i}", project="719")
+        db.set_setting("todo_open_limit", "2")
+        inp = reports.build_input("719")
+        self.assertEqual((5, 2, True), (inp.meta["todos"], inp.meta["shown_todos"], inp.meta["truncated"]))
+        self.assertIn("共 0 条在用事项、5 条进行中待办", inp.counts)
+
+    def test_closed_todos_can_be_left_out(self):
+        db.add_todo("在办的", project="719")
+        done = db.add_todo("提交测试报告", project="719")
+        db.update_todo(done, status="cancelled")
+        self.assertIn("提交测试报告", reports.build_input("719").text)
+        db.set_setting("reconcile_closed_days", "0")
+        self.assertNotIn("提交测试报告", reports.build_input("719").text)
+
+
+class DedupeRunTests(unittest.IsolatedAsyncioTestCase):
+    """模型提的新增先对账：和已有的基本一样的不再提，像的问一次模型，之前提过还没审的也不再提。"""
+
+    def setUp(self):
+        setup_world(self)
+        self.open = db.add_todo("跟进华阳BSP交付时间", project="719", owner="张三")
+        self.model = _no_model(self)
+
+    async def run_with(self, changes, **kwargs):
+        with patch.object(reports.ai_client, "review_project", _review(changes=changes)):
+            return await reports.run_review("719", run_mode=reports.MODE_REPORT, **kwargs)
+
+    async def test_same_as_open_todo_is_not_proposed_again(self):
+        result = await self.run_with([{"kind": "new_todo", "title": "跟进华阳 BSP 交付时间。"},
+                                      {"kind": "new_todo", "title": "完全无关的新事情"}])
+        self.assertEqual(["完全无关的新事情"], [c["payload"]["title"] for c in db.get_candidates(result.queued)])
+        self.assertEqual(1, result.repeats)
+        self.assertTrue(db.get_todo(self.open)["last_verified_at"])            # 印证：刷新核对时间
+        self.model.assert_not_awaited()                                      # 基本一样的不用问模型
+        self.assertIn("另有 1 条新增和已有待办", reports.text(reports.latest("719", reports.REVIEW)))
+
+    async def test_near_one_is_judged_by_the_model(self):
+        self.model.return_value = ('{"results":[{"i":1,"decision":"noop","n":"T%d"}]}' % self.open, {"prompt": 7})
+        result = await self.run_with([{"kind": "new_todo", "title": "再跟进一下华阳BSP的交付时间点"}])
+        self.model.assert_awaited_once()
+        self.assertEqual(([], 1), (result.queued, result.repeats))
+        self.assertEqual([{"prompt": 7}], reports.latest("719", reports.REVIEW)["usage"]["reconcile"])
+
+    async def test_merge_decision_becomes_an_update_of_the_existing_todo(self):
+        self.model.return_value = ('{"results":[{"i":1,"decision":"merge","n":"T%d","note":"华阳说下周给"}]}'
+                                   % self.open, {})
+        result = await self.run_with([{"kind": "new_todo", "title": "再跟进一下华阳BSP的交付时间点",
+                                       "due_date": "2027-01-10"}])
+        payloads = [c["payload"] for c in db.get_candidates(result.queued)]
+        self.assertEqual({("update_todo", "due_date"), ("update_todo", "note")},
+                         {(p["kind"], p["field"]) for p in payloads})
+        self.assertEqual({self.open}, {p["id"] for p in payloads})
+
+    async def test_closed_todo_and_waiting_proposal_are_not_repeated(self):
+        db.update_todo(self.open, status="done")
+        db.add_fact("milestone", "C 样评审", "", project="719")
+        first = await self.run_with([{"kind": "new_todo", "title": "评审 C 样测试计划"}])
+        self.assertEqual(1, len(first.queued))
+        again = await self.run_with([{"kind": "new_todo", "title": "评审C样测试计划"},             # 昨天提过还没审
+                                     {"kind": "new_todo", "title": "跟进华阳BSP交付时间"}])      # 已完成的
+        self.assertEqual(([], 2), (again.queued, again.repeats))
+
+    async def test_existing_duplicate_todos_are_merged_and_can_be_undone(self):
+        dup = db.add_todo("确认华阳BSP交付时间", project="719", due_date="2027-01-05")
+        theirs = db.add_todo("跟进华阳BSP交付时间", project="other")
+        result = await self.run_with([
+            {"kind": "merge_todo", "keep_id": f"T{self.open}", "merge_ids": [f"T{dup}"], "append_text": "截止 1 月 5 日",
+             "reason": "同一件事"},
+            {"kind": "merge_todo", "keep_id": f"T{self.open}", "merge_ids": [f"T{theirs}"]}])        # 跨项目
+        self.assertEqual(1, len(result.queued))
+        self.assertEqual(1, len(result.dropped))
+        candidate = db.get_candidates(result.queued)[0]
+        self.assertEqual(("todo", "merge", "merge"), (candidate["target_type"], candidate["op"],
+                                                      candidate["payload"]["section"]))
+        self.assertEqual("open", db.get_todo(dup)["status"])                 # 仅报告：等人审
+        self.assertTrue(candidates.review(candidate["id"], "pm", approve=True)["ok"])
+        self.assertEqual("cancelled", db.get_todo(dup)["status"])
+        self.assertIn(f"已合并到 #T{self.open}", db.get_todo(dup)["body"])
+        self.assertIn(f"合并自 #T{dup}", db.get_todo(self.open)["body"])
+        self.assertIn("截止 1 月 5 日", db.get_todo(self.open)["body"])
+        self.assertTrue(candidates.undo(candidate["id"], "pm")["ok"])
+        self.assertEqual("open", db.get_todo(dup)["status"])
+
+
+class TodoMergeLedgerTests(unittest.TestCase):
+    def setUp(self):
+        setup_world(self)
+        self.keep = db.add_todo("保留", project="719")
+        self.dup = db.add_todo("重复", project="719")
+
+    def test_only_open_todos_merge_and_undo_checks_state(self):
+        db.update_todo(self.dup, status="done")
+        with self.assertRaisesRegex(ValueError, "可以合并的待办"):
+            ledger.from_proposal({"kind": "merge_todo", "keep_id": self.keep, "merge_ids": [self.dup]}, "719")
+        with self.assertRaisesRegex(ValueError, "事项编号"):
+            ledger.from_proposal({"kind": "merge_todo", "keep_id": f"F{self.keep}", "merge_ids": [self.dup]}, "719")
+        db.update_todo(self.dup, status="open")
+        change = ledger.from_proposal({"kind": "merge_todo", "keep_id": f"T{self.keep}", "merge_ids": [f"#T{self.dup}"]},
+                                      "719")
+        self.assertEqual(f"todo:merge:{self.keep}:{self.dup}", ledger.fingerprint(change))
+        with db.transaction(write=True) as conn:
+            ledger.apply(change, project="719", actor="pm", conn=conn)
+        db.update_todo(self.dup, status="open")                       # 有人手工恢复过
+        with self.assertRaises(ValueError), db.transaction(write=True) as conn:
+            ledger.undo(change, project="719", target_id=self.keep, actor="pm", conn=conn)
+
+
+class SimilarHintTests(unittest.TestCase):
+    """待审卡上的「可能重复」提示：同名、几乎一样、相近三档，字母数字冲突的不提示。所有来源共用。"""
+
+    def setUp(self):
+        setup_world(self)
+        self.todo = db.add_todo("跟进华阳BSP交付时间", project="719")
+        self.risk = db.add_fact("risk", "A 样芯片供货可能延期", "", project="719")
+
+    def similar(self, item):
+        return ledger.similar(ledger.from_proposal(item, "719"), "719")
+
+    def test_levels(self):
+        self.assertEqual({"ref": f"#T{self.todo}", "note": "已有同名的未完成待办"},
+                         self.similar({"kind": "new_todo", "title": "跟进华阳BSP交付时间"}))
+        self.assertIn("几乎一样", self.similar({"kind": "new_todo", "title": "跟进华阳 BSP 交付时间。"})["note"])
+        self.assertIn("相近", self.similar({"kind": "new_todo", "title": "再跟进一下华阳BSP的交付时间点"})["note"])
+        self.assertIsNone(self.similar({"kind": "new_todo", "title": "整理会议纪要"}))
+        self.assertIsNone(self.similar({"kind": "new_fact", "type": "risk", "title": "B 样芯片供货可能延期"}))
+        self.assertEqual(f"#{self.risk}", self.similar({"kind": "new_fact", "type": "risk",
+                                                        "title": "A样芯片供货可能延期"})["ref"])
+        self.assertIsNone(self.similar({"kind": "new_fact", "type": "issue", "title": "A 样芯片供货可能延期"}))
+
+    def test_groups_and_marks(self):
+        self.assertTrue(similarity.compatible("BSP 交付", "719 BSP 交付"))
+        self.assertFalse(similarity.compatible("A 样交付", "B 样交付"))
+        self.assertEqual([[1, 3]], similarity.groups([(1, "跟进华阳BSP交付时间"), (2, "整理会议纪要"),
+                                                      (3, "确认华阳 BSP 交付时间")]))
 
 
 class RetiredCardTests(unittest.TestCase):
