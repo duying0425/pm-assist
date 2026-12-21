@@ -815,7 +815,6 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - AI 洗盘 `direct` 模式自动执行，请先用 `/review run report` 观察建议质量再切换；`report_only` 为默认推荐模式
 - 飞书 `mentions` 字段中**没有 `is_bot` 属性**；判断 Bot 是否被 @需对比 Bot 自身 open_id（启动时由 `/bot/v3/info` 拉取，存于全局 `BOT_OPEN_ID`）
 - 网页登录 v1.26.0 起经 Hub（`pm-web`），业务不再直连飞书 OAuth；没配 `HUB_URL`/`HUB_CLIENT_SECRET` 时登录页只有口令登录。`SESSION_SECRET` 未配置时每次重启生成新密钥（重启后需重新登录），生产建议在 `.env` 固定配置
-- Hub 的同步处理函数要取请求时直接声明 `request: Request` 参数；不要把请求放进模块或类的全局变量（并发时会读到别人的 Cookie，审查 v1.26.0 时拦下过一次）
 - **`db.py` 查询函数须返回 `dict`**：`sqlite3.Row` 对象不支持 `.get()`，凡是 `fetchall()` 的函数若外部代码用 `.get()` 访问字段，必须加 `[dict(r) for r in ...]` 转换；`fetchone()` 用 `dict(row) if row else None`。`list_users()` 已修复（v1.2.1），新增查询函数注意遵守同一规范
 - **换模型时同步 `model_context_tokens`**：压缩和停止阈值按这个窗口计算；窗口填大了会在模型侧报超长，填小了会过早压缩。DeepSeek 中文约 0.6 token/字。
 - **同步阻塞的工具 handler 会被放进线程执行**（`asyncio.to_thread`），不要在 handler 里调用依赖事件循环的代码；需要异步时把 handler 写成 `async def`。
@@ -863,22 +862,20 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 
 > 历史版本部署记录见 `CHANGELOG.md`；面向 PM 用户的操作手册见 `PM手册.md`（新增命令或交互变更时同步更新）
 
-### Hub 后台用户 Token API
+### Auth Hub
 
-- `hub_main.py` / `pm-hub` 独立于业务进程；本功能部署只重启 `pm-hub`。
-- 接口、鉴权、授权条件和兼容性见 `HUB_API.md`；`HUB_ADMIN_API_KEY` 在 `.env`，仅允许 `ADMIN_OPEN_IDS` 的授权用户。
-- 用户凭证保存在 `data/hub_tokens.sqlite3`（可配置路径，权限 `0600`），需使用 SQLite backup API 随服务备份，不进入 Git。
-- 保持单个 uvicorn 进程，同一用户的授权交付、后台取 token 和原客户端刷新共用续期锁。
+- `hub_main.py`（容器 `pm-assist-hub-1`）独立于业务进程，代码从 `./app` 只读挂载，更新代码后只重建 hub。接口、授权模式（`tokens`：legacy / hub / none）、单点登录、续期和部署顺序见 `HUB_API.md`。
+- 飞书授权按人一份存在 `hub_tokens.sqlite3`（线上 `hub/`，权限 `0600`），需使用 SQLite backup API 随服务备份，不进入 Git。应用不存令牌，用时经 `/hub/api/feishu-token` 现取；Hub 每小时给最近 30 天用过的人续期。
+- 保持单个 uvicorn 进程，同一用户的现取令牌、后台续期、授权交付和旧客户端刷新共用续期锁。同步处理函数要取请求时直接声明 `request: Request` 参数，不要放进全局变量（并发时会读到别人的 Cookie，审查 v1.26.0 时拦下过一次）。
+- 管理员取令牌的后台接口（`HUB_ADMIN_API_KEY`）和 `tools/` 里的两个取令牌脚本 v1.26.0 已删除。
 - 测试：`python -m unittest discover -s tests -p 'test_*.py'`。
-- Windows 取 token 脚本：`tools/Get-UserAccessToken.ps1`。配置文件含 API Key，单独提供，不放入 Git。
-- Aliyun 取 token 脚本：`tools/get_user_access_token.sh`，安装副本在 `~/get_user_access_token.sh`，含中文用法；读取现有 `.env`，输出 `~/user_access_token.json`（`0600`），支持立即更新和飞书身份验证。同步脚本不需要重启服务。
 - OAuth 2.1 授权服务器（MCP 客户端登录）：claude.ai、Claude Code 等用飞书账号登录，拿 JWT 访问 chatlog-mcp、PM 助理自己的 MCP（`/mcp`，v1.17.0）等资源。模块分工、端点、安全要点、钥匙轮换和部署事项见 `HUB_API.md`「OAuth 2.1 授权服务器」。在 `hub_config.json` 的 `oauth` 段开启，没有这一段时端点都是 404。
 
 ## 待开发
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
 - [x] Web 后台登录认证（v1.26.0 起经 Hub 单点登录，super_admin / pm 角色可访问）
-- [ ] 认证精简（v1.26.0，分支 `claude/auth-simplify`，待上线）：飞书令牌只放 Hub、网页经 Hub 单点登录、个人密钥合成一种；Hub 管理员密钥 `HUB_ADMIN_API_KEY` 自迁到 NAS 后没人用过，删不删待用户决定
+- [ ] 认证精简（v1.26.0，分支 `claude/auth-simplify`，待上线）：飞书令牌只放 Hub、网页经 Hub 单点登录、个人密钥合成一种，一并删掉没人用的 Hub 管理员取令牌接口（`HUB_ADMIN_API_KEY`）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口（v1.9.8）、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
 - [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档→ P5d 新 PM、交接与试用期（P5a 到 P5e 已随 v1.11.0 上线；P5c 的真实模型验收：v1.11.0 一遍通过、一遍漏了目标，v1.11.1 合并修复后 5 遍全过，P5d 的首周采纳率待真实项目验收）→ P5e 已有项目接入（默认 off；库副本分类：雅迪 B、719 C、本田 A，待用户核对）→ P5f 体验优化（v1.12.0；查漏已用真实模型在合成项目上验收，真实项目待接入后看）
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B

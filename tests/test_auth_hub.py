@@ -21,8 +21,7 @@ fake_config = types.ModuleType("config")
 for key, value in {
     "FEISHU_APP_ID": "test-app", "FEISHU_APP_SECRET": "test-app-secret",
     "HUB_CALLBACK_URI": "https://hub.example/hub/callback", "HUB_SECRET": "state-secret",
-    "HUB_ADMIN_API_KEY": "admin-test-key", "HUB_TOKEN_DB_PATH": "unused-test-db",
-    "ADMIN_OPEN_IDS": {"ou_admin1", "ou_admin2"},
+    "HUB_TOKEN_DB_PATH": "unused-test-db",
 }.items():
     setattr(fake_config, key, value)
 fake_feishu = types.ModuleType("feishu")
@@ -51,6 +50,8 @@ class HubApiTests(unittest.TestCase):
                  "redirect_uri": "https://client.example/auth/callback"},
                 {"id": "another", "secret": "client-two-secret",
                  "redirect_uri": "https://another.example/auth/callback"},
+                {"id": "hubapp", "secret": "hub-app-secret", "tokens": "hub",
+                 "redirect_uri": "https://hubapp.example/auth/callback"},
             ],
         }
         self.addCleanup(patch.stopall)
@@ -60,8 +61,6 @@ class HubApiTests(unittest.TestCase):
         patch.object(hub, "_token_store", self.store).start()
         patch.object(hub, "_token_locks", {}).start()
         patch.object(hub, "_auth_codes", {}).start()
-        patch.object(hub, "HUB_ADMIN_API_KEY", "admin-test-key").start()
-        patch.object(hub, "ADMIN_OPEN_IDS", {"ou_admin1", "ou_admin2"}).start()
         self.events = []
         self.refresh_calls = 0
         self.refresh_error = None
@@ -73,7 +72,6 @@ class HubApiTests(unittest.TestCase):
         self.app = importlib.import_module("hub_main").app
         self.client = TestClient(self.app)
         self.addCleanup(self.client.close)
-        self.headers = {"Authorization": "Bearer admin-test-key"}
 
     async def upstream(self, request):
         if request.url.path.endswith("/user_info"):
@@ -118,8 +116,16 @@ class HubApiTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def post_user_token(self, body=None):
-        return self.client.post("/hub/api/user-token", json=body or {}, headers=self.headers)
+    def app_token(self, open_id="ou_admin1", secret="hub-app-secret"):
+        """hub 模式应用（hubapp）代这个人现取访问令牌；事先登记过这个人。"""
+        self.store.record_client("hubapp", open_id)
+        return self.client.post("/hub/api/feishu-token", json={
+            "client_id": "hubapp", "client_secret": secret, "open_id": open_id})
+
+    def force_refresh(self, open_id="ou_admin1"):
+        """后台续期走的同一条路：强制向飞书换一次新令牌。"""
+        grant, _ = asyncio.run(hub._managed_token(open_id, force_refresh=True, touch=False))
+        return grant
 
     def legacy_refresh(self, refresh_token, client_id="chatlogger", secret="client-one-secret"):
         return self.client.post("/hub/api/refresh", json={
@@ -185,62 +191,55 @@ class HubApiTests(unittest.TestCase):
         finally:
             conn.close()
 
-    # ── 后台管理接口 ─────────────────────────────────────────
+    # ── 取令牌、续期与旧客户端兼容 ───────────────────────────
 
-    def test_admin_authentication_is_required_and_non_ascii_key_is_rejected(self):
+    def test_app_token_requires_client_credentials(self):
         self.grant()
-        for headers in ({}, {"Authorization": "Bearer wrong"}):
-            r = self.client.post("/hub/api/user-token", json={}, headers=headers)
-            self.assertEqual(r.status_code, 401)
-            self.assertEqual(r.headers["Cache-Control"], "no-store")
-            self.assertNotIn("user-original", r.text)
-        with self.assertRaises(Exception) as exc:
-            hub._require_admin("Bearer 非ASCII密钥")
-        self.assertEqual(exc.exception.status_code, 401)
+        r = self.app_token(secret="wrong")
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.headers["Cache-Control"], "no-store")
+        self.assertNotIn("user-original", r.text)
         self.assertEqual(self.refresh_calls, 0)
 
-    def test_valid_user_token_is_returned_without_refresh_credentials(self):
+    def test_valid_token_is_returned_without_refresh_credentials(self):
         self.grant()
-        r = self.post_user_token()
+        r = self.app_token()
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["user_access_token"], "user-original")
+        self.assertEqual(r.json()["access_token"], "user-original")
         self.assertEqual(r.json()["open_id"], "ou_admin1")
-        self.assertEqual(r.json()["token_type"], "Bearer")
-        self.assertFalse(r.json()["refreshed"])
         self.assertNotIn("refresh_token", r.json())
         self.assertEqual(r.headers["Cache-Control"], "no-store")
         self.assertEqual(self.refresh_calls, 0)
 
     def test_expired_token_is_rotated_and_persisted(self):
         original = self.grant(expires_in=-10)
-        r = self.post_user_token()
+        r = self.app_token()
         self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.json()["refreshed"])
         self.assertEqual(self.events[0]["refresh_token"], original["refresh_token"])
         self.assertEqual(self.store.get_grant("ou_admin1")["refresh_token"], "refresh-new-1")
         alias = self.store.find_refresh(original["refresh_token"])
         self.assertEqual(alias["open_id"], "ou_admin1")
         self.assertEqual(self.store.get_grant(alias["open_id"])["access_token"],
-                         r.json()["user_access_token"])
+                         r.json()["access_token"])
 
     def test_forced_refresh_and_old_client_reuse_current_credentials(self):
         original = self.grant()
-        r = self.post_user_token({"force_refresh": True})
+        current = self.force_refresh()
         old_client = self.legacy_refresh(original["refresh_token"])
-        self.assertEqual(r.status_code, 200)
         self.assertEqual(old_client.status_code, 200)
-        self.assertEqual(old_client.json()["access_token"], r.json()["user_access_token"])
+        self.assertEqual(old_client.json()["access_token"], current["access_token"])
         self.assertEqual(old_client.json()["refresh_token"], "refresh-new-1")
         self.assertEqual(self.refresh_calls, 1)
 
-    def test_concurrent_admin_and_legacy_refresh_use_upstream_credential_once(self):
+    def test_concurrent_app_and_legacy_refresh_use_upstream_credential_once(self):
         original = self.grant(expires_in=-10)
+        self.store.record_client("hubapp", "ou_admin1")
+        body = {"client_id": "hubapp", "client_secret": "hub-app-secret", "open_id": "ou_admin1"}
 
         async def run_requests():
             async with REAL_ASYNC_CLIENT(transport=httpx.ASGITransport(app=self.app),
                                          base_url="https://hub.example") as client:
-                tasks = [client.post("/hub/api/user-token", json={}, headers=self.headers)
-                         for _ in range(8)]
+                tasks = [client.post("/hub/api/feishu-token", json=body) for _ in range(8)]
                 tasks.append(client.post("/hub/api/refresh", json={
                     "client_id": "chatlogger", "client_secret": "client-one-secret",
                     "refresh_token": original["refresh_token"],
@@ -249,18 +248,17 @@ class HubApiTests(unittest.TestCase):
 
         results = asyncio.run(run_requests())
         self.assertTrue(all(r.status_code == 200 for r in results))
-        self.assertEqual({r.json()["user_access_token"] for r in results[:-1]}, {"user-new-1"})
-        self.assertEqual(results[-1].json()["access_token"], "user-new-1")
+        self.assertEqual({r.json()["access_token"] for r in results}, {"user-new-1"})
         self.assertEqual(self.refresh_calls, 1)
 
     def test_restart_retains_tokens_and_old_refresh_alias(self):
         original = self.grant()
-        r = self.post_user_token({"force_refresh": True})
+        current = self.force_refresh()
         hub._token_store = HubTokenStore(self.store.path)
         hub._token_locks.clear()
         after_restart = self.legacy_refresh(original["refresh_token"])
         self.assertEqual(after_restart.status_code, 200)
-        self.assertEqual(after_restart.json()["access_token"], r.json()["user_access_token"])
+        self.assertEqual(after_restart.json()["access_token"], current["access_token"])
         self.assertEqual(self.refresh_calls, 1)
 
     def test_unmanaged_legacy_refresh_is_enrolled_and_repeated_old_token_is_safe(self):
@@ -270,46 +268,29 @@ class HubApiTests(unittest.TestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(first.json()["access_token"], second.json()["access_token"])
         self.assertEqual(self.refresh_calls, 1)
-        self.assertEqual(self.post_user_token().json()["user_access_token"], first.json()["access_token"])
-
-    def test_multiple_accounts_require_selection_and_non_admin_accounts_are_hidden(self):
-        self.grant()
-        self.grant(open_id="ou_admin2")
-        self.grant(open_id="ou_member")
-        ambiguous = self.post_user_token()
-        self.assertEqual(ambiguous.status_code, 409)
-        self.assertEqual(ambiguous.json()["detail"]["code"], "account_required")
-        accounts = self.client.post("/hub/api/user-token/accounts", headers=self.headers).json()["accounts"]
-        self.assertEqual({a["open_id"] for a in accounts}, {"ou_admin1", "ou_admin2"})
-        self.assertEqual(self.post_user_token({"open_id": "ou_admin2"}).status_code, 200)
-        self.assertEqual(self.post_user_token({"open_id": "ou_member"}).status_code, 403)
-        self.assertNotIn("refresh_token", json.dumps(accounts))
+        self.assertEqual(self.app_token().json()["access_token"], first.json()["access_token"])
 
     def test_client_revocation_takes_effect_without_restart(self):
         self.grant()
-        self.assertEqual(self.post_user_token().status_code, 200)
+        self.assertEqual(self.app_token().status_code, 200)
         self.clients["clients"] = [self.clients["clients"][1]]
-        # client_id 不再影响取哪份令牌：校验注册并回显
-        self.assertEqual(self.post_user_token({"client_id": "chatlogger"}).status_code, 404)
-        self.assertEqual(self.post_user_token().status_code, 200)
+        self.assertEqual(self.app_token().status_code, 401)
         self.assertEqual(self.legacy_refresh("refresh-original-ou_admin1").status_code, 401)
 
     def test_missing_or_expired_authorization_returns_login_instruction(self):
-        for prepare in (lambda: None,
-                        lambda: (self.store.record_client("chatlogger", "ou_admin1"),
-                                 self.grant(expires_in=-10, refresh_in=-10))):
+        for prepare in (lambda: None, lambda: self.grant(expires_in=-10, refresh_in=-10)):
             prepare()
-            r = self.post_user_token()
+            r = self.app_token()
             self.assertEqual(r.status_code, 409)
             self.assertEqual(r.json()["detail"]["code"], "authorization_required")
             self.assertEqual(r.json()["detail"]["authorize_url"],
-                             "https://hub.example/hub/authorize?client_id=chatlogger")
+                             "https://hub.example/hub/authorize?client_id=hubapp")
         self.assertEqual(self.refresh_calls, 0)
 
     def test_invalid_refresh_requires_reauthorization_and_preserves_client_error_code(self):
         original = self.grant(expires_in=-10)
         self.refresh_error = 20073
-        r = self.post_user_token()
+        r = self.app_token()
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["detail"]["code"], "authorization_required")
         client = self.legacy_refresh(original["refresh_token"])
@@ -320,7 +301,7 @@ class HubApiTests(unittest.TestCase):
     def test_temporary_upstream_failure_does_not_destroy_refresh_credentials(self):
         original = self.grant(expires_in=-10)
         self.refresh_error = "timeout"
-        r = self.post_user_token()
+        r = self.app_token()
         self.assertEqual(r.status_code, 502)
         current = self.store.get_grant("ou_admin1")
         self.assertEqual(current["refresh_token"], original["refresh_token"])
@@ -335,7 +316,7 @@ class HubApiTests(unittest.TestCase):
         body = {"client_id": "chatlogger", "client_secret": "client-one-secret", "auth_code": code}
         correct = self.client.post("/hub/api/token", json=body)
         self.assertEqual(correct.status_code, 200)
-        self.assertEqual(self.post_user_token().json()["user_access_token"], correct.json()["access_token"])
+        self.assertEqual(self.app_token().json()["access_token"], correct.json()["access_token"])
         self.assertEqual(self.client.post("/hub/api/token", json=body).status_code, 400)
 
     def test_failed_identity_does_not_register_blank_user_and_legacy_still_receives_rotated_tokens(self):
@@ -349,19 +330,13 @@ class HubApiTests(unittest.TestCase):
         self.assertTrue(legacy.json()["refresh_token"])
         self.assertEqual(self.store.list_accounts(), [])
 
-    def test_disabled_api_and_strict_force_refresh(self):
-        self.grant()
-        self.assertEqual(self.post_user_token({"force_refresh": "false"}).status_code, 422)
-        hub.HUB_ADMIN_API_KEY = ""
-        self.assertEqual(self.post_user_token().status_code, 503)
-        self.assertEqual(self.refresh_calls, 0)
-
-    def test_token_values_and_admin_key_are_not_written_to_audit_log(self):
+    def test_token_values_and_client_secrets_are_not_written_to_audit_log(self):
         self.grant()
         with self.assertLogs("auth_hub", level="INFO") as captured:
-            self.post_user_token({"force_refresh": True})
+            self.force_refresh()
+            self.app_token()
         text = "\n".join(captured.output)
-        for value in ("user-new-1", "refresh-new-1", "admin-test-key", "test-app-secret"):
+        for value in ("user-new-1", "refresh-new-1", "hub-app-secret", "test-app-secret"):
             self.assertNotIn(value, text)
 
     @unittest.skipUnless(os.name == "posix", "Unix file permissions are validated on the deployment host")

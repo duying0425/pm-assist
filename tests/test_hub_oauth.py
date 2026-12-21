@@ -22,7 +22,7 @@ fake_config = types.ModuleType("config")
 for key, value in {
     "FEISHU_APP_ID": "test-app", "FEISHU_APP_SECRET": "test-app-secret",
     "HUB_CALLBACK_URI": "https://hub.example/hub/callback",
-    "HUB_SECRET": "state-secret", "HUB_ADMIN_API_KEY": "admin-test-key",
+    "HUB_SECRET": "state-secret",
     "HUB_TOKEN_DB_PATH": "", "ADMIN_OPEN_IDS": {"ou_admin1"},
     "HUB_OAUTH_KEY_DIR": "", "HUB_OAUTH_DB_PATH": "",
 }.items():

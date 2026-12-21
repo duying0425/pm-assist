@@ -15,18 +15,16 @@ import secrets
 import time
 import urllib.parse
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
-from pydantic import BaseModel, StrictBool
 
 import feishu
 from config import (
-    ADMIN_OPEN_IDS, FEISHU_APP_ID, FEISHU_APP_SECRET, HUB_ADMIN_API_KEY,
+    FEISHU_APP_ID, FEISHU_APP_SECRET,
     HUB_CALLBACK_URI, HUB_SECRET, HUB_TOKEN_DB_PATH,
 )
 from hub_tokens import HubTokenStore
@@ -155,27 +153,6 @@ async def _managed_token(open_id: str, force_refresh: bool = False,
                                           previous_refresh_token=grant["refresh_token"], used=touch)
         log.info("managed token refreshed open_id=%s", open_id)
         return saved, True
-
-
-def _require_admin(authorization: str):
-    if not HUB_ADMIN_API_KEY or not ADMIN_OPEN_IDS:
-        raise HTTPException(status_code=503, detail="后台 token API 尚未配置")
-    scheme, _, key = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(
-        key.encode(), HUB_ADMIN_API_KEY.encode()
-    ):
-        raise HTTPException(status_code=401, detail="invalid admin API key")
-
-
-def _admin_accounts() -> list[dict]:
-    # 授权按人一份，不再按应用过滤
-    return [a for a in token_store().list_accounts() if a["open_id"] in ADMIN_OPEN_IDS]
-
-
-class UserTokenRequest(BaseModel):
-    client_id: str | None = None
-    open_id: str | None = None
-    force_refresh: StrictBool = False
 
 
 # feishu_keepalive 配置段缺省值：最近 30 天用过、到期前 48 小时续、每小时跑一轮
@@ -642,58 +619,6 @@ async def api_tenant_token(data: dict):
     token = await feishu.get_tenant_token(FEISHU_APP_ID, FEISHU_APP_SECRET)
     log.info("tenant token delivered client=%s", c["id"])
     return {"tenant_access_token": token}
-
-
-# ── 后台一键获取用户 token（独立管理 API Key）────────────────
-
-@router.post("/api/user-token/accounts")
-async def api_user_token_accounts(authorization: str = Header(default="")):
-    _require_admin(authorization)
-    now = time.time()
-    return {"accounts": [{
-        "client_id": token_store().latest_client(a["open_id"]) or "",
-        "open_id": a["open_id"], "name": a["name"],
-        "expires_at": datetime.fromtimestamp(a["expires_at"], timezone.utc).isoformat(),
-        "refresh_available": a["refresh_expires_at"] > now,
-    } for a in _admin_accounts()]}
-
-
-@router.post("/api/user-token")
-async def api_user_token(data: UserTokenRequest, authorization: str = Header(default="")):
-    _require_admin(authorization)
-    registered = _clients(load_hub_config())
-    if data.open_id and data.open_id not in ADMIN_OPEN_IDS:
-        raise HTTPException(status_code=403, detail="仅允许获取已配置管理员的授权 token")
-    if data.client_id and data.client_id not in registered:
-        raise HTTPException(status_code=404, detail="未注册的接入应用")
-    # 授权按人一份：client_id 只校验注册并回显，不再影响取哪份令牌
-    accounts = [a for a in _admin_accounts()
-                if not data.open_id or a["open_id"] == data.open_id]
-    if not accounts:
-        client_id = data.client_id or next(iter(registered))
-        raise _authorization_required(client_id)
-    if len(accounts) != 1:
-        raise HTTPException(status_code=409, detail={
-            "code": "account_required", "message": "存在多个授权，请指定 open_id。",
-            "accounts": [{
-                "client_id": token_store().latest_client(a["open_id"]) or "",
-                "open_id": a["open_id"], "name": a["name"],
-            } for a in accounts],
-        })
-    account = accounts[0]
-    client_id = data.client_id or token_store().latest_client(account["open_id"]) or ""
-    grant, refreshed = await _managed_token(account["open_id"],
-                                            force_refresh=data.force_refresh,
-                                            client_id=client_id)
-    log.info("admin user token delivered client=%s open_id=%s refreshed=%s",
-             client_id, account["open_id"], refreshed)
-    return {
-        "user_access_token": grant["access_token"], "token_type": "Bearer",
-        "expires_in": max(0, int(grant["expires_at"] - time.time())),
-        "expires_at": datetime.fromtimestamp(grant["expires_at"], timezone.utc).isoformat(),
-        "client_id": client_id, "open_id": grant["open_id"], "name": grant["name"],
-        "refreshed": refreshed,
-    }
 
 
 # ── 后台续期：最近用过的人，刷新令牌到期前主动刷新 ───────────

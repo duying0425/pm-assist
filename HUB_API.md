@@ -1,93 +1,10 @@
-# Hub 后台获取用户 Access Token
+# Auth Hub 接口说明
 
-后台接口由 `aliyun-cf` 上的 `pm-hub` 提供，地址为 `https://pm.tmhcorps.cn`。
-Hub 保存已授权用户的凭证，后台调用不需要 SSH，不需要新建 client，也不依赖 NAS 在线。
+Hub（`hub_main.py`，线上容器 `pm-assist-hub-1`，地址 `https://pm.tmhcorps.cn/hub/`）替各应用向飞书登录、按人保管飞书授权并续期、记住浏览器（单点登录），另做 MCP 客户端的 OAuth 授权服务器。原来给管理员取令牌的后台接口 `POST /hub/api/user-token`（`HUB_ADMIN_API_KEY`）和两个取令牌脚本已在 v1.26.0 删掉：自 2026-12-15 迁到 NAS 后没有调用过，脚本是给阿里云旧服务器写的。
 
-## 一次请求获取 token
+## 授权与应用
 
-```http
-POST /hub/api/user-token
-Authorization: Bearer <HUB_ADMIN_API_KEY>
-Content-Type: application/json
-
-{}
-```
-
-有唯一管理员授权时，空 JSON 对象即可取 token。有效期不足 5 分钟时自动续期，其他情况返回当前有效 token。
-立即生成新 token：发送 `{"force_refresh":true}`。接口返回 `user_access_token`，供飞书 API 的 `Authorization: Bearer <user_access_token>` 请求头使用。
-
-| 请求参数 | 类型 | 说明 |
-|---|---|---|
-| `client_id` | string，可选 | 兼容旧脚本保留；只校验注册并回显，不影响取哪份令牌（授权按人一份） |
-| `open_id` | string，可选 | 指定 `ADMIN_OPEN_IDS` 中的管理员账号 |
-| `force_refresh` | boolean，可选 | 默认为 `false`；字符串不接受 |
-
-响应结构示例（凭证和时间为占位示例）：
-
-```json
-{
-  "user_access_token": "u-...",
-  "token_type": "Bearer",
-  "expires_in": 7199,
-  "expires_at": "2026-10-09T10:00:00+00:00",
-  "client_id": "chatlogger",
-  "open_id": "ou_...",
-  "name": "用户姓名",
-  "refreshed": true
-}
-```
-
-`expires_at` 为 UTC 的 ISO 8601 时间，`expires_in` 为剩余秒数。后台接口不下发 refresh_token。
-所有 `/hub/api/` 响应均带 `Cache-Control: no-store` 和 `Pragma: no-cache`。
-
-PowerShell 示例：
-
-```powershell
-$headers = @{ Authorization = "Bearer $env:HUB_ADMIN_API_KEY" }
-$result = Invoke-RestMethod -Method Post `
-  -Uri 'https://pm.tmhcorps.cn/hub/api/user-token' `
-  -Headers $headers -ContentType 'application/json' -Body '{}'
-$result.user_access_token
-```
-
-Windows 调用脚本为 `tools/Get-UserAccessToken.ps1`，与单独提供的 `hub_api_config.json` 放在同一目录：
-
-```powershell
-.\Get-UserAccessToken.ps1                 # 获取可用 token，写入 user_access_token.json
-.\Get-UserAccessToken.ps1 -ForceRefresh   # 立即生成新 token 并保存
-```
-
-配置文件中的 `url`、`api_key`、`client_id`、`open_id` 分别为接口地址、后台 API Key、授权来源及用户标识；该文件不进入 Git。
-脚本默认只打印账号、到期时间和保存路径。`-PassThru` 返回完整对象，供其他脚本使用。
-可选 `-Verify` 会从运行脚本的电脑额外调用飞书 user_info 接口，需要该电脑能访问飞书 API。
-
-## Aliyun 服务器一键脚本
-
-`aliyun-cf` 的用户目录已安装 `~/get_user_access_token.sh`，脚本开头有完整中文说明：
-
-```bash
-~/get_user_access_token.sh                  # 获取并保存到 ~/user_access_token.json
-~/get_user_access_token.sh --force-refresh  # 立即更新 token
-~/get_user_access_token.sh --verify         # 获取后用飞书 user_info 核验身份
-~/get_user_access_token.sh --print-token    # 仅输出 token，方便复制或脚本读取
-~/get_user_access_token.sh --help           # 查看账号选择、输出位置等选项
-```
-
-脚本使用现有 `~/pm-assist/venv`，从 `~/pm-assist/.env` 读取 `HUB_ADMIN_API_KEY`，直接访问本机 Hub 的 `127.0.0.1:8002`。
-密钥不写入脚本；输出 JSON 的权限为 `0600`，默认只显示账号、到期时间和文件位置。获取或验证失败时保留原文件。
-存在多个授权时，用 `--client-id chatlogger --open-id ou_...` 指定账号；迁移项目目录时设置 `PM_ASSIST_DIR`。
-
-Git 中的维护源文件为 `tools/get_user_access_token.sh`，更新后可同步到用户目录：
-
-```bash
-install -m 700 ~/pm-assist/tools/get_user_access_token.sh ~/get_user_access_token.sh
-```
-
-脚本为单独的调用工具，安装或更新脚本无需重启 Hub 或业务服务。
-
-## 授权与账号选择
-
-- 首次仍需要用户在接入应用中登录飞书，完成 OAuth 授权；后台 API 不能跳过用户授权。
+- 首次仍需要用户在接入应用中登录飞书，完成 OAuth 授权。
 - **授权按人一份**：同一个人不管从几个应用登录，Hub 在 `feishu_grants` 只存一行飞书授权（刷新令牌 7 天有效且一次性，集中一份才能持续续期）。`client_users` 表记录「这个人登录过哪个应用」，是应用能代这个人取令牌的前提。
 - `/hub/callback` 收到飞书授权即写入这个人的授权并登记应用，再发只含身份（client_id、open_id、name）的一次性 `auth_code`。
 - `hub_config.json` 的 clients 每项可选 `"tokens"` 字段：
@@ -96,9 +13,6 @@ install -m 700 ~/pm-assist/tools/get_user_access_token.sh ~/get_user_access_toke
   - `"none"`（只要身份，pm-web 等 PM 助理网页）：`POST /hub/api/token` 只返回 `{open_id, name}`；去飞书登录时只确认身份、不申请 scopes，回调不写 `feishu_grants`。
 - 旧版按 (client_id, open_id) 存的 `user_tokens`、`refresh_aliases` 表在建库时做一次幂等迁移（每人取刷新令牌最晚过期的一行；别名全部带上 open_id 迁到 `refresh_aliases_v2`；旧应用还拿着的刷新令牌也登记为别名），迁移后旧表保留只读、不再写入，回退旧版 Hub 仍可读。
 - 存量 `chatlogger` 凭证可经迁移继承，无需用户重新登录。
-- 后台只允许获取 `ADMIN_OPEN_IDS` 中的用户。
-- 多份授权时返回 `409 account_required`，用 `open_id` 指定账号（`client_id` 参数保留兼容旧脚本，只校验注册并回显，不影响取哪份令牌）。
-- 账号元数据接口：`POST /hub/api/user-token/accounts`，使用相同后台 API Key，不返回任何 token。
 - 刷新凭证到期或已使用时返回 `409 authorization_required` 和授权入口；用户应在对应接入应用中重新登录。其他飞书拒绝刷新错误保留为 HTTP 400，见 `detail.code`。
 
 ## 网页统一经 Hub 登录（单点登录）
@@ -153,26 +67,23 @@ Content-Type: application/json
 | HTTP 状态 | 含义 |
 |---|---|
 | 400 | 飞书拒绝刷新；`detail.code` 保留飞书错误码，需排查应用配置或重新授权 |
-| 401 | 后台 API Key 缺少或错误 |
-| 403 | 指定用户未配置为管理员 |
+| 401 | 应用凭证（client_id、client_secret）缺少或错误 |
+| 403 | 应用不是 hub 模式，或这个人没有登录过该应用 |
 | 404 | client 已删除或未注册 |
-| 409 | 需要重新授权或选择账号；看 `detail.code` |
+| 409 | 需要重新授权；看 `detail.code` |
 | 422 | 参数类型错误 |
 | 502 | 飞书请求暂时失败；保留现有凭证，可稍后重试 |
-| 503 | API Key 或管理员列表未配置，后台功能禁用 |
 
 ## 配置与维护
 
-`.env` 新增 `HUB_ADMIN_API_KEY=<随机长密钥>`；可选 `HUB_TOKEN_DB_PATH`，默认 `data/hub_tokens.sqlite3`。
-生成 API Key：`python -c "import secrets; print(secrets.token_urlsafe(32))"`。
-修改环境变量后执行 `systemctl --user restart pm-hub`；`hub_config.json` 仍热加载。
+可选 `HUB_TOKEN_DB_PATH`，默认 `data/hub_tokens.sqlite3`（线上在 `hub/` 状态目录）。修改 `.env` 后重建 hub 容器；`hub_config.json` 每次请求重读，改了即时生效。
 
 数据库权限为 `0600`，不进入 Git。凭证数据需随服务备份，使用 SQLite backup API，避免直接复制运行中的 WAL 数据库文件。
-保持单个 uvicorn 进程，勿增加 `--workers`：授权码和续期锁在进程内；同一用户的取 token、客户端刷新和新授权交付串行执行。
+保持单个 uvicorn 进程，勿增加 `--workers`：授权码和续期锁在进程内；同一用户的现取令牌、后台续期、旧客户端刷新和新授权交付串行执行。
 
 后台续期后，原客户端拿着旧刷新凭证调用 `/hub/api/refresh` 时，Hub 根据按人的凭证摘要返回当前凭证，避免重复消耗一次性刷新凭证；旧摘要保留至相应到期时间。
 原 `/hub/api/token`、`/hub/api/refresh`、`/hub/api/tenant-token` 的参数和响应字段保持兼容（wikilogger、minute-archivist 不用改）。
-日志记录 client、open_id 和结果，不记录 access_token、refresh_token 或 API Key。
+日志记录 client、open_id 和结果，不记录 access_token、refresh_token 或应用密钥。
 
 ## 线上部署与回退（本次令牌集中改造）
 
