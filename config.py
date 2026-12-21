@@ -40,6 +40,27 @@ def _parse_ingest_keys(raw: str) -> list[dict[str, str]]:
 
 
 INGEST_KEYS = _parse_ingest_keys(os.getenv("INGEST_KEYS", ""))
+
+
+def _parse_key_check_clients(raw: str) -> list[dict[str, str]]:
+    """Parse service:secret entries without ever logging the secret."""
+    entries: list[dict[str, str]] = []
+    for index, item in enumerate(raw.split(","), start=1):
+        item = item.strip()
+        if not item:
+            continue
+        parts = item.split(":", 1)
+        if len(parts) != 2 or not all(part.strip() for part in parts):
+            log.warning("Skipping malformed KEY_CHECK_CLIENTS entry at position %d", index)
+            continue
+        entries.append({"service": parts[0].strip(), "secret": parts[1].strip()})
+    return entries
+
+
+# 允许调 /api/keys/check 核对个人密钥的服务（服务名:服务密钥，逗号分隔）
+KEY_CHECK_CLIENTS = _parse_key_check_clients(os.getenv("KEY_CHECK_CLIENTS", ""))
+# chatlog 的 MCP 对外地址（个人密钥「聊天记录只读」用途的说明里给用户看），不配置就不写
+CHATLOG_MCP_URL = os.getenv("CHATLOG_MCP_URL", "").strip().rstrip("/")
 INTAKE_STORE_DIR = os.getenv(
     "INTAKE_STORE_DIR", os.path.join(os.path.dirname(__file__), "data", "intake")
 )
