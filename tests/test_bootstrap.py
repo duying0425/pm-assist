@@ -291,7 +291,9 @@ class FlowTests(BootstrapCase):
 
     def test_expired_draft_stops_and_can_be_retried(self):
         run, _ = self.drafted()
-        self.now += timedelta(days=40)
+        # 待审建议的 created_at 由库按真实时间写（CURRENT_TIMESTAMP），测试时钟是固定的 NOW：
+        # 从两者中较晚的那个往后推，过了 2026-12-19 这条用例才不会因为日期而失败
+        self.now = max(self.now, datetime.now(timezone.utc)) + timedelta(days=40)
         candidates.expire(self.now)
         bootstrap.tick(self.now)
         self.assertEqual("failed", self.run_now()["status"])
