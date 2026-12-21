@@ -40,6 +40,8 @@ _FEISHU_USER_INFO = "https://open.feishu.cn/open-apis/authen/v1/user_info"
 
 _STATE_TTL = 600      # 授权跳转 state 有效期（秒）
 _AUTH_CODE_TTL = 300  # 一次性 auth_code 有效期（秒）
+_SESSION_EXTEND_GAP = 86400  # 会话顺延的最小间隔（秒）：超过 1 天没顺延才往后推
+SESSION_COOKIE = "hub_session"
 
 # hub 配置文件：全局授权 scope + client 注册表，每次请求现读，改动免重启
 _HUB_CONFIG_FILE = Path(__file__).with_name("hub_config.json")
@@ -196,6 +198,26 @@ def keepalive_settings(cfg: dict) -> dict:
     return out
 
 
+# sso 配置段缺省值：登录会话保持 30 天
+_SSO_DEFAULTS = {"login_days": 30}
+
+
+def sso_settings(cfg: dict) -> dict:
+    """读 sso 配置段；缺省用默认值，login_days 必须是 1–365 的整数。"""
+    raw = cfg.get("sso")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("sso 必须为对象")
+    out = {}
+    for key, default in _SSO_DEFAULTS.items():
+        value = raw.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 365:
+            raise ValueError(f"sso.{key} 必须为 1–365 的整数")
+        out[key] = value
+    return out
+
+
 def load_hub_config() -> dict:
     try:
         cfg = json.loads(_HUB_CONFIG_FILE.read_text(encoding="utf-8"))
@@ -206,9 +228,10 @@ def load_hub_config() -> dict:
         for i, c in enumerate(cfg["clients"]):
             if not isinstance(c, dict):
                 raise ValueError(f"clients[{i}] 必须为对象")
-            if c.get("tokens", "legacy") not in ("hub", "legacy"):
-                raise ValueError(f'clients[{i}].tokens 只能为 "hub" 或 "legacy"')
+            if c.get("tokens", "legacy") not in ("hub", "legacy", "none"):
+                raise ValueError(f'clients[{i}].tokens 只能为 "hub"、"legacy" 或 "none"')
         keepalive_settings(cfg)
+        sso_settings(cfg)
     except (OSError, ValueError) as e:
         log.error("hub_config.json 加载失败: %s", e)
         raise HTTPException(status_code=500, detail="hub 配置加载失败，请检查 hub_config.json")
@@ -336,13 +359,130 @@ async def feishu_identity(code: str, client_id: str) -> FeishuIdentity:
 
 # ── 授权入口 / 回调（浏览器 302 链路）────────────────────────
 
+# ── 登录会话（hub_session Cookie）──────────────────────────────
+
+def start_session(open_id: str, name: str, cfg: dict) -> dict:
+    """经飞书确认了身份后建会话，返回带 ``id``（会话号明文）的行。"""
+    session_id, row = token_store().create_session(open_id, name, sso_settings(cfg)["login_days"])
+    row["id"] = session_id
+    return row
+
+
+def attach_session(response: Response, open_id: str, name: str, cfg: dict) -> Response:
+    """经飞书确认了身份后建会话并把 Cookie 挂到响应上（建会话/下发 Cookie 的唯一入口）。"""
+    session = start_session(open_id, name, cfg)
+    return _set_session_cookie(response, session["id"], sso_settings(cfg)["login_days"])
+
+
+def _session_cookie_kwargs(days: float) -> dict:
+    return {"path": "/hub", "httponly": True, "secure": True, "samesite": "lax",
+            "max_age": int(days * 86400)}
+
+
+def _set_session_cookie(response: Response, session_id: str, days: float) -> Response:
+    response.set_cookie(SESSION_COOKIE, session_id, **_session_cookie_kwargs(days))
+    return response
+
+
+def _load_session(request: Request, cfg: dict) -> dict | None:
+    """带有效 hub_session 时返回会话行（附 ``id``）；需要顺延时行里带 ``_extend``，
+    由调用方用 ``_apply_session_extension`` 挂到响应上。"""
+    session_id = request.cookies.get(SESSION_COOKIE, "")
+    if not session_id:
+        return None
+    store = token_store()
+    row = store.get_session(session_id)
+    if not row:
+        return None
+    days = sso_settings(cfg)["login_days"]
+    now = time.time()
+    if row["expires_at"] - now < days * 86400 - _SESSION_EXTEND_GAP:
+        # 距上次顺延超过 1 天：会话和 Cookie 一起往后推
+        store.extend_session(row["id_hash"], days)
+        row = store.get_session(session_id) or row
+        row["id"] = session_id
+        row["_extend"] = days
+    else:
+        store.touch_session(row["id_hash"])
+    return row
+
+
+def _apply_session_extension(response: Response, session: dict | None) -> Response:
+    """_load_session 判定要顺延时，把新 Cookie 挂到响应上。"""
+    if session and session.get("_extend"):
+        _set_session_cookie(response, session["id"], session["_extend"])
+    return response
+
+
+@router.get("/logout")
+def hub_logout(request: Request, client_id: str = ""):
+    """作废当前 Hub 会话、清 Cookie，跳该应用登记的 logout_uri；
+    没登记或不认识 client_id 时只显示「已退出」页，不跳转（防开放跳转）。"""
+    cfg = load_hub_config()
+    session_id = request.cookies.get(SESSION_COOKIE, "")
+    if session_id and (row := token_store().get_session(session_id)):
+        token_store().revoke_session(row["id_hash"])
+    response: Response = HTMLResponse("<h3>已退出 PM 助理登录。</h3>")
+    response.delete_cookie(SESSION_COOKIE, path="/hub")
+    if client_id and (c := _clients(cfg).get(client_id)) and c.get("logout_uri"):
+        response = RedirectResponse(c["logout_uri"], status_code=302)
+    return response
+
+
+def _issue_auth_code(client_id: str, open_id: str, name: str) -> str:
+    """发一次性 auth_code（经飞书与免登录共用这一个发码函数，内容一样）。"""
+    _purge_expired()
+    auth_code = secrets.token_urlsafe(32)
+    _auth_codes[auth_code] = {
+        "client_id": client_id,
+        "open_id": open_id,
+        "name": name,
+        "exp": time.time() + _AUTH_CODE_TTL,
+    }
+    log.info("auth_code issued client=%s open_id=%s", client_id, open_id)
+    return auth_code
+
+
+def _back_to_client(c: dict, client_state: str, params: dict) -> RedirectResponse:
+    sep = "&" if "?" in c["redirect_uri"] else "?"
+    if client_state:
+        params = {**params, "state": client_state}
+    return RedirectResponse(c["redirect_uri"] + sep + urllib.parse.urlencode(params))
+
+
+def _redirect_with_code(c: dict, client_state: str, open_id: str, name: str) -> RedirectResponse:
+    return _back_to_client(c, client_state, {"auth_code": _issue_auth_code(c["id"], open_id, name)})
+
+
+def _feishu_grant_usable(open_id: str) -> bool:
+    """这个人的飞书授权还能用：访问令牌没过期，或刷新令牌没过期。"""
+    grant = token_store().get_grant(open_id)
+    return bool(grant) and (grant["expires_at"] > time.time()
+                            or (grant["refresh_token"] and grant["refresh_expires_at"] > time.time()))
+
+
 @router.get("/authorize")
-def hub_authorize(client_id: str = "", state: str = ""):
+def hub_authorize(request: Request, client_id: str = "", state: str = "", prompt: str = ""):
+    """应用登录入口。带有效 Hub 会话时按应用注册的 tokens 模式决定能否免登录：
+    none 直接发码；hub 在这个人的飞书授权还能用时发码并补记应用登记；
+    legacy 照旧每次去飞书。prompt=login 一律去飞书（换人、绑定飞书账号）；
+    prompt=none 只试免登录，不行就带 error=login_required 回应用（应用显示自己的登录页，
+    给没有飞书的口令账号留出入口）。"""
     cfg = load_hub_config()
     c = _clients(cfg).get(client_id)
     if not c:
         raise HTTPException(status_code=404, detail="未注册的接入应用")
-    return RedirectResponse(feishu_login_url(client_id, state, cfg["scopes"]))
+    session = _load_session(request, cfg) if prompt != "login" else None
+    if (session and c.get("tokens", "legacy") != "legacy"
+            and (c.get("tokens") == "none" or _feishu_grant_usable(session["open_id"]))):
+        if c.get("tokens") == "hub":
+            token_store().record_client(c["id"], session["open_id"])
+        response = _redirect_with_code(c, state, session["open_id"], session["name"])
+        return _apply_session_extension(response, session)
+    if prompt == "none":
+        return _apply_session_extension(_back_to_client(c, state, {"error": "login_required"}), session)
+    scopes = cfg["scopes"] if c.get("tokens", "legacy") != "none" else ()
+    return RedirectResponse(feishu_login_url(client_id, state, scopes))
 
 
 @router.get("/callback")
@@ -362,34 +502,23 @@ async def hub_callback(request: Request, code: str = "", state: str = "", error:
         return HTMLResponse(f"<h3>{e.message}</h3>", status_code=e.status)
     data, received_at = identity.grant, identity.received_at
 
-    # 授权按人一份：飞书返回的授权覆盖这个人的旧授权（被替换的旧刷新令牌
-    # 登记为别名，还拿着它的旧应用仍能找到这个人），并登记「登录过该应用」。
-    async with _token_lock(identity.open_id):
-        previous = token_store().get_grant(identity.open_id)
-        token_store().save_grant({
-            "open_id": identity.open_id, "name": identity.name,
-            "access_token": data["access_token"], "refresh_token": data["refresh_token"],
-            "expires_at": received_at + data.get("expires_in", 0),
-            "refresh_expires_at": received_at + data.get("refresh_token_expires_in", 0),
-        }, previous_refresh_token=(previous or {}).get("refresh_token", ""))
+    if c.get("tokens") != "none":
+        # 授权按人一份：飞书返回的授权覆盖这个人的旧授权（被替换的旧刷新令牌
+        # 登记为别名，还拿着它的旧应用仍能找到这个人），并登记「登录过该应用」。
+        async with _token_lock(identity.open_id):
+            previous = token_store().get_grant(identity.open_id)
+            token_store().save_grant({
+                "open_id": identity.open_id, "name": identity.name,
+                "access_token": data["access_token"], "refresh_token": data["refresh_token"],
+                "expires_at": received_at + data.get("expires_in", 0),
+                "refresh_expires_at": received_at + data.get("refresh_token_expires_in", 0),
+            }, previous_refresh_token=(previous or {}).get("refresh_token", ""))
     token_store().record_client(c["id"], identity.open_id)
 
-    # auth_code 只放身份，不放令牌；令牌在 Hub 里按人保管
-    _purge_expired()
-    auth_code = secrets.token_urlsafe(32)
-    _auth_codes[auth_code] = {
-        "client_id": c["id"],
-        "open_id": identity.open_id,
-        "name": identity.name,
-        "exp": time.time() + _AUTH_CODE_TTL,
-    }
-    log.info("auth_code issued client=%s open_id=%s", c["id"], identity.open_id)
-
-    sep = "&" if "?" in c["redirect_uri"] else "?"
-    params = {"auth_code": auth_code}
-    if parsed["client_state"]:
-        params["state"] = parsed["client_state"]
-    return RedirectResponse(c["redirect_uri"] + sep + urllib.parse.urlencode(params))
+    # 经飞书确认了身份：统一建 Hub 会话并下发 Cookie
+    cfg = load_hub_config()
+    response = _redirect_with_code(c, parsed["client_state"], identity.open_id, identity.name)
+    return attach_session(response, identity.open_id, identity.name, cfg)
 
 
 # ── 换发接口（接入应用服务端 → hub）──────────────────────────
@@ -413,6 +542,9 @@ async def api_token(data: dict):
             raise HTTPException(status_code=400, detail="auth_code 无效或已过期")
         del _auth_codes[auth_code]
     token_store().record_client(c["id"], entry["open_id"])
+    if c.get("tokens") == "none":
+        # 只换身份的应用（PM 助理网页）：不需要飞书令牌
+        return {"open_id": entry["open_id"], "name": entry["name"]}
     grant, _ = await _managed_token(entry["open_id"], client_id=c["id"])
     log.info("token delivered client=%s open_id=%s", c["id"], entry["open_id"])
     if c.get("tokens") == "hub":

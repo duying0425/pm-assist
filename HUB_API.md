@@ -93,12 +93,24 @@ install -m 700 ~/pm-assist/tools/get_user_access_token.sh ~/get_user_access_toke
 - `hub_config.json` 的 clients 每项可选 `"tokens"` 字段：
   - `"legacy"`（默认，wikilogger、minute-archivist 等旧应用）：`POST /hub/api/token` 照旧返回 `access_token、refresh_token、expires_in、refresh_token_expires_in、open_id、name`，令牌取自这个人那一份授权，应用自己保管和轮换（经 `/hub/api/refresh`）。
   - `"hub"`（新方式，chatlogger）：`POST /hub/api/token` 只返回 `open_id、name、access_token、expires_in`，**不含刷新令牌**；应用要用飞书接口时经 `POST /hub/api/feishu-token` 现取访问令牌。写别的值会让 Hub 对所有请求报 500（看 Hub 日志）。
+  - `"none"`（只要身份，pm-web 等 PM 助理网页）：`POST /hub/api/token` 只返回 `{open_id, name}`；去飞书登录时只确认身份、不申请 scopes，回调不写 `feishu_grants`。
 - 旧版按 (client_id, open_id) 存的 `user_tokens`、`refresh_aliases` 表在建库时做一次幂等迁移（每人取刷新令牌最晚过期的一行；别名全部带上 open_id 迁到 `refresh_aliases_v2`；旧应用还拿着的刷新令牌也登记为别名），迁移后旧表保留只读、不再写入，回退旧版 Hub 仍可读。
 - 存量 `chatlogger` 凭证可经迁移继承，无需用户重新登录。
 - 后台只允许获取 `ADMIN_OPEN_IDS` 中的用户。
 - 多份授权时返回 `409 account_required`，用 `open_id` 指定账号（`client_id` 参数保留兼容旧脚本，只校验注册并回显，不影响取哪份令牌）。
 - 账号元数据接口：`POST /hub/api/user-token/accounts`，使用相同后台 API Key，不返回任何 token。
 - 刷新凭证到期或已使用时返回 `409 authorization_required` 和授权入口；用户应在对应接入应用中重新登录。其他飞书拒绝刷新错误保留为 HTTP 400，见 `detail.code`。
+
+## 网页统一经 Hub 登录（单点登录）
+
+各网页应用登录时统一到 `/hub/authorize` 走一圈，Hub 认得这个浏览器就直接带码跳回，不再每次去飞书。
+
+- **Hub 登录会话**：Hub 经飞书确认一个人的身份后（`/hub/callback` 或 Hub 自己的内部登录流程）统一建会话，下发 `hub_session` Cookie（`Path=/hub`、`HttpOnly`、`Secure`、`SameSite=Lax`）。保持天数由 `hub_config.json` 顶层可选段 `sso` 配置：`{"login_days": 30}`，1–365 的整数，缺省 30。会话存 `hub_sessions` 表（只存会话号的 SHA-256，明文只在 Cookie 里）；每用一次，若距上次顺延超过 1 天，`expires_at` 和 Cookie 一起往后推。飞书授权失效（20073）不影响会话；账号在应用侧被停用由各应用自己判断。
+- **`GET /hub/authorize` 免登录**：请求带有效 `hub_session` 时，`tokens` 为 `"none"` 的应用直接发一次性 `auth_code` 跳回；`"hub"` 的应用在这个人的飞书授权还能用（访问或刷新令牌未过期）时直接发码并补记 `client_users`；`"legacy"` 照旧每次去飞书。带 `prompt=login` 一律去飞书（换人登录、绑定飞书账号）；带 `prompt=none` 只试免登录，不行就带 `error=login_required`（和原 `state`）跳回应用，由应用显示自己的登录页（PM 助理的登录页用它，这样没有飞书的口令账号也进得去）。免登录发出的 `auth_code` 与经飞书发出的走同一个发码函数，内容一致，应用传的 `state` 原样带回。
+- **`GET /hub/logout?client_id=…`**：作废当前 Hub 会话、清 Cookie，跳该应用登记的 `logout_uri`（clients 新可选字段，线上 chatlogger 项要补 `https://chatlogger.tmhcorps.cn/?out=1`）；没登记或 `client_id` 不认识时只显示「已退出」页，不跳转（防开放跳转）。
+- **PM 助理网页（pm-web）**：`tokens: "none"`、`redirect_uri: https://pm.tmhcorps.cn/app/hub-callback`。业务 `.env` 新增 `HUB_URL`（线上 `http://hub:8002`）、`HUB_PUBLIC_URL`（默认 `https://pm.tmhcorps.cn`）、`HUB_CLIENT_ID`（默认 `pm-web`）、`HUB_CLIENT_SECRET`；没配 `HUB_CLIENT_SECRET` 时登录页只有口令登录。登录页先带 `prompt=none` 静默问 Hub，Hub 不认得就留在登录页（飞书按钮和口令框都在）。`pm_session` 改为默认 30 天、剩余寿命不足「满期减 1 天」时重发（运行参数 `web_session_days`），旧的 8 小时 Cookie 访问一次即换成新期限。飞书后台登记的旧回调 `/admin/oauth/callback` 保留为跳到登录页的兼容入口，不需要改飞书后台。
+- **chatlogger**：登录 state 为随机数并存 Flask 会话，回调比对（防登录伪造）；未登录访问首页直接跳 Hub 授权，`?out=1` 显示登录页不自动跳；退出经 `GET /hub/logout?client_id=chatlogger`。
+- Hub 的 MCP OAuth 授权（`/hub/oauth/*`）不用 Hub 会话免登录，保持现状。
 
 ## 现取访问令牌（新方式应用）
 

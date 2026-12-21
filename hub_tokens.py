@@ -1,9 +1,11 @@
-"""Hub 用户飞书授权持久化：按人一份授权 + 应用登录登记 + 旧刷新令牌别名。
+"""Hub 用户飞书授权持久化：按人一份授权 + 应用登录登记 + 旧刷新令牌别名 + 登录会话。
 
 飞书的刷新令牌 7 天有效且一次性：应用各自保存会很快失效，所以 Hub 按人
 保存唯一一份授权（feishu_grants），应用要用访问令牌时向 Hub 现取。
 client_users 记录「这个人登录过这个应用」，是应用能代这个人取令牌的前提。
 refresh_aliases_v2 认旧刷新令牌：查到就映射到这个人当前的那份授权。
+hub_sessions 是「这个浏览器是谁」的登录会话（hub_session Cookie 只存会话号
+明文，库里只存其 SHA-256）；各网页经 /hub/authorize 免登录靠它。
 旧版按 (client_id, open_id) 存的 user_tokens / refresh_aliases 表保留只读
 （回退旧版 Hub 仍可读），建库时做一次幂等迁移，之后不再写入。
 """
@@ -12,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -51,6 +54,15 @@ class HubTokenStore:
                     token_hash TEXT PRIMARY KEY,
                     open_id TEXT NOT NULL,
                     expires_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS hub_sessions (
+                    id_hash TEXT PRIMARY KEY,
+                    open_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked_at REAL
                 );
             """)
             self._migrate_legacy(conn)
@@ -228,3 +240,46 @@ class HubTokenStore:
                 ORDER BY refresh_expires_at
             """, (now - used_within, now, now + refresh_margin)).fetchall()
         return [dict(row) for row in rows]
+
+    # ── 登录会话（hub_sessions）──────────────────────────────
+
+    def create_session(self, open_id: str, name: str, days: float) -> tuple[str, dict]:
+        """新会话：返回（会话号明文，行）。明文只放进 Cookie，库里只存哈希。"""
+        session_id = secrets.token_urlsafe(32)
+        now = time.time()
+        row = {
+            "id_hash": self._hash(session_id), "open_id": open_id, "name": str(name or ""),
+            "created_at": now, "last_seen_at": now, "expires_at": now + days * 86400,
+            "revoked_at": None,
+        }
+        with self._connect() as conn:
+            conn.execute("INSERT INTO hub_sessions VALUES (?,?,?,?,?,?,?)",
+                         tuple(row.values()))
+        return session_id, row
+
+    def get_session(self, session_id: str, now: float | None = None) -> dict | None:
+        """有效会话的行；没有、过期、已作废都返回 None。"""
+        now = time.time() if now is None else now
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM hub_sessions WHERE id_hash=? AND expires_at > ?"
+                " AND revoked_at IS NULL", (self._hash(session_id), now)).fetchone()
+        return dict(row) if row else None
+
+    def extend_session(self, id_hash: str, days: float, now: float | None = None) -> None:
+        """顺延会话：只在超过 last_extend_gap 秒没顺延时调用。"""
+        now = time.time() if now is None else now
+        with self._connect() as conn:
+            conn.execute("UPDATE hub_sessions SET expires_at=?, last_seen_at=? WHERE id_hash=?",
+                         (now + days * 86400, now, id_hash))
+
+    def touch_session(self, id_hash: str, now: float | None = None) -> None:
+        """记一次使用，不动 expires_at。"""
+        now = time.time() if now is None else now
+        with self._connect() as conn:
+            conn.execute("UPDATE hub_sessions SET last_seen_at=? WHERE id_hash=?", (now, id_hash))
+
+    def revoke_session(self, id_hash: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE hub_sessions SET revoked_at=? WHERE id_hash=?",
+                         (time.time(), id_hash))

@@ -67,13 +67,22 @@ INTAKE_STORE_DIR = os.getenv(
 
 # Web 管理后台 session 签名密钥。未配置时每次重启生成新密钥（重启后需重新登录）。
 SESSION_SECRET = os.getenv("SESSION_SECRET") or secrets.token_hex(32)
-# 飞书 OAuth 回调地址，需与飞书开放平台配置一致
-ADMIN_REDIRECT_URI = os.getenv("ADMIN_REDIRECT_URI", "https://pm.tmhcorps.cn/admin/oauth/callback")
 
 # ── MCP：外部 AI（Claude、Codex 等）调用操作层（mcp_server.py，挂在业务进程上）──
 # 对外完整地址，如 https://pm.tmhcorps.cn/mcp；不配置就不开放 MCP。
 # 同一地址要登记成 hub_config.json 里 oauth.resources 的一项（scope：pm.read、pm.write）。
 WEB_PUBLIC_URL = os.getenv("WEB_PUBLIC_URL", "https://pm.tmhcorps.cn").strip().rstrip("/")  # 网页端链接（设置口令等）
+
+# ── 网页登录经 Hub（web_auth.py；pm-web 应用）──
+# 业务进程访问 Hub 的地址（线上用内网 http://hub:8002），换 auth_code 用
+HUB_URL = os.getenv("HUB_URL", "").strip().rstrip("/")
+# 浏览器跳 Hub 用的地址，默认 https://pm.tmhcorps.cn
+HUB_PUBLIC_URL = os.getenv("HUB_PUBLIC_URL", "").strip().rstrip("/") or WEB_PUBLIC_URL
+# hub_config.json 里登记的应用（见 hub_config.json.example 的 pm-web 项）
+HUB_CLIENT_ID = os.getenv("HUB_CLIENT_ID", "pm-web")
+# 没配时网页上不显示飞书登录按钮，只能用登录名口令（开发和测试环境）
+HUB_CLIENT_SECRET = os.getenv("HUB_CLIENT_SECRET", "")
+
 MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").strip().rstrip("/")
 # 签发访问令牌的 Hub（issuer）与其公钥地址
 MCP_OAUTH_ISSUER = os.getenv("MCP_OAUTH_ISSUER", "https://pm.tmhcorps.cn/hub").strip().rstrip("/")

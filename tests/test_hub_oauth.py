@@ -92,6 +92,9 @@ class HubOAuthTestCase(unittest.TestCase):
             get_grant=lambda open_id: None,
             save_grant=lambda grant, previous_refresh_token="": grant,
             record_client=lambda client_id, open_id: None,
+            create_session=lambda open_id, name, days: ("session-id", {
+                "id_hash": "hash", "open_id": open_id, "name": name,
+                "created_at": 0, "last_seen_at": 0, "expires_at": days * 86400, "revoked_at": None}),
         )).start()
 
         self.user = {"open_id": "ou_admin1", "name": "张三"}
