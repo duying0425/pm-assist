@@ -3,6 +3,8 @@
     "认证跳板配置：改动即时生效，无需重启 pm-hub。",
     "scopes：所有接入应用统一申请的用户授权权限（全局一份）；按你自己飞书应用「权限管理」里已开通的用户授权权限填写，混入未开通项会导致授权页报 20027；飞书单次授权上限 200 个。",
     "clients：接入应用注册表，新增应用加一项即可。secret 为接入方与 hub 之间的凭证，与飞书无关。",
+    "clients[].tokens：应用拿令牌的方式。\"legacy\"（默认，旧方式）照旧返回 access_token + refresh_token，应用自己保管；\"hub\"（新方式）只返回 access_token，应用要用飞书接口时经 POST /hub/api/feishu-token 现取，刷新令牌只在 Hub。",
+    "feishu_keepalive（可选）：Hub 后台续期。最近 days 天用过飞书授权的人，刷新令牌在 margin_hours 小时内到期时由 Hub 定时主动刷新，每 interval_seconds 秒检查一轮；缺省 30/48/3600，各项必须为正数。",
     "oauth（可选）：OAuth 2.1 授权服务器（MCP 客户端登录）。没有这一段时所有 /hub/oauth/ 端点返回 404。写错或不认识的字段会让这些端点报 500，原因见 Hub 日志；以 _ 开头的字段当作注释。",
     "oauth.clients：预登记的客户端，每项含 client_id、redirect_uris，可选 client_name、secret（有 secret 即机密客户端）。动态注册的客户端存在数据库，不写在这里。",
     "oauth.resources[].allowed_open_ids：留空表示不限制；填了则只有名单内的人能授权，移出名单的人下次刷新令牌时失效。"
@@ -22,9 +24,15 @@
     {
       "id": "chatlogger",
       "secret": "换成随机密钥",
-      "redirect_uri": "https://chatlogger.tmhcorps.cn/auth/callback"
+      "redirect_uri": "https://chatlogger.tmhcorps.cn/auth/callback",
+      "tokens": "hub"
     }
   ],
+  "feishu_keepalive": {
+    "days": 30,
+    "margin_hours": 48,
+    "interval_seconds": 3600
+  },
   "oauth": {
     "issuer": "https://pm.tmhcorps.cn/hub",
     "resources": [

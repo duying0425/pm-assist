@@ -86,6 +86,13 @@ class HubOAuthTestCase(unittest.TestCase):
         self.config = {"scopes": ["im:message"], "oauth": oauth_section(), "clients": [
             {"id": "chatlogger", "secret": "s1", "redirect_uri": "https://sibling.example/cb"}]}
         patch.object(auth_hub, "load_hub_config", lambda: self.config).start()
+        # 兄弟应用的飞书回调会把授权写入 Hub 的令牌库；本套件只测 OAuth 流程，
+        # 用假 store 隔开（HUB_TOKEN_DB_PATH 为空，真实现会去写当前目录）。
+        patch.object(auth_hub, "_token_store", types.SimpleNamespace(
+            get_grant=lambda open_id: None,
+            save_grant=lambda grant, previous_refresh_token="": grant,
+            record_client=lambda client_id, open_id: None,
+        )).start()
 
         self.user = {"open_id": "ou_admin1", "name": "张三"}
         self.documents = {url: httpx.Response(200, json=doc) for url, doc in DOCUMENTS.items()}
