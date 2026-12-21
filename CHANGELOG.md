@@ -1,5 +1,14 @@
 # pm-assist 变更历史
 
+## v1.26.0 — 认证精简：飞书令牌只放 Hub、网页经 Hub 单点登录、个人密钥合成一种
+
+尚未上线（分支 `claude/auth-simplify`）。Hub 和业务都要更新，chatlogger、chatlog-mcp 同步更新；说明见 `HUB_API.md`、`docs/架构/个人密钥.md`。
+
+- **飞书令牌只放 Hub**：Hub 按人保管一份飞书授权（`feishu_grants`），应用登记在 `client_users`；`tokens: "hub"` 的应用（chatlogger）不再拿刷新令牌，用时调 `POST /hub/api/feishu-token` 现取访问令牌。Hub 每小时续一次最近 30 天用过、刷新令牌 48 小时内到期的授权（`feishu_keepalive`），不再 7 天不用就断；续期本身不算「用过」。旧表建库时幂等迁移，旧应用（wikilogger、minute-archivist，`tokens` 不写即 legacy）照旧。
+- **网页经 Hub 单点登录**：Hub 下发 `hub_session`（30 天顺延，`sso.login_days`）；`/hub/authorize` 认得浏览器时直接带码回去（`tokens: "none"` 只要身份，或 `hub` 且飞书授权还能用），`prompt=none` 只试免登录，`prompt=login` 强制走飞书，`/hub/logout` 作废会话。PM 助理网页成为 Hub 的应用 `pm-web`：登录页先静默问 Hub，不认得就留在登录页（口令账号照样登）；`pm_session` 默认 30 天、在网页路径上顺延（新设置 `web_session_days`）；state 带随机数防登录伪造；删掉直连飞书的登录代码和 `ADMIN_REDIRECT_URI`，旧回调 `/admin/oauth/callback` 只跳登录页。
+- **个人密钥合成一种**：新用途「聊天记录只读」（`chatlog.read`）；`POST /api/keys/check` 给别的服务核对密钥（服务凭 `KEY_CHECK_CLIENTS` 的服务密钥，能核对哪些用途登记在 `key_check.SERVICES`），返回飞书 open_id 和密钥前缀。chatlog-mcp 改认 `pk_`，取消自己的 `clg_` 令牌（线上一把没发过）。
+- 新配置：业务 `.env` 加 `HUB_URL`、`HUB_CLIENT_SECRET`（`HUB_PUBLIC_URL`、`HUB_CLIENT_ID` 有默认值）、`KEY_CHECK_CLIENTS`、`CHATLOG_MCP_URL`；`hub_config.json` 加 `pm-web`，chatlogger 项加 `"tokens": "hub"` 和 `logout_uri`。不需要业务库迁移；Hub 令牌库建表时自动迁移，旧表保留。
+
 ## v1.25.0 — 各入口统一去重，已有重复待办可合并
 
 尚未上线（2026-12-18 合入 main）。说明见 `docs/项目自动化/洗盘.md` 第 7 节。
