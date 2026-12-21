@@ -35,7 +35,7 @@ PREFIX = "pk_"
 SHOWN = 11                      # 对外显示的前缀长度：pk_ + 8 位
 CHANNEL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 URL_PARAM = "key"
-_MODULES = ("intake", "mcp_server", "feeds")   # 登记了用途的模块；列用途前先导入
+_MODULES = ("intake", "mcp_server", "feeds", "key_check")   # 登记了用途的模块；列用途前先导入
 
 MAX_PER_USER = settings.define(
     "user_key_max_per_user", group="系统", label="每人最多几把个人密钥", kind="int", default=10,

@@ -100,9 +100,10 @@ def admin_login():
 
 
 @router.get("/oauth/callback", include_in_schema=False)
-async def admin_oauth_callback(request: Request, code: str = "", error: str = "", state: str = ""):
-    """飞书授权回调（飞书后台登记的就是这个地址）：后台、成员网页端的登录和绑定飞书都回到这里。"""
-    return await web_auth.feishu_callback(request, code, error, state)
+def admin_oauth_callback():
+    """兼容入口：飞书后台登记的旧地址、浏览器里的旧书签都落到这里。
+    网页登录已改经 Hub（/app/hub-callback），这里只送回登录页。"""
+    return RedirectResponse("/app/login", status_code=302)
 
 
 @router.get("/logout", include_in_schema=False)

@@ -32,6 +32,7 @@ import feishu
 import views
 import handover
 import intake
+import key_check
 import ledger
 import feeds
 import mcp_server
@@ -343,6 +344,8 @@ app.include_router(admin_router)
 app.include_router(web_auth.router)
 app.include_router(web_app.router)
 app.include_router(feeds.router)
+app.include_router(key_check.router)     # 给别的服务核对个人密钥（chatlog-mcp 用）
+web_auth.install(app)                   # pm_session 顺延（网页登录保持 web_session_days 天）
 MCP_APP = mcp_server.install(app)     # 外部 AI 的 MCP 入口；没配置 MCP_PUBLIC_URL 时为 None
 
 

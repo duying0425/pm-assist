@@ -18,7 +18,7 @@
   - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business，包括 v1.17.0 起业务自己的 `/mcp`；v1.24.0 起 `/feed/` 要单独一段 `access_log off`，链接里带个人密钥，写法见仓库 `deploy/nginx.conf`）。容器只读、非 root（`1027:100`）
   - Hub 单独发布：镜像 `pm-assist:hub-d354eea`，代码由 `./app` 只读挂载（business 只用其中的 `.env`），状态在 `hub/`。部署与回退见 `HUB_API.md`「线上部署」
   - chatlog-mcp（chatlogger 归档的只读 MCP 服务）：目录 `/volume2/docker/chatlog-mcp`，代码和说明在 chatlogger 仓库 `AGENTS.md`；它接在 `pm-assist-local` 网络上，删这个网络前要先停它
-  - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、ADMIN_REDIRECT_URI 等
+  - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、`HUB_URL`/`HUB_CLIENT_SECRET`（网页经 Hub 登录，v1.26.0 起取代 ADMIN_REDIRECT_URI）、`KEY_CHECK_CLIENTS`（给 chatlog-mcp 核对个人密钥）等
   - `business/`：业务的 `/state`（工作目录），含 `pm_assist.db`、每日备份 `backups/`、收件原件 `intake/`
   - `releases/<名称>-<提交>/`：每次发布的目录，含 `Dockerfile`、`app/`（相对上一镜像变化的文件）、`tests/`、`ship.py`、`live.py`、`check.log`、`switch.log`
   - `backups/`：发布前的数据库、compose 和 `.env` 备份
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.25.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.26.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -113,6 +113,7 @@ pm-assist/
 ├── access.py         # 启用用户与项目权限、资料可见范围
 ├── feeds.py          # 只读订阅：日程订阅（/feed/calendar.ics）和只读看板（/feed/board），个人密钥可放链接，数据经 feed.calendar / feed.board 操作
 ├── user_keys.py      # 个人密钥：用途登记表、只存哈希、认证与使用记录、key.* 操作、/key 命令、INGEST_KEYS 导入（docs/架构/个人密钥.md）
+├── key_check.py      # 给别的服务核对个人密钥：POST /api/keys/check（KEY_CHECK_CLIENTS 认服务，SERVICES 登记能核对的用途，如 chatlog-mcp 的 chatlog.read）
 ├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
 ├── routing.py        # 规则与模型分拣（名称、参会人、模型）、卡片归属动作、给模型和待分拣卡的参会人线索
@@ -152,7 +153,7 @@ pm-assist/
 ├── mcp_server.py    # MCP 入口：操作登记表自动变成工具，Hub 令牌或个人密钥（用途 mcp.read / mcp.write）鉴权，挂在业务进程的 /mcp（MCP_PUBLIC_URL 不配不开）
 ├── notify.py        # 发件箱：所有主动推送先记 outbox 再按渠道发，失败退避重试；网页通知列表（notice.list/read）
 ├── accounts.py      # 账号：编号和登录方式分开；飞书是一种绑定（user_identities），中性账号 u_…、登录名+口令、一次性设置链接
-├── web_auth.py      # 网页登录和会话（/admin 与 /app 共用）：飞书授权、登录名口令、设置口令链接、绑定飞书
+├── web_auth.py      # 网页登录和会话（/admin 与 /app 共用）：经 Hub 登录（pm-web 应用，先静默问 Hub）、登录名口令、设置口令链接、绑定飞书；pm_session 默认 30 天顺延（web_session_days）
 ├── web_app.py       # 成员网页端 /app（不依赖飞书）：对话、按钮、通知；页面 static/app.html
 ├── chat.py          # 渠道无关的一轮对话：Agent 循环、历史、待审建议、追问、继续查；飞书（main._agent_turn）和网页共用
 ├── actions.py       # 卡片按钮动作分发表（按 action 前缀交给模块）；飞书回调和网页动作接口共用
@@ -813,8 +814,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **scp 注意**：本地路径必须用正斜杠 `/c/Users/...`，反斜杠在 bash 中会导致 scp 静默失败
 - AI 洗盘 `direct` 模式自动执行，请先用 `/review run report` 观察建议质量再切换；`report_only` 为默认推荐模式
 - 飞书 `mentions` 字段中**没有 `is_bot` 属性**；判断 Bot 是否被 @需对比 Bot 自身 open_id（启动时由 `/bot/v3/info` 拉取，存于全局 `BOT_OPEN_ID`）
-- Web 后台飞书 OAuth：`/authen/v1/access_token` 不支持请求体带 `app_id+app_secret+code`（飞书文档有误）；必须先 POST `/auth/v3/app_access_token/internal` 拿 `app_access_token`，再用 `Authorization: Bearer {app_access_token}` + body `{grant_type, code}` 换用户信息
-- Web 后台飞书 OAuth：`SESSION_SECRET` 未配置时每次重启生成新密钥（重启后需重新登录），生产建议在 `.env` 固定配置
+- 网页登录 v1.26.0 起经 Hub（`pm-web`），业务不再直连飞书 OAuth；没配 `HUB_URL`/`HUB_CLIENT_SECRET` 时登录页只有口令登录。`SESSION_SECRET` 未配置时每次重启生成新密钥（重启后需重新登录），生产建议在 `.env` 固定配置
 - **`db.py` 查询函数须返回 `dict`**：`sqlite3.Row` 对象不支持 `.get()`，凡是 `fetchall()` 的函数若外部代码用 `.get()` 访问字段，必须加 `[dict(r) for r in ...]` 转换；`fetchone()` 用 `dict(row) if row else None`。`list_users()` 已修复（v1.2.1），新增查询函数注意遵守同一规范
 - **换模型时同步 `model_context_tokens`**：压缩和停止阈值按这个窗口计算；窗口填大了会在模型侧报超长，填小了会过早压缩。DeepSeek 中文约 0.6 token/字。
 - **同步阻塞的工具 handler 会被放进线程执行**（`asyncio.to_thread`），不要在 handler 里调用依赖事件循环的代码；需要异步时把 handler 写成 `async def`。
@@ -862,21 +862,20 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 
 > 历史版本部署记录见 `CHANGELOG.md`；面向 PM 用户的操作手册见 `PM手册.md`（新增命令或交互变更时同步更新）
 
-### Hub 后台用户 Token API
+### Auth Hub
 
-- `hub_main.py` / `pm-hub` 独立于业务进程；本功能部署只重启 `pm-hub`。
-- 接口、鉴权、授权条件和兼容性见 `HUB_API.md`；`HUB_ADMIN_API_KEY` 在 `.env`，仅允许 `ADMIN_OPEN_IDS` 的授权用户。
-- 用户凭证保存在 `data/hub_tokens.sqlite3`（可配置路径，权限 `0600`），需使用 SQLite backup API 随服务备份，不进入 Git。
-- 保持单个 uvicorn 进程，同一用户的授权交付、后台取 token 和原客户端刷新共用续期锁。
+- `hub_main.py`（容器 `pm-assist-hub-1`）独立于业务进程，代码从 `./app` 只读挂载，更新代码后只重建 hub。接口、授权模式（`tokens`：legacy / hub / none）、单点登录、续期和部署顺序见 `HUB_API.md`。
+- 飞书授权按人一份存在 `hub_tokens.sqlite3`（线上 `hub/`，权限 `0600`），需使用 SQLite backup API 随服务备份，不进入 Git。应用不存令牌，用时经 `/hub/api/feishu-token` 现取；Hub 每小时给最近 30 天用过的人续期。
+- 保持单个 uvicorn 进程，同一用户的现取令牌、后台续期、授权交付和旧客户端刷新共用续期锁。同步处理函数要取请求时直接声明 `request: Request` 参数，不要放进全局变量（并发时会读到别人的 Cookie，审查 v1.26.0 时拦下过一次）。
+- 管理员取令牌的后台接口（`HUB_ADMIN_API_KEY`）和 `tools/` 里的两个取令牌脚本 v1.26.0 已删除。
 - 测试：`python -m unittest discover -s tests -p 'test_*.py'`。
-- Windows 取 token 脚本：`tools/Get-UserAccessToken.ps1`。配置文件含 API Key，单独提供，不放入 Git。
-- Aliyun 取 token 脚本：`tools/get_user_access_token.sh`，安装副本在 `~/get_user_access_token.sh`，含中文用法；读取现有 `.env`，输出 `~/user_access_token.json`（`0600`），支持立即更新和飞书身份验证。同步脚本不需要重启服务。
 - OAuth 2.1 授权服务器（MCP 客户端登录）：claude.ai、Claude Code 等用飞书账号登录，拿 JWT 访问 chatlog-mcp、PM 助理自己的 MCP（`/mcp`，v1.17.0）等资源。模块分工、端点、安全要点、钥匙轮换和部署事项见 `HUB_API.md`「OAuth 2.1 授权服务器」。在 `hub_config.json` 的 `oauth` 段开启，没有这一段时端点都是 404。
 
 ## 待开发
 完整排期见 `docs/项目自动化/实施与验收计划.md`「建议开发顺序」；编码助手通用规则见 `AGENTS.md`。
 - [x] systemd 自动重启（用户态 systemd 服务，已实现）
-- [x] Web 后台登录认证（飞书 OAuth，super_admin / pm 角色可访问，已实现）
+- [x] Web 后台登录认证（v1.26.0 起经 Hub 单点登录，super_admin / pm 角色可访问）
+- [ ] 认证精简（v1.26.0，分支 `claude/auth-simplify`，待上线）：飞书令牌只放 Hub、网页经 Hub 单点登录、个人密钥合成一种，一并删掉没人用的 Hub 管理员取令牌接口（`HUB_ADMIN_API_KEY`）
 - [ ] 后台可视化配置（2026-12-09 盘点 38 类配置内容，后台可改的 11 类）：P0 运行参数注册表（v1.9.4）→ P1 组织结构树（v1.9.6，后台「组织」页）、后台权限按项目收口（v1.9.8）、工作区读取规则与资料作者、用户多项目、项目与群聊绑定 → P2 列表面板注册表（定时任务、收件箱、会议、资料登记、后台任务、AI 轨迹、部署配置只读）→ P3 调度时间可配、早报接收人迁入后台（待用户决定）。清单见 Claude 文档「pm-assist 后台可视化配置：盘点与补齐方案」
 - [ ] 冷启动（吸收方案 P5，需求见 Claude 文档《pm-assist 冷启动改善方案》，进度见 `docs/项目自动化/冷启动.md`）：P5a 平台底座（项目级设置、项目档案、干系人、`projects.create` 收口、后台「项目」页）→ P5b 启动清单与问答建档 → P5c 起草档案与基线建档→ P5d 新 PM、交接与试用期（P5a 到 P5e 已随 v1.11.0 上线；P5c 的真实模型验收：v1.11.0 一遍通过、一遍漏了目标，v1.11.1 合并修复后 5 遍全过，P5d 的首周采纳率待真实项目验收）→ P5e 已有项目接入（默认 off；库副本分类：雅迪 B、719 C、本田 A，待用户核对）→ P5f 体验优化（v1.12.0；查漏已用真实模型在合成项目上验收，真实项目待接入后看）
 - [ ] 温故知新（1 待审队列与统一审核卡（v1.9.0 已上线）→ 2 知新：2a 资料登记与每日扫描（v1.9.1）→ 2b 带着记忆读材料（含吸收前确认卡、冲突回源和台账缺口，v1.9.5 已上线，待用真实模型在 719 首次建档验收）→ 3 温故：冲突裁决与印证 → 4 自省并入：完整度检查与洗盘），需求见 `docs/项目自动化/温故知新.md`；替换资料完整度感知原 A/B

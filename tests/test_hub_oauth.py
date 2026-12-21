@@ -22,7 +22,7 @@ fake_config = types.ModuleType("config")
 for key, value in {
     "FEISHU_APP_ID": "test-app", "FEISHU_APP_SECRET": "test-app-secret",
     "HUB_CALLBACK_URI": "https://hub.example/hub/callback",
-    "HUB_SECRET": "state-secret", "HUB_ADMIN_API_KEY": "admin-test-key",
+    "HUB_SECRET": "state-secret",
     "HUB_TOKEN_DB_PATH": "", "ADMIN_OPEN_IDS": {"ou_admin1"},
     "HUB_OAUTH_KEY_DIR": "", "HUB_OAUTH_DB_PATH": "",
 }.items():
@@ -86,6 +86,16 @@ class HubOAuthTestCase(unittest.TestCase):
         self.config = {"scopes": ["im:message"], "oauth": oauth_section(), "clients": [
             {"id": "chatlogger", "secret": "s1", "redirect_uri": "https://sibling.example/cb"}]}
         patch.object(auth_hub, "load_hub_config", lambda: self.config).start()
+        # 兄弟应用的飞书回调会把授权写入 Hub 的令牌库；本套件只测 OAuth 流程，
+        # 用假 store 隔开（HUB_TOKEN_DB_PATH 为空，真实现会去写当前目录）。
+        patch.object(auth_hub, "_token_store", types.SimpleNamespace(
+            get_grant=lambda open_id: None,
+            save_grant=lambda grant, previous_refresh_token="": grant,
+            record_client=lambda client_id, open_id: None,
+            create_session=lambda open_id, name, days: ("session-id", {
+                "id_hash": "hash", "open_id": open_id, "name": name,
+                "created_at": 0, "last_seen_at": 0, "expires_at": days * 86400, "revoked_at": None}),
+        )).start()
 
         self.user = {"open_id": "ou_admin1", "name": "张三"}
         self.documents = {url: httpx.Response(200, json=doc) for url, doc in DOCUMENTS.items()}

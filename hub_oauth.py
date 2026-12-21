@@ -266,7 +266,11 @@ async def _feishu_callback(request: Request, request_id: str, code: str, error: 
     pending, csrf = await asyncio.to_thread(bind)
     if pending is None or csrf is None:
         return _expired_page()
-    return _consent_page(client, settings.resource(pending.resource), pending, csrf)
+    # 身份经飞书确认了：统一建 Hub 会话（MCP 授权本身不用它免登录，保持现状）
+    cfg = await asyncio.to_thread(auth_hub.load_hub_config)
+    response = _consent_page(client, settings.resource(pending.resource), pending, csrf)
+    return await asyncio.to_thread(
+        auth_hub.attach_session, response, identity.open_id, identity.name, cfg)
 
 
 @router.post("/consent")

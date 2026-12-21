@@ -26,6 +26,12 @@ def principal(who, via="web"):
     return ops.Principal(db.get_user(who), via, "p2p", None, "")
 
 
+
+def _query(location):
+    import urllib.parse
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+
+
 class AccountTests(unittest.TestCase):
     def setUp(self):
         support.setup_world(self)
@@ -173,7 +179,27 @@ class WebLoginTests(unittest.TestCase):
         app.include_router(web_admin.router)
         app.include_router(web_auth.router)
         app.include_router(web_app.router)
+        web_auth.install(app)
         self.client = self.enterContext(TestClient(app, follow_redirects=False))
+        # 默认按「配了 Hub」测：凭据都是占位，不指向真实服务
+        self.enterContext(patch.object(web_auth.config, "HUB_URL", "https://hub.test"))
+        self.enterContext(patch.object(web_auth.config, "HUB_PUBLIC_URL", "https://hub.test"))
+        self.enterContext(patch.object(web_auth.config, "HUB_CLIENT_ID", "pm-web"))
+        self.enterContext(patch.object(web_auth.config, "HUB_CLIENT_SECRET", "pm-web-secret"))
+
+    def hub_identity(self, open_id, name):
+        """把向 Hub 换身份的网络调用换成假的。"""
+        return patch.object(web_auth, "_hub_identity", AsyncMock(return_value=(open_id, name)))
+
+    def start_hub_login(self, target="/app/", bind=""):
+        """模拟浏览器点「用飞书登录」：拿到跳 Hub 的 Location 和 state 随机数 Cookie。"""
+        page = self.client.get("/app/feishu", params={"next": target})
+        location = page.headers["location"]
+        from urllib.parse import parse_qs, urlsplit
+        state = parse_qs(urlsplit(location).query)["state"][0]
+        self.assertIn("https://hub.test/hub/authorize", location)
+        nonce = self.client.cookies[web_auth.STATE_COOKIE]
+        return web_auth.unsign(state), nonce
 
     def admin(self):
         self.client.cookies.set("pm_session", web_admin._make_session(
@@ -220,45 +246,217 @@ class WebLoginTests(unittest.TestCase):
                                                json={"name": "x", "project": "719"}).status_code)
 
     def test_login_target_cannot_leave_the_site(self):
-        page = self.client.get("/app/login", params={"next": "https://evil.example/"})
+        page = self.client.get("/app/login", params={"next": "https://evil.example/", "out": "1"})
         self.assertIn("value='/app/'", page.text)
         self.assertEqual("/app/", web_auth._target("//evil.example/app/"))
         self.assertEqual("/app/", web_auth._target("/app//evil.example"))
 
     def test_feishu_callback_logs_in_and_binds(self):
         key = ops.call("account.create", {"name": "赵六", "project": "719"}, principal("admin"))["open_id"]
-        identity = AsyncMock(return_value=("ou_zhao", "赵六"))
-        self.enterContext(patch.object(web_auth, "_feishu_identity", identity))
         # 还没绑定：飞书登录进不来
-        state = web_auth.sign({"next": "/app/", "bind": "", "exp": time.time() + 60})
-        self.assertEqual(403, self.client.get("/admin/oauth/callback",
-                                              params={"code": "c", "state": state}).status_code)
-        # 登录后绑定
+        wanted, _ = self.start_hub_login("/app/")
+        with self.hub_identity("ou_zhao", "赵六"):
+            self.assertEqual(403, self.client.get("/app/hub-callback",
+                                                  params={"auth_code": "c", "state": web_auth.sign(wanted)}).status_code)
+        # 登录后绑定（跳 Hub 时带 prompt=login）
         self.client.cookies.set("pm_session", web_auth.sign(
             {"open_id": key, "name": "赵六", "role": "member", "exp": time.time() + 60}))
-        bind = web_auth.sign({"next": "/app/", "bind": key, "exp": time.time() + 60})
-        bound = self.client.get("/admin/oauth/callback", params={"code": "c", "state": bind})
+        bind_page = self.client.get("/app/bind-feishu")
+        self.assertIn("prompt=login", bind_page.headers["location"])
+        wanted_bind, _ = self.start_hub_login("/app/")
+        wanted_bind["bind"] = key
+        with self.hub_identity("ou_zhao", "赵六"):
+            bound = self.client.get("/app/hub-callback",
+                                    params={"auth_code": "c", "state": web_auth.sign(wanted_bind)})
         self.assertEqual((302, "/app/"), (bound.status_code, bound.headers["location"]))
         self.assertEqual("ou_zhao", accounts.feishu_id(key))
         # 之后飞书登录就是这个账号
         self.client.cookies.clear()
-        again = self.client.get("/admin/oauth/callback", params={"code": "c", "state": state})
+        wanted2, _ = self.start_hub_login("/app/")
+        with self.hub_identity("ou_zhao", "赵六"):
+            again = self.client.get("/app/hub-callback",
+                                    params={"auth_code": "c", "state": web_auth.sign(wanted2)})
         self.assertEqual(302, again.status_code)
         self.assertEqual(key, web_auth.unsign(again.cookies["pm_session"])["open_id"])
 
     def test_bind_state_must_match_the_session(self):
         key = ops.call("account.create", {"name": "赵六", "project": "719"}, principal("admin"))["open_id"]
-        self.enterContext(patch.object(web_auth, "_feishu_identity", AsyncMock(return_value=("ou_zhao", "赵六"))))
-        bind = web_auth.sign({"next": "/app/", "bind": key, "exp": time.time() + 60})
-        self.assertEqual(400, self.client.get("/admin/oauth/callback",
-                                              params={"code": "c", "state": bind}).status_code)
+        wanted, _ = self.start_hub_login("/app/")
+        wanted["bind"] = key
+        with self.hub_identity("ou_zhao", "赵六"):
+            self.assertEqual(400, self.client.get("/app/hub-callback",
+                                                  params={"code": "c", "state": web_auth.sign(wanted)}).status_code)
         self.assertIsNone(accounts.feishu_id(key))
 
+    def test_hub_callback_state_nonce_must_match_cookie(self):
+        """state 里的随机数和 Cookie 不一致（登录伪造）时拒绝。"""
+        wanted, _ = self.start_hub_login("/app/")
+        self.client.cookies.set(web_auth.STATE_COOKIE, "forged")
+        with self.hub_identity("ou_zhao", "赵六"):
+            self.assertEqual(400, self.client.get("/app/hub-callback",
+                                                 params={"auth_code": "c",
+                                                         "state": web_auth.sign(wanted)}).status_code)
+        # state 不是本服务签发的同样拒绝
+        self.assertEqual(400, self.client.get("/app/hub-callback",
+                                               params={"auth_code": "c", "state": "garbage"}).status_code)
+
+    def test_old_admin_callback_redirects_to_login(self):
+        """旧地址（飞书后台登记过的）保留为兼容入口：跳登录页。"""
+        response = self.client.get("/admin/oauth/callback")
+        self.assertEqual((302, "/app/login"), (response.status_code, response.headers["location"]))
+
     def test_old_admin_callback_without_state_goes_to_admin(self):
-        self.enterContext(patch.object(web_auth, "_feishu_identity", AsyncMock(return_value=("pm", "杜莹芳"))))
-        response = self.client.get("/admin/oauth/callback", params={"code": "c"})
-        self.assertEqual((302, "/admin/"), (response.status_code, response.headers["location"]))
+        with self.hub_identity("pm", "杜莹芳"):
+            response = self.client.get("/admin/oauth/callback", params={"code": "c"})
+            self.assertEqual((302, "/app/login"), (response.status_code, response.headers["location"]))
         self.assertEqual("/app/login?next=/admin/", self.client.get("/admin/login").headers["location"])
+
+    # ── 会话保持：web_session_days、顺延、旧 8 小时 Cookie 换新 ──
+
+    def _login_by_password(self, target="/app/"):
+        self.client.post("/app/login", data={"login": "zhao6", "password": PASSWORD, "next": target})
+        token = self.client.cookies[web_auth.SESSION_COOKIE]
+        return web_auth.unsign(token)
+
+    def _make_user_with_password(self, name="赵六"):
+        key = ops.call("account.create", {"name": name, "project": "719"}, principal("admin"))["open_id"]
+        invite = accounts.invite(key, "admin")
+        accounts.accept_invite(invite, "zhao6", PASSWORD)
+        return key
+
+    def test_session_cookie_last_web_session_days(self):
+        self._make_user_with_password()
+        found = self._login_by_password()
+        left = found["exp"] - time.time()
+        self.assertGreater(left, 29 * 86400)
+        self.assertLess(left, 31 * 86400)
+        header = self._session_cookie_header(self.client.post(
+            "/app/login", data={"login": "zhao6", "password": PASSWORD, "next": "/app/"}))
+        self.assertIn("samesite=lax", header)
+        self.assertIn("httponly", header)
+
+    def _session_cookie_header(self, response):
+        headers = response.headers.get_list("set-cookie")
+        return next(h for h in headers if h.startswith(web_auth.SESSION_COOKIE)).lower()
+
+    def test_web_session_days_setting_shortens_new_cookies(self):
+        self._make_user_with_password()
+        db.set_setting("web_session_days", "2")
+        found = self._login_by_password()
+        left = found["exp"] - time.time()
+        self.assertGreater(left, 1.9 * 86400)
+        self.assertLess(left, 2.1 * 86400)
+
+    def test_old_8_hour_cookie_is_renewed_on_visit(self):
+        key = self._make_user_with_password()
+        old = web_auth.sign({"open_id": key, "name": "赵六", "role": "member",
+                             "iat": time.time() - 7 * 3600, "exp": time.time() + 3600})
+        response = self.client.request("GET", "/app/", cookies={web_auth.SESSION_COOKIE: old})
+        self.assertEqual(200, response.status_code)
+        header = response.headers.get("set-cookie", "")
+        self.assertTrue(header.startswith(web_auth.SESSION_COOKIE))    # 换发的新 Cookie
+        renewed = web_auth.unsign(header.split(";", 1)[0].split("=", 1)[1])
+        self.assertGreater(renewed["exp"] - time.time(), 29 * 86400)   # 已换成新期限
+        self.assertGreater(renewed["iat"], time.time() - 60)
+
+    def test_recently_issued_cookie_is_not_renewed(self):
+        key = self._make_user_with_password()
+        fresh = web_auth.sign({"open_id": key, "name": "赵六", "role": "member",
+                               "iat": time.time() - 600, "exp": time.time() + 30 * 86400})
+        self.client.cookies.set(web_auth.SESSION_COOKIE, fresh)
+        response = self.client.get("/app/")
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("", response.headers.get("set-cookie", ""))   # 距签发不到 1 天，不重发
+
+    def test_disabled_account_keeps_cookie_but_gets_401(self):
+        key = self._make_user_with_password()
+        token = web_auth.sign({"open_id": key, "name": "赵六", "role": "member",
+                               "iat": time.time() - 7 * 3600, "exp": time.time() + 3600})
+        self.client.cookies.set(web_auth.SESSION_COOKIE, token)
+        db.update_user(key, status="inactive")
+        self.assertEqual(401, self.client.get("/app/api/me").status_code)
+        self.assertEqual(302, self.client.get("/app/").status_code)    # 页面跳登录页（不再顺延）
+
+    # ── 未登录跳 Hub / ?out=1 / 退出 ──
+
+    def test_unlogged_page_redirects_to_login_which_redirects_to_hub(self):
+        page = self.client.get("/app/")
+        self.assertEqual((302, "/app/login"), (page.status_code, page.headers["location"]))
+        hub = self.client.get("/app/login")
+        self.assertEqual(307, hub.status_code)
+        self.assertIn("https://hub.test/hub/authorize", hub.headers["location"])
+        # 接口仍返回 401
+        self.assertEqual(401, self.client.get("/app/api/me").status_code)
+
+    def test_out_flag_shows_login_page_without_autoredirect(self):
+        page = self.client.get("/app/login", params={"out": "1"})
+        self.assertEqual(200, page.status_code)
+        self.assertIn("用飞书登录", page.text)
+
+    def test_logout_goes_through_hub(self):
+        self._make_user_with_password()
+        self._login_by_password()
+        out = self.client.get("/app/logout")
+        self.assertEqual(302, out.status_code)
+        self.assertIn("https://hub.test/hub/logout?client_id=pm-web", out.headers["location"])
+
+    def test_without_hub_secret_only_password_login(self):
+        with patch.object(web_auth.config, "HUB_CLIENT_SECRET", ""):
+            page = self.client.get("/app/login")
+            self.assertEqual(200, page.status_code)
+            self.assertNotIn("用飞书登录", page.text)          # 没有飞书按钮
+            self.assertIn("登录名", page.text)
+            feishu = self.client.get("/app/feishu")
+            self.assertEqual((302, "/app/login"), (feishu.status_code, feishu.headers["location"]))
+            out = self.client.get("/app/logout")
+            self.assertEqual((302, "/app/login?out=1"), (out.status_code, out.headers["location"]))
+
+    # ── 单点登录（审查时补） ─────────────
+
+    def test_sso_login_page_tries_hub_silently_then_shows_both_ways(self):
+        page = self.client.get("/app/login", params={"next": "/admin/"})
+        self.assertEqual(page.status_code, 307)
+        params = _query(page.headers["location"])
+        self.assertEqual(params["prompt"], ["none"])
+        state = params["state"][0]
+        back = self.client.get("/app/hub-callback", params={"error": "login_required", "state": state})
+        self.assertEqual(back.status_code, 200)
+        self.assertIn("用飞书登录", back.text)
+        self.assertIn("name='password'", back.text)
+        self.assertIn("value='/admin/'", back.text)
+    def test_sso_login_without_nonce_cookie_is_refused(self):
+        wanted, nonce = self.start_hub_login()
+        state = web_auth.sign(wanted)
+        self.client.cookies.delete(web_auth.STATE_COOKIE, path="/app")
+        self.client.cookies.clear()
+        with self.hub_identity("pm", "杜莹芳"):
+            r = self.client.get("/app/hub-callback", params={"auth_code": "x", "state": state})
+        self.assertEqual(r.status_code, 400)
+    def test_sso_old_short_cookie_is_renewed_on_pages_only(self):
+        wa = web_auth
+        old = wa.sign({"open_id": "pm", "name": "杜莹芳", "role": "pm", "exp": time.time() + 3600})
+        self.client.cookies.set("pm_session", old)
+        r = self.client.get("/app/api/me")
+        new = [v for k, v in r.headers.multi_items() if k == "set-cookie" and v.startswith("pm_session=")]
+        self.assertEqual(len(new), 1, r.headers)
+        self.assertIn("Max-Age=2592000", new[0])
+        token = new[0].split(";", 1)[0].split("=", 1)[1]
+        self.assertGreater(wa.unsign(token)["exp"], time.time() + 29 * 86400)
+        # fresh cookie: nothing re-sent
+        self.client.cookies.set("pm_session", token)
+        again = self.client.get("/app/api/me")
+        self.assertFalse([v for k, v in again.headers.multi_items() if k == "set-cookie"])
+        # a deactivated account is not renewed
+        self.client.cookies.set("pm_session", old)
+        db.upsert_user("pm", status="inactive")
+        self.assertFalse([v for k, v in self.client.get("/app/api/me").headers.multi_items() if k == "set-cookie"])
+    def test_sso_logout_clears_and_goes_through_hub(self):
+        wa = web_auth
+        self.client.cookies.set("pm_session", wa.sign({"open_id": "pm", "exp": time.time() + 3600}))
+        r = self.client.get("/app/logout")
+        self.assertTrue(r.headers["location"].startswith("https://hub.test/hub/logout?client_id=pm-web"))
+        cookies = [v for k, v in r.headers.multi_items() if k == "set-cookie"]
+        self.assertEqual(len(cookies), 1, cookies)                    # the delete only, no renewal added
 
 
 if __name__ == "__main__":
