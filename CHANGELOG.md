@@ -1,5 +1,27 @@
 # pm-assist 变更历史
 
+## v1.27.0 — 飞书群归入项目、claude.ai 能用修改类工具、Hub 回调不再按主机白名单
+
+尚未上线。
+
+**飞书群归入项目**（`chatlog_links.py`，迁移 `chatlog_links`）
+- chatlogger 归档的飞书群在后台「项目」页的「群聊（chatlogger）」一节登记到项目，一个群可以登记到几个项目。本项目的 PM 和管理员能登记、移出、单独关闭和恢复；PM 只能登记自己在 chatlogger 里配置过的群（管理员不限）。这四个操作（`chatlog.groups`、`chatlog.link`、`chatlog.unlink`、`chatlog.close`）`model=False`：不给模型用，MCP 不列出、不能调。`ops.Op` 新增 `model` 字段，以后绑定、开放范围这类操作照此登记。
+- 新的项目级设置「对 AI 开放聊天记录」（`chatlog_ai_open`，「聊天记录」组，默认关）：打开后登记在本项目下的群随项目对 AI 客户端只读开放，单独关闭的群除外。开放只决定 AI 能不能查到，谁能查仍是在 chatlogger 里配置了这个群的人，不扩大可见范围。随项目开放的规则只在 `chatlog_links.open_by_project` 一处，同步应答和后台显示共用。
+- chatlog-mcp 每分钟 `POST /api/chatlog/sync` 上报群目录（群名、状态、配置人的飞书 open_id、最后消息时间、条数、服务器上的本地开关，不含消息正文，一次最多 5000 个），PM 助理答登记到启用项目的群、各自的项目、是否随项目开放，以及数据有效期（`ttl` 600 秒）。服务凭 `KEY_CHECK_CLIENTS` 里的服务密钥认领，哪个服务能调哪个接口登记在 `key_check.ENDPOINTS`，服务认证只在 `key_check.require_service` 一处（`/api/keys/check` 也改走它）。不认识的渠道跳过，不让整批失败。
+- chatlog-mcp（chatlogger 仓库 `0996ed5`）：开放 = 本地开 ∪（随项目开放 − 本地关）；同步失败超过 ttl 时随项目开放的群一律按关闭算，本地开的照旧；`list_chats`、`search_messages` 加 `project` 参数，只缩小范围，项目名写错和项目下没有你能读的群回答一样，提示里只列你能读的群所在的项目；带项目查出的翻页游标不能拿去不带项目翻页；调 PM 助理不跟随重定向（服务密钥不会被带到别处）。命令行 `expose list`、`stats` 先同步一次再显示，新命令 `projects`。
+- 新表 `chatlog_groups`（上报的群目录和群级单独关闭 `ai_off`）、`chatlog_links`（群 ↔ 项目）。迁移可撤回：`python migrate.py down chatlog_links`（两张表删掉，登记要重做）。
+
+**claude.ai 能用修改类工具**
+- `/mcp` 的受保护资源元数据声明 `pm.read`、`pm.write` 两个 scope（原来只声明 `pm.read`，claude.ai 只申请读权限，修改类工具不出现）。`/mcp` 本身仍只要求 `pm.read`，写操作要不要 `pm.write` 照旧按操作判断。已经接上的 claude.ai 连接器要删掉重加，才会重新申请。
+
+**Hub：回调地址不再按主机白名单限制**（`hub_oauth_clients.py`、`hub_oauth_settings.py`、`hub_oauth.py`）
+- 自己注册的客户端（ChatGPT、Gemini 等）回调可以是任意 https 地址或本机地址，不用再在 Hub 配置里加域名；用描述链接接入的客户端，Hub 可以去任何公网 https 网站取描述。`oauth.redirect_hosts`、`oauth.trusted_client_hosts` 不再起作用，留着不报错，启动时各提醒一次。
+- 同意页写明客户端来源（Hub 预先登记、自己注册、由某网站发布描述）、授权发到哪个域名和完整地址；不是 Hub 预先登记的客户端另有一段提醒：只有自己刚在某个应用里点了「连接」、发送地址就是那个应用的网站时才点「同意」。
+- 保留的底线：回调只能是 https 或本机地址（不收明文 http 的公网地址和 `cursor://` 这类自定义协议）；登记后的回调逐字核对；取描述前先解析域名，解析出的每个地址都要是公网地址（不访问内网、本机、云元数据地址），解析失败按暂时不可用；每次授权都要本人在同一个浏览器里登录并点「同意」，自助注册有次数上限。
+- 登录方式不变（2026-12-22 定）：连接 AI 客户端仍只认飞书，Hub 不接登录名口令；只有登录名口令的账号用个人密钥。
+
+- 部署：业务执行一个迁移；chatlog-mcp 的 compose 加 `CHATLOG_PROJECTS_URL=http://business:8000/api/chatlog/sync`（服务密钥沿用 `key_check.env`）；Hub 换 `hub_oauth.py`、`hub_oauth_clients.py`、`hub_oauth_settings.py`，`hub_config.json` 不用改。上线后群仍然全部关闭：登记哪些群、哪个项目打开「对 AI 开放聊天记录」由 PM 在后台决定。
+
 ## v1.26.0 — 认证精简：飞书令牌只放 Hub、网页经 Hub 单点登录、个人密钥合成一种
 
 **上线记录（2026-12-22）**：与 1.25.0 一起上线，镜像 `pm-assist:1.26.0-7c18013`，发布目录 `releases/auth-simplify-7c18013`（`ship.py` 管业务，`hubstep.py` 管 Hub、chatlogger、chatlog-mcp，每步自带备份和失败回退），上一版 `1.24.0-f51a939`。说明见 `HUB_API.md`、`docs/架构/个人密钥.md`。
