@@ -87,6 +87,8 @@ Content-Type: application/json
 
 ## 线上部署与回退（本次令牌集中改造）
 
+**2026-12-22 已上线**，发布目录 `/volume2/docker/pm-assist/releases/auth-simplify-7c18013`：`hubstep.py hub-switch`（08:01）→ `hubstep.py chatlogger-switch`（08:04）→ `ship.py switch`（业务，08:08）→ `hubstep.py mcp-switch`（chatlog-mcp，08:09），每步先备份到 `backups/<时间>-pre-auth-*/`、失败自动回退。线上迁移出 1 份飞书授权（chatlogger、wikilogger 两个应用共用）。要整体回退就按倒序在发布目录执行 `python3 hubstep.py mcp-rollback`、`python3 ship.py rollback`、`python3 hubstep.py chatlogger-rollback`、`python3 hubstep.py hub-rollback`（回退后各应用要重新登录一次，见下面第 3 条）。下面是当初定的步骤和回退原则，以后再改 Hub 时照此办理。
+
 1. **改线上 `hub_config.json`**（不在仓库里）：给 chatlogger 那项加 `"tokens": "hub"`；按需加 `feishu_keepalive` 段（不加用默认值）。保存后改动即时生效，但建议直接按顺序部署。
 2. **部署顺序：Hub 先于 chatlogger**。先更新 Hub（`pm-hub`）并重启——新 Hub 对旧应用完全兼容，wikilogger、minute-archivist 不受影响；chatlogger 旧版此时仍按 legacy 拿到令牌（tokens 字段加了就按 hub，旧版 chatlogger 拿不到刷新令牌会掉线，所以 chatlogger 的更新要紧接着做，两步之间不要隔太久）。再更新 chatlogger 并重启，其 `init_db` 会自动清空数据库里的旧令牌列。
 3. **回退**：先回退 chatlogger（旧版要自存令牌，登录后会重新往 users 表写令牌列，能正常工作），再回退 Hub——旧版 Hub 读旧 `user_tokens` 表，迁移后该表不再写入，里面的凭证是迁移时刻的快照，多半已过期，回退后用户需在各应用重新登录一次。`feishu_grants` 等新表旧版 Hub 不读，保留无害。

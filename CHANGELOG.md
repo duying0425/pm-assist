@@ -2,7 +2,11 @@
 
 ## v1.26.0 — 认证精简：飞书令牌只放 Hub、网页经 Hub 单点登录、个人密钥合成一种
 
-尚未上线（分支 `claude/auth-simplify`）。Hub 和业务都要更新，chatlogger、chatlog-mcp 同步更新；说明见 `HUB_API.md`、`docs/架构/个人密钥.md`。
+**上线记录（2026-12-22）**：与 1.25.0 一起上线，镜像 `pm-assist:1.26.0-7c18013`，发布目录 `releases/auth-simplify-7c18013`（`ship.py` 管业务，`hubstep.py` 管 Hub、chatlogger、chatlog-mcp，每步自带备份和失败回退），上一版 `1.24.0-f51a939`。说明见 `HUB_API.md`、`docs/架构/个人密钥.md`。
+
+- 发布检查：业务 925 项测试在 Linux 通过；Hub 124 项测试在 Hub 镜像里通过；chatlog-mcp 109 项通过，真实归档建临时索引对账 34 个会话无不符。线上库副本上演练了经 Hub 登录及回落、会话顺延、PM 范围、密钥核对（造一把、核对、错服务密钥 401、越权用途 403、吊销后拒绝）、各项目洗盘输入，旧镜像在同一副本上照常启动（可回退）；Hub 令牌库副本上演练了迁移（1 人，chatlogger 和 wikilogger 两个应用）。第一次检查被一条按日期失效的测试拦下（`test_bootstrap` 草稿过期，测试时钟固定在 12-09，库按真实时间写建议时间，12-19 起失败，1.24.0 的代码同样失败），修了测试（`6b68d79`）后通过。
+- 切换顺序和备份（`backups/` 下）：08:01 Hub（app/ 里换 5 个 Hub 文件，`hub_config.json` 加 `pm-web`，`20261222T000149Z-pre-auth-hub-uc8tie_0`）→ 08:04 chatlogger（NAS 检出 040488c → dbeba0c 并重建，chatlogger 项改 `tokens: "hub"`，库里旧令牌列已清空，`20261222T000358Z-pre-auth-chatlogger-jquno_6t`，旧镜像标为 `chatlogger:pre-auth-040488c`）→ 08:08 业务（`.env` 加 `HUB_URL`、`HUB_CLIENT_SECRET`、`KEY_CHECK_CLIENTS`、`CHATLOG_MCP_URL`，删 `HUB_ADMIN_API_KEY`，`20261222T000818Z-pre-auth-business-wsneaiis`）→ 08:09 chatlog-mcp（镜像 `chatlog-mcp:dbeba0c`，服务密钥放 `key_check.env`（0600），`20261222T000938Z-pre-auth-chatlog-mcp-zyhgpt8x`）。四步都一次通过，没有回退。
+- 上线后（公网经 Cloudflare）：`/app/login` 307 到 Hub（`client_id=pm-web`、`prompt=none`），Hub 不认得时回 `/app/hub-callback?error=login_required` 留在登录页，`/app/login?out=1` 200，`/admin/` 跳新登录页；`/api/ingest`、`/api/keys/check`、`/mcp`、`/chatlog/mcp`（带 resource_metadata）、`/feed/board` 无凭证 401，`/hub/api/user-token` 404；chatlogger 首页跳 Hub、伪造 state 的回调 400。四个容器切换后日志无异常。飞书里的人工验收待做：网页和 chatlogger 真实登录、30 天免登录、生成「聊天记录只读」密钥并在 Claude Code 或 Codex 里查聊天记录。
 
 - **飞书令牌只放 Hub**：Hub 按人保管一份飞书授权（`feishu_grants`），应用登记在 `client_users`；`tokens: "hub"` 的应用（chatlogger）不再拿刷新令牌，用时调 `POST /hub/api/feishu-token` 现取访问令牌。Hub 每小时续一次最近 30 天用过、刷新令牌 48 小时内到期的授权（`feishu_keepalive`），不再 7 天不用就断；续期本身不算「用过」。旧表建库时幂等迁移，旧应用（wikilogger、minute-archivist，`tokens` 不写即 legacy）照旧。
 - **网页经 Hub 单点登录**：Hub 下发 `hub_session`（30 天顺延，`sso.login_days`）；`/hub/authorize` 认得浏览器时直接带码回去（`tokens: "none"` 只要身份，或 `hub` 且飞书授权还能用），`prompt=none` 只试免登录，`prompt=login` 强制走飞书，`/hub/logout` 作废会话。PM 助理网页成为 Hub 的应用 `pm-web`：登录页先静默问 Hub，不认得就留在登录页（口令账号照样登）；`pm_session` 默认 30 天、在网页路径上顺延（新设置 `web_session_days`）；state 带随机数防登录伪造；删掉直连飞书的登录代码和 `ADMIN_REDIRECT_URI`，旧回调 `/admin/oauth/callback` 只跳登录页。
@@ -12,7 +16,7 @@
 
 ## v1.25.0 — 各入口统一去重，已有重复待办可合并
 
-尚未上线（2026-12-18 合入 main）。说明见 `docs/项目自动化/洗盘.md` 第 7 节。
+2026-12-22 08:08 随 1.26.0 一起上线（2026-12-18 合入 main）。说明见 `docs/项目自动化/洗盘.md` 第 7 节。
 
 - **根因**：发现时线上的 v1.12.0 洗盘输入只有在用事项、不带待办，却要求模型建议新增待办；v1.13.0 起带了待办，但只带前 30 条（总数也按 30 条报给模型）、不带还在等审的建议和刚关闭的待办。各入口入队都只按标题完全相同去重，也没有待办合并。
 - **统一对账**：`reconcile.py` 成为判断重复的唯一一处，比对在用条目、`reconcile_closed_days`（默认 14）天内关闭的条目、近 90 天提过的建议；提供 `check` / `run` / `screen` 三个入口。
