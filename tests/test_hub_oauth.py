@@ -100,6 +100,15 @@ class HubOAuthTestCase(unittest.TestCase):
         self.user = {"open_id": "ou_admin1", "name": "张三"}
         self.documents = {url: httpx.Response(200, json=doc) for url, doc in DOCUMENTS.items()}
         self.fetched = []
+        # 假 DNS：没写的主机都解析到公网地址；值为异常时解析失败
+        self.dns = {"localhost": ["127.0.0.1", "::1"]}
+
+        async def resolve(host):
+            found = self.dns.get(host, ["93.184.216.34"])
+            if isinstance(found, Exception):
+                raise found
+            return found
+        patch.object(clients, "_addresses", resolve).start()
         patch.object(httpx, "AsyncClient", lambda **kw: REAL_ASYNC_CLIENT(
             **{**kw, "transport": httpx.MockTransport(self.upstream)})).start()
 
@@ -236,7 +245,8 @@ class FlowTests(HubOAuthTestCase):
         self.documents[CLAUDE] = httpx.Response(
             200, json={**DOCUMENTS[CLAUDE], "client_name": '"><script>alert(1)</script>'})
         page = self.login()
-        for text in ("claude.ai", "说明 chatlog:read", "&lt;script&gt;", "&lt;img"):
+        for text in ("claude.ai", "说明 chatlog:read", "&lt;script&gt;", "&lt;img",
+                     "由 claude.ai 发布描述的客户端", "完整地址：" + CLAUDE_CALLBACK, "不是 Hub 预先登记的"):
             self.assertIn(text, page.text)
         self.assertNotIn("<script", page.text)
         self.assertNotIn("<img", page.text)
@@ -535,13 +545,27 @@ class ClientTests(HubOAuthTestCase):
                             "invalid_client", 401)
 
     def test_registration_rejects_unsafe_callbacks(self):
-        for uris in (["https://evil.example/cb"], ["http://claude.ai/cb"], [], "https://claude.ai/cb", None,
+        for uris in (["http://claude.ai/cb"], [], "https://claude.ai/cb", None,
                      [CLAUDE_CALLBACK] * 6, [1], ["javascript://localhost/%0aalert(1)"],
                      ["https://evil.example\\@claude.ai/cb"], ["https://user@claude.ai/cb"],
-                     ["https://claude.ai/cb#x"], ["https://claude.ai.evil.example/cb"],
+                     ["https://claude.ai/cb#x"], ["cursor://anysphere/cb"], ["http://10.0.0.8/cb"],
                      ["ftp://127.0.0.1/cb"], ["https://claude.ai/" + "a" * 2048]):
             with self.subTest(str(uris)[:60]):
                 self.assertRejected(self.register(redirect_uris=uris), "invalid_redirect_uri")
+
+    def test_registration_accepts_any_https_host(self):
+        """回调不按主机白名单限制；是不是本人发起的，由用户看同意页决定。"""
+        callback = "https://tool.example/oauth/callback"
+        body = self.register(client_name="某工具", redirect_uris=[callback]).json()
+        page = self.login(self.authorize(client_id=body["client_id"], redirect_uri=callback))
+        for text in ("某工具", "自己注册的客户端", "tool.example", "不是 Hub 预先登记的"):
+            self.assertIn(text, page.text)
+        done = self.decide(page)
+        self.assertTrue(done.headers["location"].startswith(callback + "?code="))
+        token = self.exchange(query_of(done)["code"], client_id=body["client_id"], redirect_uri=callback)
+        self.assertEqual(token.status_code, 200, token.text)
+        # 登记过的地址仍逐字核对
+        self.assertPage(self.authorize(client_id=body["client_id"], redirect_uri="https://tool.example/other"))
 
     def test_registration_metadata(self):
         self.assertEqual(self.register(client_name=None).status_code, 201)
@@ -575,14 +599,36 @@ class ClientTests(HubOAuthTestCase):
         self.exchange(self.code())
         self.assertEqual(self.fetched.count(CLAUDE), 3)
 
-    def test_untrusted_documents_are_never_fetched(self):
-        for client_id in ("https://evil.example/client", "https://claude.ai", "https://claude.ai/",
+    def test_documents_only_from_public_https(self):
+        """文档从任何公网 https 主机取；内网、回环、云元数据地址一律不访问。"""
+        self.dns.update({"internal.example": ["10.1.2.3"], "mixed.example": ["93.184.216.34", "127.0.0.1"],
+                         "v6.example": ["fd00::1"], "meta.example": ["169.254.169.254"]})
+        for client_id in ("https://claude.ai", "https://claude.ai/",
                           "http://claude.ai/client", "https://claude.ai:8443/client",
                           "https://evil.example\\@claude.ai/client", "https://u@claude.ai/client",
-                          "https://claude.ai.evil.example/client", "https://127.0.0.1/client"):
+                          "https://127.0.0.1/client", "https://10.0.0.8/client", "https://[::1]/client",
+                          "https://169.254.169.254/latest/meta-data", "https://localhost/client",
+                          "https://internal.example/client", "https://mixed.example/client",
+                          "https://v6.example/client", "https://meta.example/client"):
             with self.subTest(client_id):
                 self.assertPage(self.authorize(client_id=client_id))
         self.assertEqual(self.fetched, [])
+
+    def test_document_dns_failure_is_temporary(self):
+        self.dns["down.example"] = OSError("no such host")
+        self.assertPage(self.authorize(client_id="https://down.example/client"), 503)
+        self.assertEqual(self.fetched, [])
+
+    def test_document_from_any_public_host(self):
+        client_id = "https://tool.example/oauth/client"
+        self.documents[client_id] = httpx.Response(200, json={
+            "client_id": client_id, "client_name": "Tool", "token_endpoint_auth_method": "none",
+            "redirect_uris": ["https://tool.example/cb", "https://elsewhere.example/cb"]})
+        page = self.login(self.authorize(client_id=client_id, redirect_uri="https://tool.example/cb"))
+        for text in ("Tool", "由 tool.example 发布描述的客户端", "不是 Hub 预先登记的"):
+            self.assertIn(text, page.text)
+        # 文档里写的别家主机的回调不收
+        self.assertPage(self.authorize(client_id=client_id, redirect_uri="https://elsewhere.example/cb"))
 
     def test_bad_documents(self):
         document = DOCUMENTS[CLAUDE]
@@ -654,8 +700,6 @@ class ConfigurationTests(HubOAuthTestCase):
                 ("allowed_open_ids", {"resources": [{**good, "allowed_open_ids": "ou_x"}]}),
                 ("oauth.resources[0].scopes", {"resources": [{**good, "scopes": ["chatlog:read"]}]}),
                 ("oauth.resources[0].resource", {"resources": [{**good, "resource": "chatlog"}]}),
-                ("oauth.redirect_hosts", {"redirect_hosts": "claude.ai"}),
-                ("oauth.trusted_client_hosts", {"trusted_client_hosts": ["https://claude.ai"]}),
                 ("oauth.dcr", {"dcr": "false"}), ("oauth.access_token_ttl", {"access_token_ttl": "3600"}),
                 ("oauth.refresh_token_ttl_days", {"refresh_token_ttl_days": 0}),
                 ("oauth.clients[0].redirect_uris", {"clients": [{"client_id": "a", "redirect_uris": []}]}),
@@ -668,6 +712,15 @@ class ConfigurationTests(HubOAuthTestCase):
         self.config["oauth"] = oauth_section(issuer="bad")
         with self.assertLogs("hub_oauth", "ERROR"):
             self.assertEqual(self.http.get("/hub/oauth/jwks").status_code, 500)
+
+    def test_obsolete_whitelist_fields_are_accepted_and_ignored(self):
+        hub_oauth_settings._warned.clear()
+        with self.assertLogs("hub_oauth", "WARNING") as logs:
+            settings = hub_oauth_settings.parse(oauth_section(
+                redirect_hosts=["claude.ai"], trusted_client_hosts=[]))
+            hub_oauth_settings.parse(oauth_section(redirect_hosts=["claude.ai"]))
+        self.assertEqual(len(logs.output), 2)      # 每个字段只记一次
+        self.assertFalse(hasattr(settings, "redirect_hosts"))
 
     def test_example_configuration_is_valid(self):
         example = json.loads((Path(__file__).parents[1] / "hub_config.json.example").read_text("utf-8"))

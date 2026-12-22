@@ -32,7 +32,8 @@ import config
 import hub_oauth_keys
 import hub_oauth_settings
 from hub_oauth_clients import (
-    AUTH_METHODS, ClientRegistry, OAuthClient, OAuthError, RateLimiter, is_loopback,
+    AUTH_METHODS, CONFIGURED, DOCUMENTED, REGISTERED, ClientRegistry, OAuthClient, OAuthError,
+    RateLimiter, is_loopback,
     register_client,
 )
 from hub_oauth_settings import OAuthResource, OAuthSettings
@@ -82,7 +83,7 @@ Settings = Annotated[OAuthSettings, Depends(current_settings)]
 
 
 def _registry(settings: OAuthSettings) -> ClientRegistry:
-    return ClientRegistry(settings.clients, settings.trusted_client_hosts, store)
+    return ClientRegistry(settings.clients, store)
 
 
 async def _read_body(request: Request, media_type: str) -> str:
@@ -407,7 +408,7 @@ def register(request: Request, settings: Settings,
     source = request.client.host if request.client else ""
     if not _dcr_per_ip.allow(source) or not _dcr_total.allow(""):
         raise OAuthError("temporarily_unavailable", "too many registrations, try again later", 429)
-    result = register_client(store(), metadata, settings.redirect_hosts)
+    result = register_client(store(), metadata)
     log.info("client registered client=%s", result["client_id"])
     return JSONResponse(result, status_code=201, headers=_NO_STORE)
 
@@ -453,7 +454,9 @@ _PAGE_HEADERS = {
 }
 _STYLE = """
 body{font:16px/1.6 system-ui,sans-serif;max-width:30rem;margin:3rem auto;padding:0 1.25rem;color:#1f2329}
-h1{font-size:1.3rem}.host{color:#c02a1e;font-weight:600;word-break:break-all}.note{color:#646a73;font-size:.9rem}
+h1{font-size:1.3rem}.host{color:#c02a1e;font-weight:600;font-size:1.15rem;word-break:break-all}
+.note{color:#646a73;font-size:.9rem;word-break:break-all}.client{font-size:1.25rem;font-weight:600;margin-bottom:0}
+.warn{background:#fff4e5;border:1px solid #ffb35c;border-radius:6px;padding:.5rem .75rem}
 button{font:inherit;padding:.5rem 1.75rem;margin-right:.75rem;border-radius:6px;border:1px solid #c9cdd4;background:#fff}
 button[value=approve]{background:#3370ff;border-color:#3370ff;color:#fff}
 """
@@ -491,6 +494,15 @@ def _client_error_page(error: OAuthError) -> HTMLResponse:
                        503 if error.status == 503 else 400)
 
 
+def _client_origin(client: OAuthClient) -> str:
+    """同意页上「这个客户端从哪来」：预先登记的可信；另外两种的名称都由对方自己填写。"""
+    if client.origin == REGISTERED:
+        return "自己注册的客户端（名称由它自己填写，不能作为依据）"
+    if client.origin == DOCUMENTED:
+        return f"由 {html.escape(urlsplit(client.client_id).hostname or '')} 发布描述的客户端"
+    return "Hub 预先登记的客户端"
+
+
 def _consent_page(client: OAuthClient, resource: OAuthResource, pending: PendingRequest,
                   csrf: str) -> HTMLResponse:
     host = html.escape(urlsplit(pending.redirect_uri).hostname or "")
@@ -498,11 +510,18 @@ def _consent_page(client: OAuthClient, resource: OAuthResource, pending: Pending
         host = f"本机程序（{host}）"
     scopes = "".join(f"<li>{html.escape(resource.scopes[scope])}</li>"
                      for scope in pending.scope.split())
+    caution = "" if client.origin == CONFIGURED else (
+        '<p class="warn">这个客户端不是 Hub 预先登记的。只有你刚才自己在某个应用里点了「连接」，'
+        "并且上面的发送地址就是那个应用的网站（或你电脑上的程序），才点「同意」。</p>")
     return _page("授权确认", f"""
-<p><b>{html.escape(client.client_name)}</b> 请求访问 <b>{html.escape(resource.name)}</b>：</p>
+<p class="client">{html.escape(client.client_name)}</p>
+<p class="note">{_client_origin(client)}</p>
+<p>请求访问 <b>{html.escape(resource.name)}</b>：</p>
 <ul>{scopes}</ul>
 <p>授权结果将发送到：<span class="host">{host}</span></p>
+<p class="note">完整地址：{html.escape(pending.redirect_uri)}</p>
 <p>当前登录：<b>{html.escape(pending.name or pending.open_id or "")}</b></p>
+{caution}
 <p class="note">名称由客户端自己填写，请以上面的发送地址为准。不是你本人发起的，请点「拒绝」。</p>
 <form method="post" action="{router.prefix}/consent">
 <input type="hidden" name="request_id" value="{html.escape(pending.request_id)}">
