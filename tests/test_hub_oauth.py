@@ -546,7 +546,7 @@ class ClientTests(HubOAuthTestCase):
 
     def test_registration_rejects_unsafe_callbacks(self):
         for uris in (["http://claude.ai/cb"], [], "https://claude.ai/cb", None,
-                     [CLAUDE_CALLBACK] * 6, [1], ["javascript://localhost/%0aalert(1)"],
+                     [CLAUDE_CALLBACK] * 21, [1], ["javascript://localhost/%0aalert(1)"],
                      ["https://evil.example\\@claude.ai/cb"], ["https://user@claude.ai/cb"],
                      ["https://claude.ai/cb#x"], ["cursor://anysphere/cb"], ["http://10.0.0.8/cb"],
                      ["ftp://127.0.0.1/cb"], ["https://claude.ai/" + "a" * 2048]):
@@ -566,6 +566,39 @@ class ClientTests(HubOAuthTestCase):
         self.assertEqual(token.status_code, 200, token.text)
         # 登记过的地址仍逐字核对
         self.assertPage(self.authorize(client_id=body["client_id"], redirect_uri="https://tool.example/other"))
+
+    def test_gemini_registration(self):
+        """Gemini 的注册请求原样（6 个回调、client_secret_post、不带 scope），注册、授权、换令牌、续期都要通。"""
+        tail = "user_bound_custom-mcp-1234567890-pm"
+        uris = [f"https://oauth-redirect{env}.googleusercontent.com/{kind}/{tail}"
+                for kind in ("r", "a") for env in ("-sandbox", "-test", "")]
+        response = self.http.post("/hub/oauth/register", json={
+            "client_name": "Google", "redirect_uris": uris, "response_types": ["code"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "client_secret_post"})
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual((body["redirect_uris"], body["token_endpoint_auth_method"], body["client_secret_expires_at"]),
+                         (uris, "client_secret_post", 0))
+        client_id, secret = body["client_id"], body["client_secret"]
+        callback = f"https://oauth-redirect.googleusercontent.com/r/{tail}"
+        page = self.login(self.authorize(client_id=client_id, redirect_uri=callback, scope=None))
+        for text in ("Google", "自己注册的客户端", "oauth-redirect.googleusercontent.com"):
+            self.assertIn(text, page.text)
+        done = self.decide(page)
+        self.assertTrue(done.headers["location"].startswith(callback + "?code="), done.headers["location"])
+        token = self.exchange(query_of(done)["code"], client_id=client_id, client_secret=secret, redirect_uri=callback)
+        self.assertEqual(token.status_code, 200, token.text)
+        self.assertEqual(self.claims(token.json()["access_token"])["scope"], "chatlog:read")
+        renewed = self.refresh(token.json()["refresh_token"], client_id=client_id, client_secret=secret)
+        self.assertEqual(renewed.status_code, 200, renewed.text)
+        self.assertRejected(self.refresh(renewed.json()["refresh_token"], client_id=client_id),
+                            "invalid_client", 401)
+        # 登记过的另外 5 个也能用，没登记的仍不行
+        other = f"https://oauth-redirect-test.googleusercontent.com/a/{tail}"
+        self.assertEqual(self.authorize(client_id=client_id, redirect_uri=other).status_code, 303)
+        self.assertPage(self.authorize(client_id=client_id,
+                                       redirect_uri=f"https://oauth-redirect.googleusercontent.com/r/other"))
 
     def test_registration_metadata(self):
         self.assertEqual(self.register(client_name=None).status_code, 201)

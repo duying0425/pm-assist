@@ -118,7 +118,7 @@ Hub 兼做 OAuth 2.1 授权服务器：claude.ai 自定义连接器、Claude Cod
 | `GET /hub/oauth/authorize` | 授权码 + PKCE（只收 S256）入口，转到飞书登录 |
 | `POST /hub/oauth/consent` | 同意页提交 |
 | `POST /hub/oauth/token` | `authorization_code`、`refresh_token` |
-| `POST /hub/oauth/register` | 动态注册（RFC 7591），`oauth.dcr` 可关；每个来源 IP 每小时 20 次，总共每小时 200 次 |
+| `POST /hub/oauth/register` | 动态注册（RFC 7591），`oauth.dcr` 可关；每个来源 IP 每小时 20 次，总共每小时 200 次；一次最多登记 20 个回调（Gemini 一次登记 6 个） |
 | `POST /hub/oauth/revoke` | 吊销刷新令牌所在的整族（RFC 7009） |
 
 访问令牌默认 1 小时有效，含 `iss`、`sub`（飞书 open_id）、`aud`（资源地址）、`scope`、`client_id`、`iat`、`exp`、`jti`，没有姓名等其他个人信息。访问令牌不能中途吊销，靠短有效期失效。刷新令牌默认 30 天，每次刷新都换新；旧的再次出现视为泄露，整族吊销，用户要重新登录。

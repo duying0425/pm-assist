@@ -1,5 +1,14 @@
 # pm-assist 变更历史
 
+## Hub 补丁 — 自助注册一次最多 20 个回调，Gemini 能接入
+
+尚未上线。只换 Hub 的 `hub_oauth_clients.py`，业务和 chatlog-mcp 不动，版本号不变。
+
+- 现象（2026-12-22 晚）：Gemini 连 PM 助理的 MCP 和 chatlog-mcp 都失败。Hub 日志里两次 `POST /hub/oauth/register` 都是 400，原因 `redirect_uris must list 1 to 5 URIs`：Gemini 自助注册时一次登记 6 个回调（`oauth-redirect`、`oauth-redirect-sandbox`、`oauth-redirect-test` 三个 googleusercontent.com 子域，各有 `/r/` 和 `/a/`），Hub 最多收 5 个。两个 MCP 共用 Hub 登录，所以一起失败；claude.ai 已有的连接不受影响。
+- 改动：上限改为 20 个（只防滥用；每个地址照样逐个校验，授权时逐字核对）。`client_secret_post`、续期本来就支持。
+- 测试：`tests/test_hub_oauth.py` 的 `test_gemini_registration` 按 Gemini 的注册请求原样（6 个回调、`client_secret_post`、不带 scope）走完注册、飞书登录、同意、换令牌、续期，并确认登记过的其他回调可用、没登记的不行；改动前这条测试以同样的 400 失败。
+- 仍未验证：Gemini 授权时带不带 `resource`。Hub 配了两个资源，不带会显示「resource is required」错误页；上线后看 Hub 日志。
+
 ## v1.27.0 — 飞书群归入项目、claude.ai 能用修改类工具、Hub 回调不再按主机白名单
 
 **上线记录（2026-12-22）**：镜像 `pm-assist:1.27.0-06696a6`，发布目录 `releases/chat-projects-06696a6`，上一版 `1.26.0-7c18013`。发布目录的 `chain.sh` 在 NAS 上等三项检查通过后依次切换 Hub（12:53，换 3 个 `hub_oauth*.py`）、业务（12:56，执行迁移 `chatlog_links`）、chatlog-mcp（12:56，`chatlog-mcp:0996ed5`，compose 加 `CHATLOG_PROJECTS_URL`），三步都一次通过，没有回退。

@@ -155,7 +155,9 @@ def _unknown_client(description: str) -> OAuthError:
 
 DCR_PREFIX = "dcr_"
 AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
-_MAX_REDIRECT_URIS = 5
+# 只防滥用，不防客户端：Gemini 一次登记 6 个（正式、sandbox、test 三个子域，各有 /r/ 和 /a/），
+# 原来的 5 个让它注册失败（2026-12-22）。每个地址都照样逐个校验，授权时逐字核对。
+_MAX_REDIRECT_URIS = 20
 _MAX_NAME = 100
 
 
