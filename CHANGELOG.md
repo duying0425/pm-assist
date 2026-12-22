@@ -2,7 +2,11 @@
 
 ## v1.27.0 — 飞书群归入项目、claude.ai 能用修改类工具、Hub 回调不再按主机白名单
 
-尚未上线。
+**上线记录（2026-12-22）**：镜像 `pm-assist:1.27.0-06696a6`，发布目录 `releases/chat-projects-06696a6`，上一版 `1.26.0-7c18013`。发布目录的 `chain.sh` 在 NAS 上等三项检查通过后依次切换 Hub（12:53，换 3 个 `hub_oauth*.py`）、业务（12:56，执行迁移 `chatlog_links`）、chatlog-mcp（12:56，`chatlog-mcp:0996ed5`，compose 加 `CHATLOG_PROJECTS_URL`），三步都一次通过，没有回退。
+- 检查：业务 946 项（Linux）、Hub 128 项、chatlog-mcp 138 项测试通过；chatlog-mcp 用真实归档建临时索引对账一致（34 个会话）。线上库副本上：迁移、表结构比对、后台和 PM 的查看范围、密钥核对、群同步全流程（服务密钥、上报、登记、项目开关、单独关闭、服务器上的本地关闭、关掉开关后的项目）、MCP 资源元数据声明 `pm.read`、`pm.write`；撤回迁移后旧镜像能启动、台账与演练前一致。Hub 在 Hub 镜像里用线上配置和库副本演练：两个旧白名单字段只提醒、claude.ai 预先登记的客户端照常跳飞书登录、自己注册的客户端可用任意 https 回调、未登记的回调只给错误页不跳转。
+- 上线后：网关上 `/api/chatlog/sync` 无凭证和错误凭证都是 401，`/mcp` 401 带 resource_metadata，`/chatlog/mcp` 401；首次同步上报 34 个群，PM 助理登记 0 个、随项目开放 0 个，chatlog-mcp 本地开放的群前后都是 0 个；所有项目「对 AI 开放聊天记录」都是关。
+- 回退：按倒序在发布目录执行 `python3 hubstep.py mcp-rollback`、`python3 ship.py rollback`（停业务、撤回迁移、换回旧镜像）、`python3 hubstep.py hub-rollback`。
+- 待用户做：claude.ai 里删掉 PM 助理连接器再加一次（重新申请才会带上 pm.write）；在后台「项目」页把群登记到项目，再打开「对 AI 开放聊天记录」。
 
 **飞书群归入项目**（`chatlog_links.py`，迁移 `chatlog_links`）
 - chatlogger 归档的飞书群在后台「项目」页的「群聊（chatlogger）」一节登记到项目，一个群可以登记到几个项目。本项目的 PM 和管理员能登记、移出、单独关闭和恢复；PM 只能登记自己在 chatlogger 里配置过的群（管理员不限）。这四个操作（`chatlog.groups`、`chatlog.link`、`chatlog.unlink`、`chatlog.close`）`model=False`：不给模型用，MCP 不列出、不能调。`ops.Op` 新增 `model` 字段，以后绑定、开放范围这类操作照此登记。
