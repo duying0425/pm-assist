@@ -68,11 +68,10 @@
         "allowed_open_ids": []
       }
     ],
-    "redirect_hosts": ["claude.ai", "claude.com"],
-    "trusted_client_hosts": [],
+    "_回调说明": "回调地址不按主机限制：自己注册的客户端可用任何 https 或本机回环地址，客户端描述文档从任何公网 https 地址取；同意页写明客户端来源和发送地址，由用户判断",
     "clients": [
       {
-        "_说明": "claude.ai 网页、桌面和手机版。服务器取不到 claude.ai 的客户端文档时，这样预先登记；能取到就删掉这两项，把 trusted_client_hosts 写成 claude.ai、claude.com",
+        "_说明": "claude.ai 网页、桌面和手机版。服务器取不到 claude.ai 的客户端描述文档（本地区不可用），所以预先登记；同意页上显示为「Hub 预先登记的客户端」",
         "client_id": "https://claude.ai/oauth/mcp-oauth-client-metadata",
         "client_name": "Claude",
         "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]

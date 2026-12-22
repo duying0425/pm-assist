@@ -6,13 +6,18 @@
 from __future__ import annotations
 
 import hmac
+import logging
 from dataclasses import dataclass
 
 from hub_oauth_clients import OAuthClient, is_loopback, parse_url
 
+log = logging.getLogger("hub_oauth")
+
 # 元数据地址 /.well-known/oauth-authorization-server/hub 由它决定（RFC 8414 3.1）
 ISSUER_PATH = "/hub"
-_CLAUDE_HOSTS = ["claude.ai", "claude.com"]
+# 2026-12-22 起回调地址不按主机白名单限制（见 hub_oauth_clients）；旧配置里的这两个字段照收不报错，只记一次日志
+_OBSOLETE = ("redirect_hosts", "trusted_client_hosts")
+_warned: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -29,8 +34,6 @@ class OAuthResource:
 class OAuthSettings:
     issuer: str
     resources: tuple[OAuthResource, ...]
-    redirect_hosts: frozenset[str]
-    trusted_client_hosts: frozenset[str]
     clients: tuple[OAuthClient, ...]
     dcr: bool
     access_token_ttl: int
@@ -49,8 +52,12 @@ class OAuthSettings:
 
 def parse(section: object) -> OAuthSettings:
     """解析 oauth 段；有误抛 ValueError，消息指明哪一项。"""
-    _fields(section, "oauth", {"issuer", "resources", "redirect_hosts", "trusted_client_hosts",
-                               "clients", "dcr", "access_token_ttl", "refresh_token_ttl_days"})
+    _fields(section, "oauth", {"issuer", "resources", "clients", "dcr", "access_token_ttl",
+                               "refresh_token_ttl_days", *_OBSOLETE})
+    for key in _OBSOLETE:
+        if key in section and key not in _warned:
+            _warned.add(key)
+            log.warning("oauth.%s is no longer used (callbacks are not limited by host); remove it", key)
     issuer = section.get("issuer")
     parts = parse_url(issuer)
     if parts is None or parts.scheme != "https" or parts.path != ISSUER_PATH or parts.query:
@@ -66,8 +73,6 @@ def parse(section: object) -> OAuthSettings:
     _unique([c.client_id for c in clients], "oauth.clients 的 client_id")
     return OAuthSettings(
         issuer=issuer, resources=resources, clients=clients, dcr=dcr,
-        redirect_hosts=_hosts(section, "redirect_hosts"),
-        trusted_client_hosts=_hosts(section, "trusted_client_hosts"),
         access_token_ttl=_positive(section, "access_token_ttl", 3600),
         refresh_token_ttl=_positive(section, "refresh_token_ttl_days", 30) * 86400)
 
@@ -132,13 +137,6 @@ def _texts(value: object, where: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
         raise ValueError(f"{where} 必须是字符串数组")
     return value
-
-
-def _hosts(section: dict, key: str) -> frozenset[str]:
-    hosts = _texts(section.get(key, _CLAUDE_HOSTS), f"oauth.{key}")
-    if any("/" in host or ":" in host for host in hosts):
-        raise ValueError(f"oauth.{key} 只写主机名，不带协议、端口和路径")
-    return frozenset(host.lower() for host in hosts)
 
 
 def _positive(section: dict, key: str, default: int) -> int:
