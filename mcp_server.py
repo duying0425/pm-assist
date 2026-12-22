@@ -2,7 +2,8 @@
 
 - 工具不另写：每个登记的操作就是一个工具，名字把点换成下划线（todo.query → todo_query），
   参数就是操作的 JSON Schema，调用走 ``ops.call(name, args, Principal(via="mcp"))``，权限、项目范围、
-  参数转换和审计都与命令、对话、后台一样。以后加操作，MCP 自动多一个工具。
+  参数转换和审计都与命令、对话、后台一样。以后加操作，MCP 自动多一个工具。``model=False`` 的操作
+  （绑定、解绑、开放范围这类）不列出、不能调。
 - 鉴权两种，都放在 ``Authorization: Bearer`` 里：
   · Hub（hub_oauth.py）签发的访问令牌（hub_resource.py 验证），``sub`` 是飞书 open_id，对应 users 表；
     scope ``pm.read`` 可调查询，再有 ``pm.write`` 才列出和调用会改东西的操作。
@@ -29,6 +30,7 @@ import contextvars
 import anyio
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -156,6 +158,8 @@ def tool_name(op_name: str) -> str:
 
 def offered(found: ops.Op, principal: ops.Principal, scopes: frozenset[str]) -> bool:
     """这个调用者能不能看到、调用这个操作。"""
+    if not found.model:
+        return False
     if found.mode != "read" and SCOPE_WRITE not in scopes:
         return False
     if found.name.startswith(_ARCHIVE_PREFIX) and not principal.chat_id:
@@ -234,7 +238,9 @@ def create_app(public_url: str, *, issuer: str, jwks_url: str = "", allowed: lis
                keys: hub_resource.SigningKeySource | None = None) -> Starlette:
     """MCP 的 ASGI 应用：``/mcp``（Bearer 令牌）和 ``/.well-known/oauth-protected-resource/mcp``。
 
-    ``keys`` 替换取公钥的方式（测试用 Hub 的 KeyRing 直接给）。"""
+    ``keys`` 替换取公钥的方式（测试用 Hub 的 KeyRing 直接给）。资源元数据声明 ``pm.read`` 和
+    ``pm.write`` 两个 scope（claude.ai 据此才会申请写权限，写工具才能出现）；``/mcp`` 本身仍只
+    要求 pm.read，写操作要不要 pm.write 由 ``offered`` 按操作判断。"""
     path = urlsplit(public_url).path or MCP_PATH
     verifier = hub_resource.HubTokenVerifier(issuer=issuer, audience=public_url, jwks_url=jwks_url, keys=keys)
     server = PmServer(
@@ -249,6 +255,12 @@ def create_app(public_url: str, *, issuer: str, jwks_url: str = "", allowed: lis
             enable_dns_rebinding_protection=True, allowed_hosts=allowed_hosts(public_url, allowed or []),
             allowed_origins=allowed_origins(public_url)),
     )
+    # SDK 在 app 里生成一条同路径的元数据路由（scopes_supported 只有 required_scopes，即只有 pm.read）；
+    # 替换掉它，元数据里才有 pm.write（claude.ai 据此才会申请写权限，写工具才会出现）。
+    app.router.routes = [route for route in app.router.routes
+                         if getattr(route, "path", None) != build_resource_metadata_url(public_url).path]
+    app.router.routes.extend(create_protected_resource_routes(
+        resource_url=public_url, authorization_servers=[issuer], scopes_supported=[SCOPE_READ, SCOPE_WRITE]))
     app.add_middleware(_RememberClient)
     return app
 

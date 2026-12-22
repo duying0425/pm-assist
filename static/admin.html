@@ -273,6 +273,16 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         <div class="table-wrap"><table><tbody id="unit-rows"></tbody></table></div>
       </div>
       <div class="toolbar" style="margin-top:16px">
+        <span class="toolbar-label">群聊（chatlogger）</span>
+        <span id="chatlog-meta" style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap"></span>
+        <button class="btn btn-sm btn-primary" onclick="linkChatlog()">＋ 登记群</button>
+      </div>
+      <p class="org-meta" style="margin:-4px 0 8px">登记在本项目下的飞书群。打开本项目设置里的「对 AI 开放聊天记录」后，这些群对 AI 客户端（Claude、Codex 等，经 chatlog-mcp）只读开放；只有在 chatlogger 里配置了这个群的人能查到。</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>群名</th><th style="width:86px">状态</th><th style="width:140px">最后消息</th><th style="width:150px">所属项目</th><th style="width:220px">对 AI</th><th style="width:190px">操作</th></tr></thead>
+        <tbody id="chatlog-rows"></tbody>
+      </table></div>
+      <div class="toolbar" style="margin-top:16px">
         <span class="toolbar-label">本项目设置</span>
         <span style="font-size:12px;color:var(--muted)">没改的沿用「配置」页的全局值</span>
         <button class="btn btn-sm" onclick="showProjectSettingHistory()">修改记录</button>
@@ -938,7 +948,7 @@ async function showSettingHistory(){
 // ── Projects：档案、干系人、本项目设置 ──────────────────────────
 // 栏目（project_profile.define）、项目角色（stakeholders.ROLES）、可按项目设置的参数（settings per_project）
 // 都来自后端声明：新增栏目或参数不用改这里。启动清单（onboarding）同样只做展示和转发，就绪度、停滞、阶段都在后端算。
-let projProfile=null, projPeople=null, projSettings=null, projOnboarding=null, projBatches=null;
+let projProfile=null, projPeople=null, projSettings=null, projOnboarding=null, projBatches=null, projChatlog=null;
 const curProj=()=>document.getElementById('proj-pick').value;
 const projBase=()=>'/projects/'+encodeURIComponent(curProj());
 async function loadProjects(){
@@ -955,9 +965,9 @@ async function loadProjects(){
 async function loadProjectPage(push=false){
   if(!curProj())return;
   if(push) history.pushState({tab:'projects'}, '', '?tab=projects&project='+encodeURIComponent(curProj()));
-  [projProfile,projPeople,projSettings,projOnboarding,{batches:projBatches}]=await Promise.all([api('GET',projBase()+'/profile'),api('GET',projBase()+'/people'),
-    api('GET',projBase()+'/settings'),api('GET',projBase()+'/onboarding'),api('GET',projBase()+'/batches'),loadStartedProjects(),loadAdoption()]);
-  renderProfile(); renderPeople(); renderProjectSettings(); renderOnboarding(); renderBatches();
+  [projProfile,projPeople,projSettings,projOnboarding,{batches:projBatches},projChatlog]=await Promise.all([api('GET',projBase()+'/profile'),api('GET',projBase()+'/people'),
+    api('GET',projBase()+'/settings'),api('GET',projBase()+'/onboarding'),api('GET',projBase()+'/batches'),api('GET',projBase()+'/chatlog'),loadStartedProjects(),loadAdoption()]);
+  renderProfile(); renderPeople(); renderProjectSettings(); renderOnboarding(); renderBatches(); renderChatlog();
 }
 // 管理员看的已有项目接入评估。分类规则、阈值和说明都在后端（adoption.py）。
 async function loadAdoption(){
@@ -1179,6 +1189,74 @@ async function toggleStakeholder(id,on){
   if(on) await api('PATCH',`${projBase()}/people/${id}`,{active:1});
   else await api('DELETE',`${projBase()}/people/${id}`);
   await loadProjectPage();
+}
+// ── 群聊（chatlogger）：登记、移出、单独关闭的规则在后端（chatlog_links.py），这里只做展示和转发 ──
+const CHATLOG_STATUS={normal:['','#'],dissolved:['已解散','#fee2e2','#991b1b'],exited:['已退出','#f1f5f9','#64748b']};
+function chatlogStatusBadge(s){const[txt,bg,fg]=CHATLOG_STATUS[s]||CHATLOG_STATUS.normal;return txt?bdg(txt,bg,fg):'';}
+function chatlogAiBadge(g){
+  return g.open?bdg('开放','#dcfce7','#166534'):bdg('关闭','#f1f5f9','#64748b');
+}
+function renderChatlog(){
+  const v=projChatlog;
+  const meta=[v.open?bdg('对 AI 开放聊天记录：开','#dcfce7','#166534'):bdg('对 AI 开放聊天记录：关','#f1f5f9','#64748b')];
+  meta.push(v.synced_at?`最近同步 ${esc(v.synced_at.replace('T',' ').slice(0,16))}`:'chatlog-mcp 还没有同步过');
+  document.getElementById('chatlog-meta').innerHTML=meta.join('');
+  const rows=v.groups||[];
+  document.getElementById('chatlog-rows').innerHTML=rows.length?rows.map(g=>`<tr>
+    <td><div style="font-size:13px;font-weight:600;overflow-wrap:anywhere">${esc(g.name||g.chat_id)}</div>
+      <div class="date" style="overflow-wrap:anywhere">${esc(g.chat_id)}${g.present?'':' '+bdg('上次同步没有它','#fef9c3','#854d0e')}</div></td>
+    <td>${chatlogStatusBadge(g.status)}</td>
+    <td class="date">${esc(g.last_time||'—')}</td>
+    <td style="font-size:12px">${esc(g.projects.join('、'))}</td>
+    <td style="font-size:12px">${chatlogAiBadge(g)} <span style="color:var(--muted)">${esc(g.reason)}</span></td>
+    <td style="text-align:right"><div class="actions" style="justify-content:flex-end">
+      ${g.ai_off?`<button class="btn btn-sm" onclick="toggleChatlogClosed('${escA(g.chat_id)}',false)">恢复开放</button>`
+              :`<button class="btn btn-sm" onclick="toggleChatlogClosed('${escA(g.chat_id)}',true)">单独关闭</button>`}
+      <button class="btn btn-sm btn-danger-ghost" onclick="unlinkChatlog('${escA(g.chat_id)}')">移出本项目</button>
+    </div></td></tr>`).join('')
+    :`<tr><td colspan="6" style="color:var(--muted)">本项目还没有登记群。点「＋ 登记群」从候选里选。</td></tr>`;
+}
+async function toggleChatlogClosed(chatId,closed){
+  const g=(projChatlog.groups||[]).find(x=>x.chat_id===chatId);if(!g)return;
+  if(closed&&!confirm(`单独关闭「${g.name||chatId}」对 AI 的开放？对所有项目生效（含其他项目的登记）。`))return;
+  await api('PATCH',`${projBase()}/chatlog/${encodeURIComponent(chatId)}`,{closed});
+  await loadProjectPage();
+}
+async function unlinkChatlog(chatId){
+  const g=(projChatlog.groups||[]).find(x=>x.chat_id===chatId);if(!g)return;
+  if(!confirm(`把「${g.name||chatId}」移出本项目「${curProj()}」？群在其他项目下的登记和 chatlogger 归档不受影响。`))return;
+  await api('DELETE',`${projBase()}/chatlog/${encodeURIComponent(chatId)}`);
+  await loadProjectPage();
+}
+function linkChatlog(){
+  const v=projChatlog;
+  const candidates=v.candidates||[];
+  const meta=v.synced_at?'':'<p style="font-size:12px;color:var(--muted)">chatlog-mcp 还没有同步过，目录是空的；等它同步一次后这里才有候选。</p>';
+  if(!candidates.length&&!v.synced_at){
+    openModal('登记群 · '+curProj(), meta+'<p style="font-size:13px">没有可登记的群。</p>', null);
+    return;
+  }
+  if(!candidates.length){
+    openModal('登记群 · '+curProj(),
+      '<p style="font-size:13px">没有可登记的群：你在 chatlogger 里能看到的群都已经登记到本项目了，或都不在你名下。</p>', null);
+    return;
+  }
+  const html=`${meta}
+    <div class="fg"><label>搜索群名</label><input id="cl-search" placeholder="输入群名过滤" oninput="filterChatlogCandidates()"></div>
+    <div class="fg"><label>选群</label><select id="cl-chat" size="8" style="height:auto">${candidates.map(c=>`
+      <option value="${escA(c.chat_id)}">${esc(c.name||c.chat_id)}${c.status!=='normal'?'（已解散）':''} · ${esc(c.last_time||'没有消息')}</option>`).join('')}</select>
+      <p style="font-size:12px;color:var(--muted);margin-top:2px">只有本人在 chatlogger 里配置过的群能登记；已解散的排在后面。名单是「还没登记到本项目」的候选。</p></div>`;
+  openModal(`登记群 · ${curProj()}`, html, async()=>{
+    const chatId=document.getElementById('cl-chat').value;
+    if(!chatId){alert('请选择一个群');throw new Error('no group');}
+    await api('POST',projBase()+'/chatlog',{chat_id:chatId});
+    await loadProjectPage();
+  });
+}
+function filterChatlogCandidates(){
+  const q=(document.getElementById('cl-search').value||'').trim();
+  const select=document.getElementById('cl-chat');
+  for(const opt of select.options) opt.hidden=q&&!opt.textContent.includes(q);
 }
 function renderProjectSettings(){
   const rows=projSettings.settings;

@@ -105,12 +105,25 @@ class McpTests(unittest.TestCase):
         self.assertIn("fact_query", names)
         self.assertNotIn("fact_delete", names)            # 只给管理员（op.allow）
         self.assertNotIn("conversation_list", names)      # 没和机器人私聊过
+        for admin_tool in ("chatlog_groups", "chatlog_link", "chatlog_unlink", "chatlog_close"):
+            self.assertNotIn(admin_tool, names)           # model=False：登记群、开放范围这类不给模型
+
+    def test_model_false_ops_are_not_callable_even_with_write_scope(self):
+        self.assertIn("chatlog.link", ops.registry())    # 登记了，但 model=False，只给后台
+        token = self.hub.token(self.url)                  # pm.read + pm.write
+        result = self.call(token, "chatlog_link", {"project": "719", "chat_id": "oc_x"})
+        self.assertTrue(result.is_error)
+        self.assertIn("没有工具", result.content[0].text)
+        with db.get_conn() as conn:
+            self.assertEqual(0, conn.execute("SELECT COUNT(*) FROM op_log WHERE op LIKE 'chatlog%'").fetchone()[0])
 
     def test_read_scope_hides_writes(self):
-        names = self.tools(self.hub.token(self.url, scope="pm.read"))
+        read = self.hub.token(self.url, scope="pm.read")
+        names = self.tools(read)
         self.assertIn("todo_query", names)
         self.assertNotIn("todo_update", names)
-        result = self.call(self.hub.token(self.url, scope="pm.read"), "todo_update", {"id": self.todo, "status": "done"})
+        self.assertIn("todo_update", self.tools(self.hub.token(self.url)))   # 有 pm.write 才看到写工具
+        result = self.call(read, "todo_update", {"id": self.todo, "status": "done"})
         self.assertTrue(result.is_error)
         self.assertEqual("open", db.get_todo(self.todo)["status"])
 
@@ -173,6 +186,7 @@ class McpTests(unittest.TestCase):
         data = response.json()
         self.assertEqual(self.url, data["resource"])
         self.assertEqual([ISSUER], [u.rstrip("/") for u in data["authorization_servers"]])
+        self.assertEqual(["pm.read", "pm.write"], data["scopes_supported"])   # 声明读写，claude.ai 才会申请 pm.write
 
 
 class PersonalKeyTests(unittest.TestCase):

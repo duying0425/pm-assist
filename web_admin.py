@@ -591,6 +591,36 @@ def api_project_people_options(name: str, user: dict = Depends(staff_user)):
             for row in org.nodes.values() if row["type"] == "person"]
 
 
+# ── 项目页：群聊（chatlogger 归档的飞书群归入本项目，chatlog_links.py）─────
+# 登记、移除、单独关闭的规则和同步接口都在 chatlog_links.py，这里只管权限和转发。
+
+@router.get("/api/projects/{name}/chatlog")
+def api_project_chatlog(name: str, user: dict = Depends(staff_user)):
+    _managed_project(user, name)
+    return _op("chatlog.groups", {"project": name}, user)
+
+
+@router.post("/api/projects/{name}/chatlog")
+def api_link_project_chatlog(name: str, data: dict, user: dict = Depends(staff_user)):
+    _managed_project(user, name)
+    return _op("chatlog.link", {"project": name, **data}, user)
+
+
+@router.delete("/api/projects/{name}/chatlog/{chat_id}")
+def api_unlink_project_chatlog(name: str, chat_id: str, user: dict = Depends(staff_user)):
+    _managed_project(user, name)
+    return _op("chatlog.unlink", {"project": name, "chat_id": chat_id}, user)
+
+
+@router.patch("/api/projects/{name}/chatlog/{chat_id}")
+def api_close_project_chatlog(name: str, chat_id: str, data: dict, user: dict = Depends(staff_user)):
+    _managed_project(user, name)
+    closed = data.get("closed")
+    if not isinstance(closed, bool):
+        raise HTTPException(status_code=400, detail="closed 应为 true 或 false。")
+    return _op("chatlog.close", {"project": name, "chat_id": chat_id, "closed": closed}, user)
+
+
 def _stakeholder_call(fn, *args):
     try:
         return fn(*args)
