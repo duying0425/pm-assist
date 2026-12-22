@@ -2,7 +2,7 @@
 
 ## Hub 补丁 — 自助注册一次最多 20 个回调，Gemini 能接入
 
-尚未上线。只换 Hub 的 `hub_oauth_clients.py`，业务和 chatlog-mcp 不动，版本号不变。
+**上线记录（2026-12-22 21:14）**：提交 `fe85e72`，发布目录 `releases/gemini-dcr-fe85e72`（`hubfix.py`）。只换 Hub 的 `hub_oauth_clients.py` 并重启 Hub，业务（`1.27.0-06696a6`）、chatlog-mcp（`0996ed5`）和 `hub_config.json` 都没动，版本号不变。检查：Hub 129 项测试；Hub 库副本上按 Gemini 的注册请求原样注册成功、对两个 MCP 的授权都跳到飞书登录。上线后经网关：三个兄弟应用和 PM 网页的登录、claude.ai 预先登记的客户端对两个资源的授权、JWKS 和元数据都正常，21 个回调被拒并写明上限 20；公网 `/mcp`、`/chatlog/mcp` 401。备份 `backups/20261222T131418Z-pre-gemini-dcr-hub-*`，回退在发布目录执行 `python3 hubfix.py rollback`。
 
 - 现象（2026-12-22 晚）：Gemini 连 PM 助理的 MCP 和 chatlog-mcp 都失败。Hub 日志里两次 `POST /hub/oauth/register` 都是 400，原因 `redirect_uris must list 1 to 5 URIs`：Gemini 自助注册时一次登记 6 个回调（`oauth-redirect`、`oauth-redirect-sandbox`、`oauth-redirect-test` 三个 googleusercontent.com 子域，各有 `/r/` 和 `/a/`），Hub 最多收 5 个。两个 MCP 共用 Hub 登录，所以一起失败；claude.ai 已有的连接不受影响。
 - 改动：上限改为 20 个（只防滥用；每个地址照样逐个校验，授权时逐字核对）。`client_secret_post`、续期本来就支持。
