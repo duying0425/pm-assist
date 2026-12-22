@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from support import ai_client, setup_world, web_admin  # noqa: F401  (imports every module that declares settings)
 import absorb  # noqa: F401
+import chatlog_links  # noqa: F401
 import project_profile  # noqa: F401
 import stakeholders  # noqa: F401
 import agent
@@ -46,6 +47,7 @@ EXPECTED = {
     "onboarding_existing_mode", "existing_thin_items", "existing_many_docs", "existing_stale_days",
     "existing_stale_percent", "existing_undated_percent", "existing_quiet_days", "existing_backlog_limit",
     "user_key_max_per_user", "user_key_rotate_grace_hours", "user_key_expire_days",
+    "chatlog_ai_open",
     "web_session_days",
 }
 

@@ -4,13 +4,19 @@
 1. hub_config.json 的 oauth.clients 预登记；
 2. 动态注册（DCR，RFC 7591），存在 HubOAuthStore；
 3. 客户端元数据文档（CIMD）：client_id 本身是 https 地址，现取该文档。
+
+回调地址不按主机白名单限制（2026-12-22 起）：自己注册的客户端可以用任何 https 地址或本机回环地址，
+是不是本人发起的由用户在同意页上看客户端来源和回调地址决定。保留的底线：只收 https 和 http 回环；
+登记后逐字核对；元数据文档只从公网 https 地址取，回调必须在文档自己的主机上。
 """
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 import secrets
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -62,12 +68,12 @@ def is_loopback(url: str) -> bool:
     return parts is not None and parts.scheme == "http" and parts.hostname in _LOOPBACK_HOSTS
 
 
-def redirect_uri_allowed(uri: object, hosts: Collection[str]) -> bool:
-    """可登记的回调地址：http 回环，或 https 且主机在 hosts 里。"""
+def redirect_uri_allowed(uri: object, hosts: Collection[str] | None = None) -> bool:
+    """可登记的回调地址：http 回环，或 https；给了 hosts 时 https 的主机还须在其中。"""
     parts = parse_url(uri)
     if parts is None:
         return False
-    return is_loopback(uri) or (parts.scheme == "https" and parts.hostname in hosts)
+    return is_loopback(uri) or (parts.scheme == "https" and (hosts is None or parts.hostname in hosts))
 
 
 def redirect_uri_matches(registered: str, presented: str) -> bool:
@@ -85,6 +91,9 @@ def redirect_uri_matches(registered: str, presented: str) -> bool:
 
 # ── 统一的客户端 ─────────────────────────────────────────────
 
+CONFIGURED, REGISTERED, DOCUMENTED = "configured", "registered", "document"   # 客户端从哪来，同意页上写明
+
+
 @dataclass(frozen=True)
 class OAuthClient:
     client_id: str
@@ -92,6 +101,7 @@ class OAuthClient:
     redirect_uris: tuple[str, ...]
     # 机密客户端核对 secret 的函数（可能读数据库，放线程里调用）；None 为公共客户端
     verify_secret: Callable[[str], bool] | None = field(default=None, repr=False, compare=False)
+    origin: str = CONFIGURED
 
     def accepts_redirect(self, uri: str) -> bool:
         return any(redirect_uri_matches(registered, uri) for registered in self.redirect_uris)
@@ -100,10 +110,8 @@ class OAuthClient:
 class ClientRegistry:
     """按 client_id 找客户端，不关心它来自哪里。"""
 
-    def __init__(self, configured: Iterable[OAuthClient], trusted_hosts: Collection[str],
-                 store: Callable[[], HubOAuthStore]):
+    def __init__(self, configured: Iterable[OAuthClient], store: Callable[[], HubOAuthStore]):
         self._configured = {client.client_id: client for client in configured}
-        self._trusted_hosts = trusted_hosts
         self._store = store
 
     async def find(self, client_id: str) -> OAuthClient:
@@ -113,7 +121,7 @@ class ClientRegistry:
         if client_id.startswith(DCR_PREFIX):
             client = await asyncio.to_thread(self._registered, client_id)
         elif client_id.startswith("https://"):
-            client = await _documented_client(client_id, self._trusted_hosts)
+            client = await _documented_client(client_id)
         if client is None:
             raise _unknown_client("unknown client_id")
         return client
@@ -124,7 +132,8 @@ class ClientRegistry:
             return None
         return OAuthClient(
             client_id, record.client_name, tuple(record.redirect_uris),
-            partial(self._store().client_secret_matches, client_id) if record.has_secret else None)
+            partial(self._store().client_secret_matches, client_id) if record.has_secret else None,
+            REGISTERED)
 
     async def authenticate(self, client_id: str, secret: str) -> OAuthClient:
         """公共客户端不得带 secret；机密客户端的 secret 必须正确。"""
@@ -170,15 +179,14 @@ class RateLimiter:
             return True
 
 
-def register_client(store: HubOAuthStore, metadata: dict, redirect_hosts: Collection[str]) -> dict:
+def register_client(store: HubOAuthStore, metadata: dict) -> dict:
     """登记一个客户端，返回 RFC 7591 注册结果；secret 明文只在这里出现一次。"""
     uris = metadata.get("redirect_uris")
     if not isinstance(uris, list) or not 1 <= len(uris) <= _MAX_REDIRECT_URIS:
         raise OAuthError("invalid_redirect_uri",
                          f"redirect_uris must list 1 to {_MAX_REDIRECT_URIS} URIs")
-    if not all(redirect_uri_allowed(uri, redirect_hosts) for uri in uris):
-        raise OAuthError("invalid_redirect_uri",
-                         "each redirect URI must be http loopback or https on an allowed host")
+    if not all(redirect_uri_allowed(uri) for uri in uris):
+        raise OAuthError("invalid_redirect_uri", "each redirect URI must be http loopback or https")
     name = metadata.get("client_name") or "未命名客户端"
     if not isinstance(name, str) or len(name) > _MAX_NAME:
         raise OAuthError("invalid_client_metadata",
@@ -212,20 +220,47 @@ _DOCUMENT_SECONDS = 5.0
 _documents: dict[str, tuple[float, OAuthClient]] = {}
 
 
-async def _documented_client(client_id: str, trusted_hosts: Collection[str]) -> OAuthClient:
-    """取客户端元数据文档，成功结果缓存 1 小时；只访问白名单主机，Hub 不会被用来访问别处。"""
+async def _documented_client(client_id: str) -> OAuthClient:
+    """取客户端元数据文档，成功结果缓存 1 小时；只访问解析到公网地址的 https 主机，Hub 不会被用来访问内网。"""
     url = parse_url(client_id)
-    if (url is None or url.scheme != "https" or url.port not in (None, 443)
-            or url.hostname not in trusted_hosts or not url.path.strip("/")):
-        raise _unknown_client("client_id host is not trusted")
+    if url is None or url.scheme != "https" or url.port not in (None, 443) or not url.path.strip("/"):
+        raise _unknown_client("client_id must be an https URL with a path")
     now = time.monotonic()
     if (cached := _documents.get(client_id)) and now - cached[0] < _DOCUMENT_TTL:
         return cached[1]
+    if not await _public_host(url.hostname):
+        raise _unknown_client("client_id host is not a public address")
     client = _client_from_document(client_id, url.hostname, await _fetch_document(client_id))
     for key in [k for k, (fetched, _) in _documents.items() if now - fetched >= _DOCUMENT_TTL]:
         del _documents[key]
     _documents[client_id] = (now, client)
     return client
+
+
+async def _addresses(host: str) -> list[str]:
+    """主机解析到的全部地址（测试替换它，不查真实 DNS）。"""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return [info[4][0] for info in infos]
+
+
+async def _public_host(host: str) -> bool:
+    """主机（或它解析到的每一个地址）都是公网地址。解析失败按暂时不可用处理。
+
+    解析和真正连接之间 DNS 可能再变（DNS rebinding）；取文档只发 GET、不跟随重定向、只当 JSON 解析，
+    取到的内容不会回给请求方，所以这里不再固定连接地址。"""
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        pass
+    try:
+        async with asyncio.timeout(_DOCUMENT_SECONDS):
+            found = await _addresses(host)
+    except (OSError, TimeoutError):
+        raise _document_unavailable() from None
+    try:
+        return bool(found) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in found)
+    except ValueError:
+        return False
 
 
 async def _fetch_document(url: str) -> bytes:
@@ -268,4 +303,5 @@ def _client_from_document(client_id: str, host: str, body: bytes) -> OAuthClient
     if not usable:
         raise _unknown_client("client metadata document has no usable redirect_uris")
     name = document.get("client_name")
-    return OAuthClient(client_id, name[:_MAX_NAME] if isinstance(name, str) and name else host, usable)
+    return OAuthClient(client_id, name[:_MAX_NAME] if isinstance(name, str) and name else host, usable,
+                       origin=DOCUMENTED)

@@ -3,8 +3,9 @@
 - chatlog-mcp 这类旁路服务自己不发、不存密钥：用户在网页上生成 ``pk_`` 密钥、勾「聊天记录只读」，
   填进客户端；服务收到后 POST 到 ``/api/keys/check``，由这里核对并回答这个人是谁。
 - 核对一律走 ``user_keys.authenticate``（记使用时间、次数和来源），本模块不另写比对。
-- 服务自己用 ``KEY_CHECK_CLIENTS``（服务名:服务密钥）里的密钥认领请求，常量时间比较；哪个服务能核对
-  哪些用途见 ``SERVICES``，以后接新服务加一行，不在接口里写死。
+- 服务自己用 ``KEY_CHECK_CLIENTS``（服务名:服务密钥）里的密钥认领请求，常量时间比较，服务认证只在
+  ``service_of`` / ``require_service`` 一处；哪个服务能核对哪些用途见 ``SERVICES``、哪个服务能调
+  哪些接口见 ``ENDPOINTS``，以后接新服务或新接口加一行，不在接口里写死。
 - ``chatlog.read`` 的 ``allow``：账号启用、绑定了飞书（返回的 open_id 才有得填），并且至少有一个服务
   被允许核对这个用途；不满足时网页上不出现这个用途（user_keys.scopes_for 按 allow 过滤）。
 """
@@ -27,6 +28,10 @@ log = logging.getLogger(__name__)
 
 # 哪个服务能核对哪些用途；接新服务在这里加一行
 SERVICES: dict[str, tuple[str, ...]] = {"chatlog-mcp": ("chatlog.read",)}
+
+# 哪个接口允许哪些服务调（服务名来自 KEY_CHECK_CLIENTS）；接新接口在这里加一行，不在接口里写死。
+# chatlog-mcp 用 /api/keys/check 核对个人密钥，用 /api/chatlog/sync 同步群目录（chatlog_links.py）。
+ENDPOINTS: dict[str, tuple[str, ...]] = {"keys.check": ("chatlog-mcp",), "chatlog.sync": ("chatlog-mcp",)}
 
 
 def _any_service_allows(scope_name: str) -> bool:
@@ -54,8 +59,8 @@ CHATLOG_READ = user_keys.scope(
 router = APIRouter()
 
 
-def _service_of(header: str) -> str | None:
-    """请求头里的服务密钥是哪个服务；认不出返回 None。"""
+def service_of(header: str) -> str | None:
+    """请求头里的服务密钥是哪个服务；认不出返回 None。服务认证只写这一处，别的接口经 require_service。"""
     token = header[7:].strip() if header.startswith("Bearer ") else ""
     for entry in config.KEY_CHECK_CLIENTS:
         if token and hmac.compare_digest(entry["secret"].encode(), token.encode()):
@@ -63,11 +68,30 @@ def _service_of(header: str) -> str | None:
     return None
 
 
+class ServiceDenied(Exception):
+    """服务密钥不合格；``status`` / ``detail`` 直接作 HTTP 应答。"""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+def require_service(request: Request, endpoint: str) -> str:
+    """接口的服务认证：认出服务名返回之；密钥无效 401，服务没登记这个接口 403。抛 ServiceDenied。"""
+    service = service_of(request.headers.get("authorization", ""))
+    if service is None:
+        raise ServiceDenied(401, "服务密钥无效")
+    if service not in ENDPOINTS.get(endpoint, ()):
+        raise ServiceDenied(403, f"服务 {service} 不能调用 {endpoint}")
+    return service
+
+
 @router.post("/api/keys/check")
 async def check(request: Request):
-    service = _service_of(request.headers.get("authorization", ""))
-    if service is None:
-        return JSONResponse(status_code=401, content={"detail": "服务密钥无效"})
+    try:
+        service = require_service(request, "keys.check")
+    except ServiceDenied as exc:
+        return JSONResponse(status_code=exc.status, content={"detail": exc.detail})
     try:
         body = await request.json()
     except ValueError:

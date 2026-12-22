@@ -7,7 +7,7 @@
 查询操作都带显式的检索范围（`resolve_scope`）：当前项目、指定项目或我的全部项目；
 结果写明查了哪些项目（projects）、本人还有哪些项目没查（not_searched）。
 
-操作按模块登记：ops_ledger.py（待办、事项）、handover.py（交接）、sessions.py（会话存档）、memory.py（个人记忆、我的档案）、ops_meetings.py（会议资料投递、状态、改项目）、user_keys.py（个人密钥）。
+操作按模块登记：ops_ledger.py（待办、事项）、handover.py（交接）、sessions.py（会话存档）、memory.py（个人记忆、我的档案）、ops_meetings.py（会议资料投递、状态、改项目）、user_keys.py（个人密钥）、chatlog_links.py（飞书群归入项目，model=False 只给后台）。
 外部 AI 经 mcp_server.py 按同一份登记调用（入口 via="mcp"）。见 docs/架构/操作层.md。
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from typing import Any, Callable
 import access
 import db
 
-_MODULES = ("ops_ledger", "handover", "sessions", "memory", "notify", "accounts", "ops_meetings", "user_keys", "feeds")
+_MODULES = ("ops_ledger", "handover", "sessions", "memory", "notify", "accounts", "ops_meetings", "user_keys", "feeds", "chatlog_links")
 
 
 class OpError(Exception):
@@ -169,6 +169,7 @@ class Op:
     mode: str = "read"     # read | write（在 ops 开的写事务里跑，拿到 conn）| action（模块自己管事务，比如交接）
     allow: Callable[[Principal], bool] = lambda p: True     # 入口级权限；条目和项目在 handler 里再核对
     destructive: bool = False   # 删掉的东西找不回来（MCP 的 destructiveHint；入口可据此多问一句）
+    model: bool = True      # False：不给模型用，MCP 不列出、不能调（绑定、解绑、开放范围这类）
 
     def schema(self) -> dict:
         return {"type": "object", "properties": self.params, "required": list(self.required)}
@@ -177,10 +178,10 @@ class Op:
 _REGISTRY: dict[str, Op] = {}
 
 
-def op(name, summary, params=None, *, required=(), mode="read", allow=None, destructive=False):
+def op(name, summary, params=None, *, required=(), mode="read", allow=None, destructive=False, model=True):
     def register(handler):
         _REGISTRY[name] = Op(name, summary, params or {}, handler, tuple(required), mode,
-                             allow or (lambda p: True), destructive)
+                             allow or (lambda p: True), destructive, model)
         return handler
     return register
 

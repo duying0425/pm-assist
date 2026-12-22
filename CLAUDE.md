@@ -17,7 +17,7 @@
 - 部署目录：`/volume2/docker/pm-assist`
   - `compose.yaml`：项目名 `pm-assist`，服务 `business`（业务，端口 8000）、`hub`（Auth Hub，8002）、`gateway`（nginx，`127.0.0.1:18080`，`/hub/` 转 hub，`/chatlog/mcp` 转另一个 compose 项目的 chatlog-mcp，其余转 business，包括 v1.17.0 起业务自己的 `/mcp`；v1.24.0 起 `/feed/` 要单独一段 `access_log off`，链接里带个人密钥，写法见仓库 `deploy/nginx.conf`）。容器只读、非 root（`1027:100`）
   - Hub 单独发布：镜像 `pm-assist:hub-d354eea`，代码由 `./app` 只读挂载（business 只用其中的 `.env`），状态在 `hub/`。2026-12-22 起 `app/` 里的 `auth_hub.py`、`config.py`、`hub_main.py`、`hub_oauth.py`、`hub_tokens.py` 是 v1.26.0（7c18013）的，由 `releases/auth-simplify-7c18013/hubstep.py hub-switch` 换上（`hub-rollback` 按备份换回）；`hub_config.json` 有四个应用：chatlogger（`tokens: "hub"`）、wikilogger、minute-archivist（legacy）、pm-web（PM 助理网页，`tokens: "none"`，密钥与业务 `.env` 的 `HUB_CLIENT_SECRET` 一致）。部署与回退见 `HUB_API.md`「线上部署」
-  - chatlog-mcp（chatlogger 归档的只读 MCP 服务）：目录 `/volume2/docker/chatlog-mcp`，代码和说明在 chatlogger 仓库 `AGENTS.md`；它接在 `pm-assist-local` 网络上，删这个网络前要先停它。2026-12-22 起镜像 `chatlog-mcp:dbeba0c`，认 PM 助理的个人密钥（用途「聊天记录只读」），经 `http://business:8000/api/keys/check` 核对；服务密钥在 `key_check.env`（0600），与业务 `.env` 的 `KEY_CHECK_CLIENTS` 里 `chatlog-mcp:` 后面那段一致，改一处要两处一起改、两边都重建
+  - chatlog-mcp（chatlogger 归档的只读 MCP 服务）：目录 `/volume2/docker/chatlog-mcp`，代码和说明在 chatlogger 仓库 `AGENTS.md`；它接在 `pm-assist-local` 网络上，删这个网络前要先停它。2026-12-22 起镜像 `chatlog-mcp:dbeba0c`，认 PM 助理的个人密钥（用途「聊天记录只读」），经 `http://business:8000/api/keys/check` 核对；v1.27.0 起另每分钟经 `http://business:8000/api/chatlog/sync` 同步群的项目登记（compose 里的 `CHATLOG_PROJECTS_URL`，同一把服务密钥），群随项目开放的规则见「数据库结构」的 chatlog_groups / chatlog_links；服务密钥在 `key_check.env`（0600），与业务 `.env` 的 `KEY_CHECK_CLIENTS` 里 `chatlog-mcp:` 后面那段一致，改一处要两处一起改、两边都重建
   - `app/.env`：业务和 Hub 共用的环境变量，只读挂载为 `/app/.env`。含 FEISHU_*、OPENROUTER_API_KEY、ADMIN_OPEN_IDS、NOTIFY_OPEN_IDS、`INGEST_KEYS`、`INTAKE_STORE_DIR=/state/intake`、SESSION_SECRET、`HUB_URL`/`HUB_CLIENT_SECRET`（网页经 Hub 登录，v1.26.0 起取代 ADMIN_REDIRECT_URI）、`KEY_CHECK_CLIENTS`（给 chatlog-mcp 核对个人密钥）等
   - `business/`：业务的 `/state`（工作目录），含 `pm_assist.db`、每日备份 `backups/`、收件原件 `intake/`
   - `releases/<名称>-<提交>/`：每次发布的目录，含 `Dockerfile`、`app/`（相对上一镜像变化的文件）、`tests/`、`ship.py`、`live.py`、`check.log`、`switch.log`
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.26.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.27.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -113,7 +113,8 @@ pm-assist/
 ├── access.py         # 启用用户与项目权限、资料可见范围
 ├── feeds.py          # 只读订阅：日程订阅（/feed/calendar.ics）和只读看板（/feed/board），个人密钥可放链接，数据经 feed.calendar / feed.board 操作
 ├── user_keys.py      # 个人密钥：用途登记表、只存哈希、认证与使用记录、key.* 操作、/key 命令、INGEST_KEYS 导入（docs/架构/个人密钥.md）
-├── key_check.py      # 给别的服务核对个人密钥：POST /api/keys/check（KEY_CHECK_CLIENTS 认服务，SERVICES 登记能核对的用途，如 chatlog-mcp 的 chatlog.read）
+├── key_check.py      # 给别的服务核对个人密钥：POST /api/keys/check（KEY_CHECK_CLIENTS 认服务，SERVICES 登记能核对的用途，如 chatlog-mcp 的 chatlog.read；ENDPOINTS 登记哪个服务能调哪个接口，服务认证只在 require_service）
+├── chatlog_links.py  # 飞书群归入项目（v1.27.0）：chatlog-mcp 每分钟 POST /api/chatlog/sync 上报群目录，答随项目开放的群；登记、移出、单独关闭（chatlog.* 操作，model=False，只给后台）；项目设置「对 AI 开放聊天记录」
 ├── intake.py         # 统一收件、处理器注册、原件托管、回执与 check CLI
 ├── intake_handlers.py # 服务与 CLI 共用的内置处理器导入入口
 ├── routing.py        # 规则与模型分拣（名称、参会人、模型）、卡片归属动作、给模型和待分拣卡的参会人线索
@@ -357,6 +358,8 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **project_settings**（冷启动 P5a）：`project / key / value`，`settings.define(per_project=True)` 的项目覆盖值；修改记录写 `setting_changes`（新增 `project` 列，全局为空串）。读取 `X.get(project=)`：项目值 → 全局值 → 默认值。
 
 **chat_bindings**：`chat_id(PRIMARY KEY) / project / created_at`，群聊 ID 与项目的绑定映射（`/admin project bind` 命令写入）。
+
+**chatlog_groups / chatlog_links**（v1.27.0，迁移 `chatlog_links`，见 `chatlog_links.py`）：和上面机器人所在群的绑定无关，是 chatlogger 归档的飞书群。`chatlog_groups`：`channel / chat_id`（主键）`/ name / status / owners`（在 chatlogger 里配置了这个群的人的飞书 open_id，JSON）`/ last_ts / message_count / local`（chatlog-mcp 服务器上的本地开关，只显示）`/ present / reported_at`（UTC）`/ ai_off / ai_off_by / ai_off_at`（群级单独关闭，上报不动它）。`chatlog_links`：`channel / chat_id / project / created_by / created_at`，主键三列，一个群可以属于几个项目。随项目开放 = 群没单独关闭，且登记到的项目里有启用的、打开了「对 AI 开放聊天记录」（`chatlog_ai_open`）的；chatlog-mcp 再叠加本地开关（本地开永远开、本地关永远关）。
 
 **user_chat_ids**：`open_id / chat_id`（联合唯一）`/ chat_type`（p2p | group，旧行为空，下次收到消息时补上），用户与会话的多对多关系；`db.private_chat(open_id)` 取此人的私聊。每次收到消息自动写入，供 Web 管理后台统计每用户的会话数和消息数。
 
@@ -870,6 +873,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - 保持单个 uvicorn 进程，同一用户的现取令牌、后台续期、授权交付和旧客户端刷新共用续期锁。同步处理函数要取请求时直接声明 `request: Request` 参数，不要放进全局变量（并发时会读到别人的 Cookie，审查 v1.26.0 时拦下过一次）。
 - 管理员取令牌的后台接口（`HUB_ADMIN_API_KEY`）和 `tools/` 里的两个取令牌脚本 v1.26.0 已删除。
 - 测试：`python -m unittest discover -s tests -p 'test_*.py'`。
+- 回调地址不按主机白名单限制（v1.27.0）：自己注册的客户端回调可以是任意 https 或本机地址，描述链接接入的客户端可以来自任何公网 https 网站（取描述前确认解析出的地址都是公网地址）；把关靠同意页（写明客户端来源、发送地址，非预先登记的另有提醒）和本人点「同意」。`oauth.redirect_hosts`、`trusted_client_hosts` 已不起作用。连接 AI 客户端只认飞书，登录名口令不并入 Hub（2026-12-22 定）。
 - OAuth 2.1 授权服务器（MCP 客户端登录）：claude.ai、Claude Code 等用飞书账号登录，拿 JWT 访问 chatlog-mcp、PM 助理自己的 MCP（`/mcp`，v1.17.0）等资源。模块分工、端点、安全要点、钥匙轮换和部署事项见 `HUB_API.md`「OAuth 2.1 授权服务器」。在 `hub_config.json` 的 `oauth` 段开启，没有这一段时端点都是 404。
 
 ## 待开发

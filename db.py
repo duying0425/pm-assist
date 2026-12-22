@@ -876,13 +876,57 @@ def _down_user_keys(conn):
     conn.execute("DROP TABLE IF EXISTS user_keys")
 
 
+def _up_chatlog_links(conn):
+    """飞书群归入项目（chatlog_links.py，给 chatlog-mcp 按项目过滤聊天记录）。
+
+    chatlog_groups：chatlog-mcp 每分钟上报的群目录（channel+chat_id 为主键）。owners 是在 chatlogger 里
+    配置了这个群的人的飞书 open_id（JSON 数组）；local 只显示 chatlog-mcp 服务器上的白名单开关
+    （on/off/空），不参与「随项目开放」的计算；ai_off 是本服务管理的群级单独关闭，上报时不动它。
+    present 标记最近一次上报里有没有这个群，消失的群（false）先留着，等解除登记后再清。
+    chatlog_links：群 ↔ 项目的登记，一个群可以属于多个项目。建表前先看有没有，撤回后再执行不会出错。"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chatlog_groups (
+            channel        TEXT NOT NULL,
+            chat_id        TEXT NOT NULL,
+            name           TEXT NOT NULL DEFAULT '',
+            status         TEXT NOT NULL DEFAULT 'normal',
+            owners         TEXT NOT NULL DEFAULT '[]',
+            last_ts        INTEGER,
+            message_count  INTEGER NOT NULL DEFAULT 0,
+            local          TEXT NOT NULL DEFAULT '',
+            present        INTEGER NOT NULL DEFAULT 1,
+            reported_at    TEXT NOT NULL DEFAULT '',
+            ai_off         INTEGER NOT NULL DEFAULT 0,
+            ai_off_by      TEXT NOT NULL DEFAULT '',
+            ai_off_at      TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (channel, chat_id)
+        )""")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chatlog_links (
+            channel    TEXT NOT NULL,
+            chat_id    TEXT NOT NULL,
+            project    TEXT NOT NULL,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (channel, chat_id, project)
+        )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chatlog_links_project ON chatlog_links(project)")
+
+
+def _down_chatlog_links(conn):
+    """撤回：删两张表。群目录下次上报会重建（报告过什么留什么），登记的群 ↔ 项目关系要重新登记。"""
+    conn.execute("DROP TABLE IF EXISTS chatlog_links")
+    conn.execute("DROP TABLE IF EXISTS chatlog_groups")
+
+
 MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
               ("chat_sessions", _up_chat_sessions, _down_chat_sessions),
               ("project_background", _up_project_background, _down_project_background),
               ("outbox", _up_outbox, _down_outbox),
               ("user_identities", _up_user_identities, _down_user_identities),
               ("meeting_intake", _up_meeting_intake, _down_meeting_intake),
-              ("user_keys", _up_user_keys, _down_user_keys))
+              ("user_keys", _up_user_keys, _down_user_keys),
+              ("chatlog_links", _up_chatlog_links, _down_chatlog_links))
 
 
 def _migration_table(conn):
@@ -2863,6 +2907,93 @@ def update_project(project_id: int, **kwargs):
             f"UPDATE projects SET {sets}, updated_at=datetime('now','localtime') WHERE id=?",
             (*vals, project_id),
         )
+
+
+# ── 飞书群归入项目（chatlog_links.py，迁移 chatlog_links）────────────────
+
+def report_chatlog_groups(threads: list[dict], *, conn=None) -> None:
+    """chatlog-mcp 的整批上报，一个写事务：逐行 upsert 上报的列（不动 ai_off 三列），这次没出现的
+    行置 present=0，全部行记同一 reported_at。threads 的字段已由 chatlog_links.report 校验过。"""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        conn.execute("UPDATE chatlog_groups SET present=0")
+        for item in threads:
+            conn.execute(
+                "INSERT INTO chatlog_groups(channel, chat_id, name, status, owners, last_ts, message_count,"
+                " local, present, reported_at)"
+                " VALUES(?,?,?,?,?,?,?,?,1,?)"
+                " ON CONFLICT(channel, chat_id) DO UPDATE SET name=excluded.name, status=excluded.status,"
+                " owners=excluded.owners, last_ts=excluded.last_ts, message_count=excluded.message_count,"
+                " local=excluded.local, present=1, reported_at=excluded.reported_at",
+                (item["channel"], item["chat_id"], item["name"], item["status"],
+                 _json.dumps(item["owners"], ensure_ascii=False), item["last_ts"], item["message_count"],
+                 item["local"], stamp))
+
+
+def list_chatlog_groups(*, conn=None) -> list[dict]:
+    """全部群目录，按最后消息时间倒序（没有的排后面）。"""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM chatlog_groups"
+            " ORDER BY CASE WHEN last_ts IS NULL THEN 1 ELSE 0 END, last_ts DESC, channel, chat_id").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_chatlog_group(channel: str, chat_id: str, *, conn=None) -> dict | None:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM chatlog_groups WHERE channel=? AND chat_id=?",
+                           (channel, chat_id)).fetchone()
+    return dict(row) if row else None
+
+
+def chatlog_reported_at(*, conn=None) -> str:
+    """最近一次上报的时间；没上报过为空串。"""
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT MAX(reported_at) AS at FROM chatlog_groups").fetchone()
+    return (row["at"] or "") if row else ""
+
+
+def add_chatlog_link(channel: str, chat_id: str, project: str, created_by: str = "", *, conn=None) -> None:
+    """登记群到项目；已登记时什么都不改（不换登记人和时间）。"""
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO chatlog_links(channel, chat_id, project, created_by, created_at)"
+            " VALUES(?,?,?,?,datetime('now'))",
+            (channel, chat_id, project, created_by))
+
+
+def remove_chatlog_link(channel: str, chat_id: str, project: str, *, conn=None) -> bool:
+    """解除一条登记；没登记过返回 False。"""
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        cur = conn.execute("DELETE FROM chatlog_links WHERE channel=? AND chat_id=? AND project=?",
+                            (channel, chat_id, project))
+    return bool(cur.rowcount)
+
+
+def list_chatlog_links(project: str | None = None, *, conn=None) -> list[dict]:
+    """群 ↔ 项目的登记；project 只列该项目的。"""
+    where, params = ("WHERE project=?", [project]) if project else ("", [])
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        rows = conn.execute(f"SELECT * FROM chatlog_links {where} ORDER BY project, channel, chat_id",
+                            params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def chatlog_link_exists(channel: str, chat_id: str, project: str, *, conn=None) -> bool:
+    with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
+        row = conn.execute("SELECT 1 FROM chatlog_links WHERE channel=? AND chat_id=? AND project=?",
+                           (channel, chat_id, project)).fetchone()
+    return row is not None
+
+
+def set_chatlog_ai_off(channel: str, chat_id: str, off: bool, by: str = "", *, conn=None) -> bool:
+    """群级「单独关闭对 AI 开放」；群不在目录里时返回 False。恢复（off=False）清空关闭人和时间。"""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        cur = conn.execute(
+            "UPDATE chatlog_groups SET ai_off=?, ai_off_by=?, ai_off_at=? WHERE channel=? AND chat_id=?",
+            (1 if off else 0, by if off else "", stamp if off else "", channel, chat_id))
+    return bool(cur.rowcount)
 
 
 # ── 会议索引 CRUD ─────────────────────────────────────────
