@@ -45,7 +45,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 校验放在边界只做一次；严格的版本校验留给写回审批。
 - 单循环优先，子代理和独立复核要有触发条件。
 - 质量靠回归问题集用真实模型回放，现场问题先改工具描述和返回结构，不要直接加分支。
-- 必须守住：项目权限、路径安全、敏感排除、只读挂载（写入另走 `/workspace-write` 可写挂载，只有 `workspace_write.py` 用）、写入走审批（MCP 改文件的 `direct` 方式是例外，是否允许待定）、资料不是指令。
+- 必须守住：项目权限、路径安全、敏感排除、只读挂载（写入另走 `/workspace-write` 可写挂载，只有 `workspace_write.py` 用）、写入走审批（MCP 改文件也一样，用 `confirm`，2026-12-25 定；`direct` 不启用）、资料不是指令。
 - 边界挂在工具运行时上（`agent.PRE_HOOKS` / `POST_HOOKS`、`offer`、`resolve_project`、`workspace.check_relative`），handler 只做业务；加工具只加一个 `@tool` handler。
 - 写入类工具只生成提案（`mode="ask"`，确认卡片后才执行）；绑定、解绑、模型开关不注册给模型。
 - 形状固定的流程（洗盘、早报、状态汇报、对照汇总、写回审批）留在代码编排里，开放式问答才进统一循环。

@@ -20,7 +20,7 @@
    - /volume2/homes/duyingfang/work/719:/workspace-write/volume2/homes/duyingfang/work/719:rw
    ```
    原来的只读挂载不动。先备份 `compose.yaml`，再重建 business。以后发版的 `ship.py` 若逐条核对 volumes，要把这一行加进预期。
-3. 管理员在飞书私聊发 `/workspace write 719 confirm`（或 `direct`）；回复里没有「现在还写不了」就是挂载正确。
+3. 管理员在飞书私聊发 `/workspace write 719 confirm`（2026-12-25 定：要审批，不用 `direct`）；回复里没有「现在还写不了」就是挂载正确。
 4. 用一份测试文件走一遍：新建、修改、撤回、移到回收目录、恢复；在 File Station 里核对内容、所有者和权限。
 5. claude.ai 等客户端重新打开对话，工具清单里才会出现新工具；授权要带 `pm.write`。
 
