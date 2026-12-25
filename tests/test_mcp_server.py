@@ -5,6 +5,7 @@
 """
 import json
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -27,6 +28,8 @@ import mcp_server  # noqa: E402
 import config  # noqa: E402
 import ops  # noqa: E402
 import user_keys  # noqa: E402
+import workspace  # noqa: E402
+import workspace_write  # noqa: E402
 
 ISSUER = "https://hub.test/hub"
 
@@ -143,6 +146,31 @@ class McpTests(unittest.TestCase):
         with db.get_conn() as conn:
             row = conn.execute("SELECT op, via, actor FROM op_log ORDER BY id DESC LIMIT 1").fetchone()
         self.assertEqual(("todo.update", "mcp", "pm"), tuple(row))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "写入只在 Linux 上可用")
+    def test_workspace_files_read_and_write(self):
+        support.write(self, "方案.md", "用 NFS 共享\n")
+        support.bind(self)
+        read, full = self.hub.token(self.url, scope="pm.read"), self.hub.token(self.url)
+        writes = {"file_write", "file_edit", "file_delete", "file_restore"}
+        self.assertLessEqual({"file_list", "file_find", "file_search", "file_read", "file_history"}, set(self.tools(read)))
+        self.assertFalse(writes & set(self.tools(full)))              # 项目没打开写入：不列出
+        self.enterContext(patch.object(workspace_write, "WRITE_ROOT", self.tmp))
+        self.enterContext(patch.object(workspace, "mounts", lambda: iter([(str(self.root), ["rw"])])))
+        workspace.command("admin", "/workspace write 719 direct")
+        self.assertFalse(writes & set(self.tools(read)))              # 只读授权看不到写工具
+        self.assertLessEqual(writes, set(self.tools(full)))
+        self.assertFalse({"file_approve", "file_reject"} & set(self.tools(full)))
+        page = self.call(full, "file_read", {"path": "方案.md"}).structured_content
+        done = self.call(full, "file_edit", {"path": "方案.md", "version": page["version"],
+                                             "edits": [{"before": "NFS", "after": "SMB"}]})
+        self.assertFalse(done.is_error, done.content[0].text)
+        self.assertEqual("用 SMB 共享\n", (self.root / "方案.md").read_text(encoding="utf-8"))
+        long = "一行正文\n" * 60000                                    # 约 0.8 MB，远超其他参数的 4000 字上限
+        done = self.call(full, "file_write", {"path": "长文.md", "content": long})
+        self.assertFalse(done.is_error, done.content[0].text)
+        self.assertEqual(long, (self.root / "长文.md").read_text(encoding="utf-8"))
+        self.assertTrue(self.call(read, "file_write", {"path": "x.md", "content": "x"}).is_error)
 
     def test_member_sees_member_view(self):
         names = self.tools(self.hub.token(self.url, sub="member"))

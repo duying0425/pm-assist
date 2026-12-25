@@ -192,6 +192,7 @@ def _register_modules() -> None:
     import adoption
     import bootstrap
     import candidates
+    import file_changes
     import handover
     import onboarding
     import routing
@@ -201,6 +202,7 @@ def _register_modules() -> None:
     register("intake_move", lambda value, actor, message_id, form: routing.handle_move(value, actor), web=True)
     register("candidate_", lambda value, actor, message_id, form: candidates.handle_card(value, actor), web=True)
     register("absorb_", lambda value, actor, message_id, form: absorb.handle_card(value, actor, message_id), web=True)
+    register("file_change_", lambda value, actor, message_id, form: file_changes.handle_card(value, actor), web=True)
     register("onboarding_", lambda value, actor, message_id, form: onboarding.handle_card(value, form, actor))
     register("bootstrap_", lambda value, actor, message_id, form: bootstrap.handle_card(value, form, actor))
     register("adopt_", lambda value, actor, message_id, form: adoption.handle_card(value, form, actor))

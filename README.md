@@ -185,7 +185,7 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
 ### NAS 项目工作区
 
-业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取管理员可以绑定的 NAS 根目录（格式见[配置样例](deploy/workspace-roots.example.json)，旧版每个根目录下的 Markdown 清单会被忽略），并把这些目录按 NAS 上的原路径只读挂载到容器中。
+业务容器从 `/etc/pm-assist-workspaces/roots.json` 读取管理员可以绑定的 NAS 根目录（格式见[配置样例](deploy/workspace-roots.example.json)，旧版每个根目录下的 Markdown 清单会被忽略），并把这些目录按 NAS 上的原路径只读挂载到容器中。要让外部 AI 经 MCP 改某个项目的文件，另把该项目目录可写挂载到 `/workspace-write/<NAS 原路径>`，再由管理员发 `/workspace write <项目名> confirm|direct` 打开（默认关闭），规则见[操作层](docs/架构/操作层.md)第 9 节。
 
 每个项目只有一条生效配置，保存在数据库 `project_workspaces`：绑定目录、是否允许模型读取项目文件名和正文、敏感排除规则。管理员在飞书私聊用 `/workspace bind <项目名> <NAS绝对路径>` 绑定（Web 后台「配置 → 项目工作区」也可浏览选择），用 `/workspace model <项目名> on|off` 开关模型读取，用 `/workspace exclude <项目名> add|remove <模式>` 维护排除规则；`personal`、`私人`、`个人`、`私人录音`、`个人聊天` 目录默认排除。v1.7 的 `name-search.json` 在首次启动时迁移一次（`selected_summary` → 允许模型读取）。
 

@@ -447,6 +447,7 @@ PM 助理可以接到 claude.ai、Claude Code、Codex 这类支持 MCP 的 AI �
 - claude.ai 在 v1.27.0 之前接上的连接器只申请了「查询」，看不到修改类工具；删掉连接器重新添加，同意页上就会有「修改」。
 - 同意页上能看到申请了哪些权限：只给「查询」就只能查；给了「修改」，改动会以你的名义记录，和你在飞书里改一样。
 - 登录一小时后自动续期；三十天不用要重新登录。
+- 也能看项目文件（v1.28.0）：让它列目录、按文件名或日期找、搜正文、读 md、txt、csv 这类文本文件，范围和飞书私聊里一样。管理员给项目打开写入后，还能新建、修改文件，把文件移到回收目录。设为「逐次确认」时，每次改动会先发一张带差异的卡给你，点「同意写入」才生效；改错了可以撤回。
 - 客户端不支持飞书登录（只能填一个固定的请求头）时，改用个人密钥（v1.24.0）：网页端右上角「个人密钥」生成一把，用途勾「MCP 只读」或「MCP 读写」，然后在客户端里把地址填 `https://pm.tmhcorps.cn/mcp`，请求头填 `Authorization: Bearer <密钥>`。例如 Claude Code：`claude mcp add --transport http pm https://pm.tmhcorps.cn/mcp --header "Authorization: Bearer <密钥>"`。能看到的、能改的和飞书登录一样；只读的密钥看不到修改类工具。一个客户端一把，不用了就吊销。
 - 聊天记录（chatlogger 归档里已对 AI 开放的群）也用同一种密钥（v1.26.0）：生成时勾「聊天记录只读」，客户端地址填 `https://pm.tmhcorps.cn/chatlog/mcp`，请求头同上。只能查你在 chatlogger 里能看的群。
 - 群聊按项目开放（v1.27.0）：PM 在后台「项目」页的「群聊（chatlogger）」一节点「＋ 登记群」，从自己在 chatlogger 里配置过的群里选，登记到这个项目；再在同页「本项目设置」里打开「对 AI 开放聊天记录」，这些群就对 AI 开放了。某个群不想给 AI 看，点「单独关闭」（对所有项目生效）；「移出本项目」只去掉这一个项目的登记。开放后，能查到的仍只是在 chatlogger 里配置了这个群的人。在 AI 工具里可以说「只看本田项目的群」，查询就只在登记到本田的群里找。
@@ -564,6 +565,8 @@ PM 助理可以接到 claude.ai、Claude Code、Codex 这类支持 MCP 的 AI �
 | 管理员：设置资料作者 | `/absorb owner 719 姓名`（`-` 恢复默认） |
 | 让助手读新资料、提出台账更新（私聊） | 每天的确认卡点「开始吸收」；或 `/absorb run 719 [目录或文件]` |
 | 查看项目工作区配置 | `/workspace status 719` |
+| 看外部 AI 改过哪些项目文件；带编号可同意、拒绝或撤回 | `/workspace changes 719`、`/workspace changes 719 W12` |
+| 管理员：外部 AI 能不能改项目文件（关闭 / 逐次确认 / 直接写入） | `/workspace write 719 off\|confirm\|direct` |
 | 管理员：开关模型读取 / 维护排除目录 | `/workspace model 719 on\|off`、`/workspace exclude 719 add\|remove 模式` |
 | 管理员：查看最近的工具调用轨迹 | `/admin trace [轮数]` |
 | 管理员维护人员别名 | `/admin org alias 姓名 [别名1,别名2]` |

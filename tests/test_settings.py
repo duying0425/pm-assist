@@ -32,7 +32,7 @@ EXPECTED = {
     "candidate_push_gap_hours", "candidate_quiet_hours", "candidate_ttl_days", "candidate_chat_direct",
     "intake_receipt", "meeting_suggest", "people_honorifics", "routing_people_mode", "routing_people_min_score",
     "routing_people_margin", "routing_people_min_people", "routing_people_lookback_days",
-    "workspace_model_read_default", "source_scan_seconds", "source_scan_entries",
+    "workspace_model_read_default", "file_change_keep_days", "source_scan_seconds", "source_scan_entries",
     "absorb_mode", "absorb_settle_hours", "absorb_batch_chars", "absorb_daily_calls", "absorb_daily_chars",
     "absorb_memory_chars", "absorb_max_tokens", "absorb_timeout", "absorb_recent_days",
     "absorb_extract_include", "absorb_extract_exclude", "absorb_max_changes",

@@ -805,10 +805,11 @@ async function loadWorkspaces(){
     const row = tbody.insertRow();
     row.insertCell().textContent = project.name;
     row.insertCell().textContent = project.path ? project.path+' · '+project.status : project.status;
-    // 修改方式：飞书私聊 /workspace model 项目 on|off、/workspace exclude 项目 add|remove 模式
+    // 修改方式：飞书私聊 /workspace model 项目 on|off、/workspace exclude 项目 add|remove 模式、
+    // /workspace write 项目 off|confirm|direct
     row.insertCell().textContent = project.path
       ? (project.model_read ? '已开启' : '未开启') + ' · ' +
-        [...(data.default_excludes||[]), ...(project.excludes||[])].join('、')
+        [...(data.default_excludes||[]), ...(project.excludes||[])].join('、') + ' · 外部 AI 改文件：' + project.write_mode
       : '—';
     const input = document.createElement('input');
     input.type = 'text';

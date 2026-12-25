@@ -35,6 +35,7 @@ KINDS = {
     "intake": "资料分拣",
     "onboarding": "项目启动",
     "schedule": "定时任务",
+    "files": "项目文件改动",
     "service": "服务通知",
     "card_update": "卡片改写",            # notify.replace：改已发的卡片，不列在通知里
 }

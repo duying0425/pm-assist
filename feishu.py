@@ -70,6 +70,8 @@ def render(view: dict) -> dict:
             elements.append(_md(block["text"]))
         elif kind == "heading":
             elements.append(_md(f"**{block['text']}**"))
+        elif kind == "code":     # 内容里的 ``` 用零宽空格隔开，免得提前结束代码块
+            elements.append(_md("```diff\n" + block["text"].replace("```", "`\u200b`\u200b`").rstrip("\n") + "\n```"))
         elif kind == "divider":
             elements.append({"tag": "hr"})
         elif kind == "actions":

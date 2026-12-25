@@ -25,6 +25,7 @@
   .card .row { display:flex; gap:8px; align-items:center; padding:6px 0; border-bottom:1px dashed var(--line); }
   .card .row > div { flex:1; }
   .card hr { border:0; border-top:1px solid var(--line); margin:8px 0; }
+  .card pre.code { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; max-height:360px; overflow:auto; margin:8px 0; }
   .card .head { font-weight:600; margin-top:8px; }
   .tone-blue h4,.tone-wathet h4 { background:#e1eaff; } .tone-green h4,.tone-turquoise h4 { background:#d9f5d6; }
   .tone-yellow h4,.tone-orange h4 { background:#fff3d6; } .tone-red h4 { background:#fde2e2; }
@@ -126,6 +127,7 @@ function viewEl(v, into) {
   for (const blk of v.blocks) {
     if (blk.type === "text") { const d = document.createElement("div"); d.innerHTML = md(blk.text); body.appendChild(d); }
     else if (blk.type === "heading") { const d = document.createElement("div"); d.className = "head"; d.textContent = blk.text; body.appendChild(d); }
+    else if (blk.type === "code") { const p = document.createElement("pre"); p.className = "code"; p.textContent = blk.text; body.appendChild(p); }
     else if (blk.type === "divider") body.appendChild(document.createElement("hr"));
     else if (blk.type === "actions") { const d = document.createElement("div"); blk.actions.forEach(b => d.appendChild(button(b, card))); body.appendChild(d); }
     else if (blk.type === "item") {

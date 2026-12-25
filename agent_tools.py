@@ -48,16 +48,8 @@ def _ledger_pm(ctx: Ctx):
 def file_projects(ctx: Ctx) -> list[str]:
     """Projects whose bound directory the model may read for this user, in a private chat."""
     if "file_projects" not in ctx.cache:
-        names = []
-        if _staff(ctx) and ctx.chat_type == "p2p" and ctx.scope_project:
-            saved = workspace.bindings()
-            for name in access.projects_of(ctx.user):  # the current project first
-                project = db.get_project_by_name(name)
-                if project and project["active"]:
-                    binding = saved.get(project["id"])
-                    if binding and binding["path"] and binding["model_read"]:
-                        names.append(project["name"])
-        ctx.cache["file_projects"] = names
+        allowed = _staff(ctx) and ctx.chat_type == "p2p" and ctx.scope_project
+        ctx.cache["file_projects"] = workspace.file_projects(access.projects_of(ctx.user)) if allowed else []
     return ctx.cache["file_projects"]
 
 
@@ -155,6 +147,15 @@ def _scope(ctx: Ctx, args: dict):
     return project, scope
 
 
+def _file_op(name: str, args: dict, ctx: Ctx) -> tuple[str, dict]:
+    """文件工具都调操作层（ops_files.py），和 MCP 同一份实现；这里只决定用哪个项目。"""
+    principal = _principal(ctx)
+    project = resolve_project(ctx, args.get("project"), files=True, user=principal.user)
+    result = ops.call(name, {**args, "project": project}, principal)
+    ctx.projects_used.add(project)
+    return project, result
+
+
 def _trace(ctx: Ctx, line: str):
     if sum(len(x) for x in ctx.trace) < 1500:
         ctx.trace.append(line[:400])
@@ -179,8 +180,7 @@ def _day(value, field):
       {"path": {"type": "string", "description": "项目相对目录，根目录用 ."}, "project": _PROJECT},
       offer=_files, limit=16000)
 def list_directory(args, ctx):
-    project, scope = _scope(ctx, args)
-    result = workspace.list_entries(scope, args.get("path") or ".")
+    project, result = _file_op("file.list", args, ctx)
     ctx.hits.extend((project, i["path"].rstrip("/")) for i in result["items"])
     _trace(ctx, f"list_directory({result['path']}) → {result['total']} 项：" +
            _listed([i["path"] for i in result["items"]]))
@@ -202,10 +202,7 @@ def list_directory(args, ctx):
        "project": _PROJECT},
       offer=_files, limit=20000)
 def find_files(args, ctx):
-    project, scope = _scope(ctx, args)
-    result = workspace.find_entries(scope, args.get("query", ""), date_from=args.get("date_from"),
-                                    date_to=args.get("date_to"), kind=args.get("kind"), path=args.get("path") or ".",
-                                    sort=args.get("sort", "modified"), limit=max(1, min(100, args.get("limit", 30))))
+    project, result = _file_op("file.find", args, ctx)
     ctx.hits.extend((project, i["path"].rstrip("/")) for i in result["items"])
     label = " ".join(filter(None, [args.get("query", ""), args.get("date_from", ""), args.get("date_to", "")]))
     _trace(ctx, f"find_files({label}) → {result['total']} 项{'' if result['complete'] else '（扫描未完成）'}：" +
@@ -220,17 +217,14 @@ def find_files(args, ctx):
        "project": _PROJECT},
       required=("path",), offer=_files, limit=60000)
 def read_document(args, ctx):
-    project, scope = _scope(ctx, args)
-    path = workspace.check_relative(scope, args["path"].strip().rstrip("/"))
-    page = workspace.read_text(scope, path, max(0, args.get("offset", 0)))
+    project, page = _file_op("file.read", args, ctx)
+    path, offset, following, chars = page["path"], page["offset"], page["next_offset"], len(page["text"])
     seen = ctx.reads.get((project, path), {"chars": 0, "complete": False})
-    whole = page.offset == 0 and page.next_offset is None
-    ctx.reads[(project, path)] = {"chars": seen["chars"] + len(page.text), "identity": page.identity,
-                                  "complete": whole or seen["complete"]}
-    _trace(ctx, f"read_document({path}{f', offset={page.offset}' if page.offset else ''}) → "
-                f"{len(page.text)}/{page.total} 字" + ("" if page.next_offset is None else f"，next_offset={page.next_offset}"))
-    return {"project": project, "path": path, "offset": page.offset, "next_offset": page.next_offset,
-            "total_chars": page.total, "text": page.text}
+    ctx.reads[(project, path)] = {"chars": seen["chars"] + chars, "identity": page.pop("version"),
+                                  "complete": offset == 0 and following is None or seen["complete"]}
+    _trace(ctx, f"read_document({path}{f', offset={offset}' if offset else ''}) → "
+                f"{chars}/{page['total_chars']} 字" + ("" if following is None else f"，next_offset={following}"))
+    return page
 
 
 @tool("search_text",
@@ -245,10 +239,7 @@ def read_document(args, ctx):
       required=("pattern",), offer=_files, limit=20000, cost="high",
       avoid=_RECORD_ONLY + "按路径或日期就能找到文件时先用 find_files。")
 def search_text(args, ctx):
-    project, scope = _scope(ctx, args)
-    result = workspace.grep(scope, args["pattern"], path=args.get("path") or ".", regex=args.get("regex", False),
-                            date_from=args.get("date_from"), date_to=args.get("date_to"), kind=args.get("kind"),
-                            limit=max(1, min(100, args.get("limit", 40))))
+    project, result = _file_op("file.search", args, ctx)
     paths = list(dict.fromkeys(h["path"] for h in result["hits"]))
     ctx.hits.extend((project, p) for p in paths)
     _trace(ctx, f"search_text({args['pattern']}) → {len(result['hits'])} 行，{result['files_with_hits']} 份：" +
@@ -287,7 +278,7 @@ def preview_edit(args, ctx):
     page = workspace.read_text(scope, path, 0, workspace.TEXT_BYTES)
     diff = agent_work.edit_preview(path, page.text, args["before"], args["after"])
     ctx.previews.append(diff)
-    ctx.reads.setdefault((project, path), {"chars": page.total, "identity": page.identity, "complete": True})
+    ctx.reads.setdefault((project, path), {"chars": page.total, "identity": page.version, "complete": True})
     _trace(ctx, f"preview_edit({path})")
     return {"project": project, "path": path, "diff": diff, "note": "差异已附在答复末尾，原文件未改动。"}
 

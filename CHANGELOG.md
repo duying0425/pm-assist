@@ -1,5 +1,34 @@
 # pm-assist 变更历史
 
+## v1.28.0 — 外部 AI 经 MCP 读写项目文件（未上线）
+
+说明见 `docs/架构/操作层.md` 第 9 节。默认不开放写入；读取随本版上线即可用。
+
+- **读**：MCP 新增 `file_list`、`file_find`、`file_search`、`file_read`、`file_history`（`pm.read`）。对话里的 `list_directory`、`find_files`、`search_text`、`read_document` 改为调同一组操作，权限、排除规则和返回内容不变。
+- **写**：MCP 新增 `file_write`（新建或整份覆盖）、`file_edit`（改几处）、`file_delete`（移到回收目录）、`file_restore`（撤回），要 `pm.write`，且至少一个项目打开了写入才列出。带版本核对、备份、审计、撤回和中断恢复。
+- **开关**：`/workspace write 项目 off|confirm|direct`（管理员，默认 off）；`/workspace changes 项目 [W编号]` 查看和撤回。
+- **确认卡**：`confirm` 方式下改动带差异发给提出的人，点「同意写入」才写。AI 不能批准自己的改动。
+- `ops.call` 把 `WorkspaceError` 的原因代码和提示原样带出（原来一律变成 `invalid_argument`、丢掉提示）。卡片视图新增 `code` 块。
+- 数据库：新表 `file_changes`，`project_workspaces` 加 `write_mode` 列，都由 `init_db` 补上，不需要迁移；旧版本忽略它们，可以直接换回旧镜像。
+- 没有新增 Python 依赖。
+
+**上线步骤**
+
+1. 照常发布业务镜像（以不带迁移的 `releases/auth-simplify-7c18013/ship.py` 为模板，基线镜像改成线上的 `1.27.0-06696a6`）。这一步不改挂载，上线后 MCP 就能读，写入仍关闭。
+2. 要开放写入的项目，在 `compose.yaml` 的 business `volumes` 加一行可写挂载，只挂这个项目的目录。以 719 为例（目录以 `/workspace status 719` 显示的为准）：
+   ```yaml
+   - /volume2/homes/duyingfang/work/719:/workspace-write/volume2/homes/duyingfang/work/719:rw
+   ```
+   原来的只读挂载不动。先备份 `compose.yaml`，再重建 business。以后发版的 `ship.py` 若逐条核对 volumes，要把这一行加进预期。
+3. 管理员在飞书私聊发 `/workspace write 719 confirm`（或 `direct`）；回复里没有「现在还写不了」就是挂载正确。
+4. 用一份测试文件走一遍：新建、修改、撤回、移到回收目录、恢复；在 File Station 里核对内容、所有者和权限。
+5. claude.ai 等客户端重新打开对话，工具清单里才会出现新工具；授权要带 `pm.write`。
+
+**回退**
+
+- 只停写入：`/workspace write 719 off`，立即生效。彻底关掉就再从 `compose.yaml` 删掉可写挂载并重建 business。
+- 退回上一版：`compose.yaml` 的镜像改回 `1.27.0-06696a6`、删掉可写挂载，重建 business。不用撤回数据库。已经写进 NAS 的文件不会跟着变回去，要先用 `/workspace changes` 逐条撤回。
+
 ## Hub 补丁 — 自助注册一次最多 20 个回调，Gemini 能接入
 
 **上线记录（2026-12-22 21:14）**：提交 `fe85e72`，发布目录 `releases/gemini-dcr-fe85e72`（`hubfix.py`）。只换 Hub 的 `hub_oauth_clients.py` 并重启 Hub，业务（`1.27.0-06696a6`）、chatlog-mcp（`0996ed5`）和 `hub_config.json` 都没动，版本号不变。检查：Hub 129 项测试；Hub 库副本上按 Gemini 的注册请求原样注册成功、对两个 MCP 的授权都跳到飞书登录。上线后经网关：三个兄弟应用和 PM 网页的登录、claude.ai 预先登记的客户端对两个资源的授权、JWKS 和元数据都正常，21 个回调被拒并写明上限 20；公网 `/mcp`、`/chatlog/mcp` 401。备份 `backups/20261222T131418Z-pre-gemini-dcr-hub-*`，回退在发布目录执行 `python3 hubfix.py rollback`。

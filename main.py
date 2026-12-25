@@ -29,6 +29,7 @@ import chat
 import commands
 import db
 import feishu
+import file_changes
 import views
 import chatlog_links
 import handover
@@ -197,6 +198,10 @@ async def _backup_db():
         await asyncio.to_thread(notify.prune)
     except Exception:
         log.exception("outbox pruning error")
+    try:
+        await asyncio.to_thread(file_changes.prune)
+    except Exception:
+        log.exception("file change pruning error")
 
 
 async def _scan_sources():
@@ -284,6 +289,7 @@ async def lifespan(app: FastAPI):
     imported = user_keys.sync_config()
     if imported:
         log.info("INGEST_KEYS: %d key(s) imported as user keys", imported)
+    file_changes.recover()
     background.install()
     BOT_OPEN_ID = await feishu.get_bot_open_id(FEISHU_APP_ID, FEISHU_APP_SECRET)
     log.info("Bot open_id fetched: %s", BOT_OPEN_ID)
@@ -2568,13 +2574,13 @@ async def _cmd_handover(inv: commands.Invocation):
 @commands.command("workspace", level=commands.STAFF, summary="查看和检索项目工作区（私聊）",
                   help=workspace.command_help, p2p_only=True,
                   subcommands=("ls", "find", "read", "status", "fields", "todo", "task", "compare", "jobs",
-                               "result", "cancel", "bind", "unbind", "model", "exclude"))
+                               "result", "cancel", "bind", "unbind", "model", "write", "exclude", "changes"))
 async def _cmd_workspace(inv: commands.Invocation):
     try:
         reply = await asyncio.to_thread(workspace.command, inv.open_id, inv.text, inv.chat_id)
     except workspace.WorkspaceError as exc:
         reply = str(exc)
-    if reply.startswith((workspace.LOCAL_NAMES, workspace.LOCAL_EXCERPT)):
+    if isinstance(reply, str) and reply.startswith((workspace.LOCAL_NAMES, workspace.LOCAL_EXCERPT)):
         reply = feishu.build_file_list_card(reply)
     return reply
 

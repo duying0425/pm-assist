@@ -324,6 +324,17 @@ def init_db(conn=None):
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
             );
             CREATE INDEX IF NOT EXISTS idx_op_log_project ON op_log(project, created_at);
+            CREATE TABLE IF NOT EXISTS file_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, directory TEXT NOT NULL,
+                path TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL,
+                before_version TEXT NOT NULL DEFAULT '', after_version TEXT NOT NULL DEFAULT '',
+                before_data BLOB, after_data BLOB, diff TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+                restores INTEGER, requested_by TEXT NOT NULL DEFAULT '', via TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT '', decided_by TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                finished_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_file_changes_project ON file_changes(project, id);
             CREATE TABLE IF NOT EXISTS agent_continuations (
                 id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_type TEXT NOT NULL,
                 open_id TEXT NOT NULL, project TEXT, messages TEXT NOT NULL, context TEXT NOT NULL,
@@ -487,6 +498,9 @@ def init_db(conn=None):
             conn.execute("ALTER TABLE project_workspaces ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
         if "absorb_skips" not in workspace_columns:
             conn.execute("ALTER TABLE project_workspaces ADD COLUMN absorb_skips TEXT NOT NULL DEFAULT '[]'")
+        # v1.28.0: whether external AI clients may change the project's files (workspace.WRITE_MODES).
+        if "write_mode" not in workspace_columns:
+            conn.execute("ALTER TABLE project_workspaces ADD COLUMN write_mode TEXT NOT NULL DEFAULT 'off'")
         # v1.8.0: conversation history records which project data a reply used, and a short tool trace.
         conversation_columns = {r["name"] for r in conn.execute("PRAGMA table_info(conversations)")}
         for column, ddl in (("project", "TEXT NOT NULL DEFAULT ''"), ("uses_files", "INTEGER NOT NULL DEFAULT 0"),
@@ -4514,3 +4528,64 @@ def list_people_routings(*, conn=None) -> list[dict]:
         rows = conn.execute("SELECT id, project, status, visibility, routed_by, routing_history FROM meetings"
                             " WHERE routing_history LIKE '%\"people\"%' ORDER BY id").fetchall()
     return [{**dict(row), "routing_history": _json.loads(row["routing_history"] or "[]")} for row in rows]
+
+
+# ── 项目文件的改动（file_changes.py）────────────────────────────────────────────
+
+_FILE_CHANGE_COLUMNS = ("id, project, directory, path, action, status, before_version, after_version, diff, reason,"
+                        " restores, requested_by, via, mode, decided_by, error, created_at, finished_at,"
+                        " before_data IS NOT NULL AS has_backup")
+
+
+def set_workspace_write_mode(project_id: int, node: str, mode: str) -> None:
+    with _write_connection() as conn:
+        conn.execute("UPDATE project_workspaces SET write_mode=? WHERE project_id=? AND node=?",
+                     (mode, project_id, node))
+
+
+def add_file_change(**fields) -> int:
+    with _write_connection() as conn:
+        return conn.execute(f"INSERT INTO file_changes({','.join(fields)}) VALUES({','.join('?' * len(fields))})",
+                            tuple(fields.values())).lastrowid
+
+
+def get_file_change(change_id: int, *, data: bool = False) -> dict | None:
+    """data=True 时另带改前、改后的内容（压缩过的字节）。"""
+    columns = _FILE_CHANGE_COLUMNS + (", before_data, after_data" if data else "")
+    with closing(get_conn()) as conn:
+        row = conn.execute(f"SELECT {columns} FROM file_changes WHERE id=?", (change_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_file_changes(*, project: str | None = None, path: str = "", status: str = "", limit: int = 30) -> list[dict]:
+    clauses, params = ["1"], []
+    for column, value in (("project", project), ("path", path), ("status", status)):
+        if value:
+            clauses.append(f"{column}=?")
+            params.append(value)
+    with closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(
+            f"SELECT {_FILE_CHANGE_COLUMNS} FROM file_changes WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+            (*params, limit))]
+
+
+def move_file_change(change_id: int, before: str, after: str, *, decided_by: str = "", error: str = "") -> bool:
+    """状态从 before 改成 after；已不是 before 时什么都不做、返回 False（重复点击、两处同时处理）。
+
+    待写内容只在等确认和写入期间需要，结束后清掉；改前内容留作备份，到期由 prune_file_changes 清。"""
+    done = after != "applying"
+    with _write_connection() as conn:
+        return conn.execute(
+            "UPDATE file_changes SET status=?, error=?, decided_by=CASE WHEN ?='' THEN decided_by ELSE ? END"
+            + (", after_data=NULL, finished_at=datetime('now','localtime')" if done else "")
+            + " WHERE id=? AND status=?", (after, error, decided_by, decided_by, change_id, before)).rowcount > 0
+
+
+def prune_file_changes(pending_days: int, backup_days: int) -> None:
+    """过了期还没人确认的作废；备份内容过了保留期清掉，改动记录本身一直留着。"""
+    with _write_connection() as conn:
+        conn.execute("UPDATE file_changes SET status='expired', after_data=NULL, finished_at=datetime('now','localtime')"
+                     " WHERE status='pending' AND created_at < datetime('now','localtime',?)", (f"-{pending_days} days",))
+        conn.execute("UPDATE file_changes SET before_data=NULL WHERE before_data IS NOT NULL"
+                     " AND status NOT IN ('pending', 'applying')"
+                     " AND created_at < datetime('now','localtime',?)", (f"-{backup_days} days",))

@@ -4,13 +4,17 @@ One project has one effective configuration in `project_workspaces`: the bound N
 whether the model may receive file names and text (`model_read`) and the sensitive exclusion
 patterns (`excludes`). `roots.json` only lists the NAS roots an administrator may bind.
 Every read goes through `check_relative` (path safety, hidden/system names, exclusions) and
-`_open_checked` (no links, regular file, descriptor still points at the checked path).
+`open_checked` (no links, regular file, descriptor still points at the checked path).
+
+Reads only ever use the read-only mount. Changing files is a separate path (workspace_write.py, file_changes.py):
+it needs `write_mode` of the binding (off by default) and a second, writable mount of that project's directory.
 """
 import codecs
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from fnmatch import fnmatchcase
+import hashlib
 import heapq
 import io
 import json
@@ -57,7 +61,8 @@ _WORKSPACE_HELP = (
     "- `/workspace find 项目 关键词` 按文件名或目录名查找\n"
     "- `/workspace read 项目 [--page 页码] 相对路径` 分页读取文本文件\n"
     "- `/workspace fields 项目` 查看台账字段及含义\n"
-    "- `/workspace todo 项目 待办ID` 查看指定待办\n\n"
+    "- `/workspace todo 项目 待办ID` 查看指定待办\n"
+    "- `/workspace changes 项目 [W编号]` 查看外部 AI 改过的文件；带编号可确认、拒绝或撤回\n\n"
     "**后台文件任务（私聊）**\n\n"
     "- `/workspace task 项目 文件相对路径 | 问题` 后台处理一份文件\n"
     "- `/workspace compare 项目 文件一 | 文件二 | 问题` 后台对照两份文件，可在问题前加 `| 文件三`\n"
@@ -70,6 +75,7 @@ _WORKSPACE_ADMIN_HELP = (
     "- `/workspace bind 项目 NAS绝对路径` 绑定项目工作区\n"
     "- `/workspace unbind 项目` 解除工作区绑定并清除该项目的后台文件任务\n"
     "- `/workspace model 项目 on|off` 开关模型读取项目文件的权限\n"
+    "- `/workspace write 项目 off|confirm|direct` 外部 AI 能不能改项目文件：关闭、逐次确认、直接写入\n"
     "- `/workspace exclude 项目` 查看敏感排除规则\n"
     "- `/workspace exclude 项目 add|remove 模式` 添加或移除排除规则"
 )
@@ -89,6 +95,8 @@ _KINDS = {
     ".gif": "image", ".zip": "archive", ".7z": "archive", ".rar": "archive",
 }
 TEXT_KINDS = {"markdown", "text", "table"}
+# 外部 AI 改项目文件的方式，按项目由管理员设（/workspace write）；默认关闭
+WRITE_MODES = {"off": "不能改", "confirm": "逐次确认后写入", "direct": "直接写入"}
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0e-\x1f]")
 _DATE8 = re.compile(r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
 _DATE4 = re.compile(r"(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])")
@@ -110,6 +118,7 @@ class DocumentPage:
     identity: tuple
     total: int = 0
     offset: int = 0
+    version: str = ""        # content_version of the whole file; an edit must name the version it is based on
 
 
 @dataclass(frozen=True)
@@ -122,6 +131,7 @@ class Scope:
     updated_at: str
     owner: str = ""          # open_id of the materials' author (温故知新 2), "" = not set
     absorb_skips: tuple = ()  # patterns kept out of absorption; still readable in conversations
+    write_mode: str = "off"   # WRITE_MODES
 
 
 def safe_relative(value, *, directory=False):
@@ -167,14 +177,19 @@ def catalog():
         raise WorkspaceError("工作区目录配置无法读取或格式无效。") from exc
 
 
+def mounts():
+    """(mount point, mount options) of this process, in mount order."""
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        yield re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4]), fields[5].split(",")
+
+
 def mount_state(directory):
     root = NAS_FILESYSTEM / directory.lstrip("/")
     try:
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            fields = line.split()
-            mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+        for mount, options in mounts():
             if mount == str(root):
-                if "ro" not in fields[5].split(","):
+                if "ro" not in options:
                     return "挂载并非只读"
                 return "可读" if os.access(root, os.R_OK | os.X_OK) else "权限不足"
     except OSError:
@@ -206,6 +221,15 @@ def directory_state(directory, root):
     return "可读"
 
 
+def open_directory(path):
+    """Descriptor of a directory whose real location is exactly `path`; the caller closes it."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if os.readlink(f"/proc/self/fd/{fd}") != str(path):
+        os.close(fd)
+        raise WorkspaceError("目录位置已变化，请刷新。", code="outside_project")
+    return fd
+
+
 @contextmanager
 def directory_entries(path):
     fd = None
@@ -213,9 +237,7 @@ def directory_entries(path):
         if path.resolve(strict=True) != path:
             raise WorkspaceError("目录位置已变化或含有链接。", code="outside_project")
         if os.scandir in os.supports_fd:
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            if os.readlink(f"/proc/self/fd/{fd}") != str(path):
-                raise WorkspaceError("目录位置已变化，请刷新。", code="outside_project")
+            fd = open_directory(path)
         with os.scandir(fd if fd is not None else path) as entries:
             yield entries
     except (OSError, RuntimeError) as exc:
@@ -316,8 +338,21 @@ def bindings():
         result[row["project_id"]] = {
             "path": row["root_alias"] if row["root_alias"].startswith("/") else aliases.get(row["root_alias"]),
             "updated_at": row["updated_at"], "model_read": bool(row["model_read"]), "excludes": excludes,
-            "owner": row["owner"] or "", "absorb_skips": skips}
+            "owner": row["owner"] or "", "absorb_skips": skips,
+            "write_mode": row["write_mode"] if row["write_mode"] in WRITE_MODES else "off"}
     return result
+
+
+def file_projects(names, saved=None):
+    """Which of these projects have a bound directory the model may read, in the given order."""
+    saved = bindings() if saved is None else saved
+    found = []
+    for name in names:
+        project = db.get_project_by_name(name)
+        binding = saved.get(project["id"]) if project and project["active"] else None
+        if binding and binding["path"] and binding["model_read"]:
+            found.append(project["name"])
+    return found
 
 
 def is_excluded(relative, patterns=()):
@@ -391,7 +426,8 @@ def _binding_scope(project, *, for_model):
     if state != "可读":
         raise WorkspaceError(f"项目目录当前{state}。", code="unavailable", hint="NAS 挂载异常，稍后再试或联系管理员。")
     return Scope(project, directory, NAS_FILESYSTEM / directory[1:], binding["model_read"],
-                 tuple(binding["excludes"]), binding["updated_at"], binding["owner"], tuple(binding["absorb_skips"]))
+                 tuple(binding["excludes"]), binding["updated_at"], binding["owner"], tuple(binding["absorb_skips"]),
+                 binding["write_mode"])
 
 
 def overview(user):
@@ -413,6 +449,7 @@ def overview(user):
         projects.append({"id": project["id"], "name": project["name"], "path": directory, "status": state,
                          "updated_at": binding.get("updated_at", ""),
                          "model_read": binding.get("model_read", False),
+                         "write_mode": WRITE_MODES[binding.get("write_mode", "off")],
                          "excludes": binding.get("excludes", [])})
     return {"node": NODE, "projects": projects, "default_excludes": list(DEFAULT_EXCLUDES), "roots": [
         {"path": path, "status": mount_state(path)} for path in roots if user["role"] == "super_admin"
@@ -459,6 +496,22 @@ def set_model_read(user, project_name, enabled):
         conn.execute("UPDATE project_workspaces SET model_read=? WHERE project_id=? AND node=?",
                      (int(enabled), project["id"], NODE))
     return f"{project_name}：{'允许' if enabled else '不允许'}模型读取项目文件名和正文。"
+
+
+def set_write_mode(user, project_name, mode):
+    """外部 AI（MCP）改项目文件的方式。目录要另有可写挂载才真能写（workspace_write.writable_root）。"""
+    if mode not in WRITE_MODES:
+        raise WorkspaceError("请写 off（关闭）、confirm（逐次确认）或 direct（直接写入）。", code="invalid_argument")
+    project = _binding_row(user, project_name)
+    db.set_workspace_write_mode(project["id"], NODE, mode)
+    text = f"{project_name}：外部 AI 改项目文件 → {WRITE_MODES[mode]}。"
+    if mode != "off":
+        import workspace_write
+        try:
+            workspace_write.writable_root(bindings()[project["id"]]["path"])
+        except WorkspaceError as exc:
+            text += f"\n现在还写不了：{exc}"
+    return text
 
 
 def set_excludes(user, project_name, op, pattern):
@@ -540,7 +593,7 @@ def _text_encoding(sample):
 
 
 @contextmanager
-def _open_checked(root, relative):
+def open_checked(root, relative):
     """Check the actual open descriptor before reading any bytes on the NAS."""
     path = root / relative
     try:
@@ -571,6 +624,10 @@ def _identity(info):
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
 
 
+def read_descriptor(fd):
+    return _read_all(fd, TEXT_BYTES)
+
+
 def _read_all(fd, limit):
     chunks, total = [], 0
     while True:
@@ -583,30 +640,48 @@ def _read_all(fd, limit):
         chunks.append(chunk)
 
 
+def content_version(data):
+    """Names one exact content of a file; edits quote it so a changed file is never overwritten."""
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
 def _decode(data):
+    return decode_with_encoding(data)[0]
+
+
+def decode_with_encoding(data):
     encoding = _text_encoding(data[:8192])
     try:
         text = data.decode(encoding)
     except UnicodeError:
         if encoding != "utf-8":
             raise WorkspaceError("无法按文本解码该文件。", code="unsupported_format")
+        encoding = "gb18030"
         try:
-            text = data.decode("gb18030")
+            text = data.decode(encoding)
         except UnicodeError as exc:
             raise WorkspaceError("无法按文本解码该文件，请检查字符编码。", code="unsupported_format") from exc
-    if _CONTROL.search(text):
+    if has_control(text):
         raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。", code="unsupported_format",
                              hint="目前只能读取文本类文件（md、txt、csv 等）。")
-    return text
+    return text, encoding
 
 
-def read_text(scope, relative, offset=0, size=MODEL_CHARS):
-    relative = check_relative(scope, relative)
+def has_control(text):
+    return bool(_CONTROL.search(text))
+
+
+def check_text_kind(relative):
     kind = _kind(relative)
     if kind not in TEXT_KINDS and kind != "other":
         raise WorkspaceError(f"{relative} 是 {kind} 文件，当前无法提取这种格式的文本正文。", code="unsupported_format",
                              hint="目前只能读取文本类文件（md、txt、csv 等）；可找同名的 Markdown 纪要或逐字稿。")
-    with _open_checked(scope.root, relative) as (fd, info):
+
+
+def read_text(scope, relative, offset=0, size=MODEL_CHARS):
+    relative = check_relative(scope, relative)
+    check_text_kind(relative)
+    with open_checked(scope.root, relative) as (fd, info):
         try:
             data = _read_all(fd, TEXT_BYTES)
         except OSError as exc:
@@ -616,19 +691,20 @@ def read_text(scope, relative, offset=0, size=MODEL_CHARS):
         raise WorkspaceError(f"offset 超出正文范围（共 {len(text)} 字）。", code="invalid_argument",
                              hint="offset 使用上次返回的 next_offset。")
     end = offset + size
-    return DocumentPage(text[offset:end], end if end < len(text) else None, _identity(info), len(text), offset)
+    return DocumentPage(text[offset:end], end if end < len(text) else None, _identity(info), len(text), offset,
+                        content_version(data))
 
 
 def file_identity(scope, relative):
     relative = check_relative(scope, relative)
-    with _open_checked(scope.root, relative) as (_, info):
+    with open_checked(scope.root, relative) as (_, info):
         return _identity(info)
 
 
 def read_bytes(scope, relative):
     """Whole file through the same boundary as read_text, for fingerprinting (温故知新 2)."""
     relative = check_relative(scope, relative)
-    with _open_checked(scope.root, relative) as (fd, _):
+    with open_checked(scope.root, relative) as (fd, _):
         try:
             return _read_all(fd, TEXT_BYTES)
         except OSError as exc:
@@ -774,7 +850,7 @@ def _info(relative, entry, is_dir, today):
 def _peek(scope, relative):
     """Title and meeting header from the first bytes of a text file."""
     try:
-        with _open_checked(scope.root, relative) as (fd, _):
+        with open_checked(scope.root, relative) as (fd, _):
             sample = os.read(fd, 4096)
         text = sample.decode(_text_encoding(sample), errors="ignore").lstrip("﻿")
     except (WorkspaceError, OSError, LookupError):
@@ -939,7 +1015,7 @@ def grep(scope, pattern, *, path=".", regex=False, date_from=None, date_to=None,
             scan.stop("bytes")
             break
         try:
-            with _open_checked(scope.root, relative) as (fd, _):
+            with open_checked(scope.root, relative) as (fd, _):
                 text = _decode(_read_all(fd, GREP_FILE_BYTES))
         except (WorkspaceError, OSError):
             continue
@@ -1044,6 +1120,7 @@ def query(user, operation, project_name, argument="", *, chat_id=""):
             f"{project['name']} · NAS · {directory}（{state}）",
             "可按文件名、目录名和日期查找整个绑定目录，读取其中的文本文件",
             "模型读取：" + ("已开启（可接收文件名和正文）" if binding["model_read"] else "未开启（仅 /workspace 命令可查看）"),
+            "外部 AI 改文件：" + WRITE_MODES[binding["write_mode"]],
             "敏感排除：" + excludes,
             f"绑定更新时间 {binding['updated_at']} UTC · 本次检查 {now}"])
     scope = scope_for(user, project["name"])
@@ -1119,6 +1196,11 @@ def command(open_id, text, chat_id=""):
         return set_binding(user, project, None)
     if op == "model" and argument in ("on", "off"):
         return set_model_read(user, project, argument == "on")
+    if op == "write" and argument:
+        return set_write_mode(user, project, argument)
+    if op == "changes":
+        import file_changes
+        return file_changes.command(user, project, argument)
     if op == "exclude":
         sub, _, pattern = argument.partition(" ")
         if sub and sub not in ("add", "remove"):

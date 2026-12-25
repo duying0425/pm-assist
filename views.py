@@ -10,7 +10,7 @@
                 {"type": "text", "text": "点「入库」后才写进台账。"},
                 {"type": "actions", "actions": [...]}]}
 
-* ``text`` 是有限 Markdown（加粗、换行、列表），各渠道都能显示；``item`` 是一行内容加行尾按钮。
+* ``text`` 是有限 Markdown（加粗、换行、列表），各渠道都能显示；``code`` 原样显示（文件差异）；``item`` 是一行内容加行尾按钮。
 * 按钮的 ``value`` 就是点了以后交给业务模块的参数（飞书卡片回调、网页端动作接口共用），只放编号，
   状态每次从库里读出后重画。
 * 飞书画法在 ``feishu.render``；网页端直接拿 JSON 画；``plain`` 给通知摘要和不会画卡片的渠道。
@@ -39,6 +39,11 @@ def card(title: str, blocks, *, tone: str = "blue", share: bool = False) -> dict
 
 def text(markdown: str) -> dict | None:
     return {"type": "text", "text": markdown} if markdown else None
+
+
+def code(content: str) -> dict | None:
+    """原样显示的一段文字（文件差异这类），不当 Markdown 解析。"""
+    return {"type": "code", "text": content} if content else None
 
 
 def heading(title: str) -> dict:

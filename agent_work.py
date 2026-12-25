@@ -11,13 +11,13 @@ Each file job runs the same agent harness (`agent.run_task`) with read-only tool
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timedelta
-import difflib
 import json
 import logging
 import time
 from uuid import uuid4
 
 import db
+import file_changes
 import workspace
 
 log = logging.getLogger(__name__)
@@ -26,15 +26,9 @@ NOTIFY = None
 
 
 def edit_preview(path, text, before, after):
-    if not isinstance(before, str) or not before or not isinstance(after, str) or before == after:
-        raise workspace.WorkspaceError("请指定不同的原文和拟改文字。", code="invalid_argument")
-    if len(before) + len(after) > 6000 or text.count(before) != 1:
-        raise workspace.WorkspaceError("原文须在文件中唯一命中，且单次修改不超过 6000 字符。", code="invalid_argument",
-                                       hint="先 read_document 找到原句，before 取足够长的唯一片段。")
-    proposed = text.replace(before, after, 1)
-    lines = list(difflib.unified_diff(text.splitlines(keepends=True), proposed.splitlines(keepends=True),
-                                      fromfile=path, tofile=path, n=2))
-    preview = "".join(line if line.endswith("\n") else line + "\n" for line in lines)
+    if len(before) + len(after) > 6000:
+        raise workspace.WorkspaceError("单次修改不超过 6000 字符。", code="invalid_argument")
+    preview = file_changes.diff(path, text, file_changes.replace_once(text, before, after))
     if len(preview) > 12000:
         raise workspace.WorkspaceError("差异过长，请缩小目标段落。", code="invalid_argument")
     return preview
