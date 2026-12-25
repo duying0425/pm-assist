@@ -116,7 +116,8 @@ def _keep_attributes(name, fd, target):
     """换上的新文件沿用原文件的权限和扩展属性（群晖的 ACL 也在里面，能带多少带多少）。"""
     source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
-        os.fchmod(target, stat.S_IMODE(os.fstat(source).st_mode))
+        with suppress(OSError):
+            os.fchmod(target, stat.S_IMODE(os.fstat(source).st_mode) & 0o777)
         with suppress(OSError):
             for key in os.listxattr(source):
                 with suppress(OSError):
@@ -157,7 +158,8 @@ def put(root, relative, data, *, base, tag):
 def move(root, source, target, *, base):
     """把一个文件移到同一项目目录下的另一处；base 是原文件的 stat_version，目标已存在就拒绝。"""
     with _readable("移动失败"), _parent(root, source) as (from_fd, name):
-        if base and stat_version(_regular(name, from_fd)) != base:
+        info = _regular(name, from_fd)
+        if base and stat_version(info) != base:
             raise conflict("文件在这期间被改过")
         with _parent(root, target, create=True) as (to_fd, new_name):
             with suppress(FileNotFoundError):

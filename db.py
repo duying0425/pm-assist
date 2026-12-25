@@ -4569,16 +4569,20 @@ def list_file_changes(*, project: str | None = None, path: str = "", status: str
             (*params, limit))]
 
 
-def move_file_change(change_id: int, before: str, after: str, *, decided_by: str = "", error: str = "") -> bool:
+def move_file_change(change_id: int, before: str, after: str, *, decided_by: str = "", error: str = "",
+                     after_version: str = "") -> bool:
     """状态从 before 改成 after；已不是 before 时什么都不做、返回 False（重复点击、两处同时处理）。
 
     待写内容只在等确认和写入期间需要，结束后清掉；改前内容留作备份，到期由 prune_file_changes 清。"""
     done = after != "applying"
     with _write_connection() as conn:
         return conn.execute(
-            "UPDATE file_changes SET status=?, error=?, decided_by=CASE WHEN ?='' THEN decided_by ELSE ? END"
+            "UPDATE file_changes SET status=?, error=?,"
+            " decided_by=CASE WHEN ?='' THEN decided_by ELSE ? END,"
+            " after_version=CASE WHEN ?='' THEN after_version ELSE ? END"
             + (", after_data=NULL, finished_at=datetime('now','localtime')" if done else "")
-            + " WHERE id=? AND status=?", (after, error, decided_by, decided_by, change_id, before)).rowcount > 0
+            + " WHERE id=? AND status=?",
+            (after, error, decided_by, decided_by, after_version, after_version, change_id, before)).rowcount > 0
 
 
 def prune_file_changes(pending_days: int, backup_days: int) -> None:

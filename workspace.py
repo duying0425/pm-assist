@@ -475,7 +475,7 @@ def set_binding(user, project_name, directory):
         default = 1 if MODEL_READ_DEFAULT.get() else 0
         conn.execute("""
             INSERT INTO project_workspaces(project_id,node,root_alias,model_read) VALUES (?,?,?,?)
-            ON CONFLICT(project_id,node) DO UPDATE SET root_alias=excluded.root_alias,
+            ON CONFLICT(project_id,node) DO UPDATE SET root_alias=excluded.root_alias, write_mode='off',
             updated_at=CURRENT_TIMESTAMP WHERE root_alias<>excluded.root_alias
         """, (project["id"], NODE, directory, default))
     return f"已绑定 {project_name} → {directory}（NAS，只读）。"

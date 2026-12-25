@@ -35,7 +35,8 @@ KEEP_DAYS = settings.define(
 PENDING_DAYS = 7
 MAX_BYTES = 2 * 1024 * 1024
 DIFF_CHARS, DIFF_SHOWN = 200_000, 20_000     # 存多少、给外部 AI 看多少
-CARD_CHARS = 8000
+CARD_BYTES = 27000                           # 飞书单卡约 30 KB 上限（同 bootstrap_cards.py）
+TOAST_CHARS = 200
 
 ACTIONS = {"create": "新建", "write": "修改", "delete": "移到回收目录", "restore": "从回收目录恢复"}
 STATUSES = {"pending": "等确认", "applying": "写入中", "applied": "已写入", "rejected": "已拒绝",
@@ -223,8 +224,14 @@ def undo(user: dict, change: dict, *, reason: str = "", via: str = "") -> dict:
         workspace.check_relative(scope, path)
         if _exists(scope, path):
             raise WorkspaceError(f"{path} 现在又有同名文件，没有恢复。", code="conflict")
+        if not _exists(scope, _recycled(change["id"], path)):
+            raise WorkspaceError(f"{label} 在回收目录里的原件已经不在了，不能恢复。", code="not_found")
         return _submit(user, scope, path, "restore", reason=reason, via=via, restores=change["id"])
     if change["action"] == "restore":
+        path = workspace.check_relative(scope, path)
+        info = _file_info(scope, path)
+        if not change["after_version"] or workspace_write.stat_version(info) != change["after_version"]:
+            raise workspace_write.conflict("文件在恢复之后被改过")
         return delete(user, change["project"], path, reason=reason, via=via, restores=change["id"])
     if change["action"] == "create":
         return delete(user, change["project"], path, version=change["after_version"], reason=reason, via=via,
@@ -285,14 +292,14 @@ def _apply(change_id: int, user: dict) -> dict:
             return db.get_file_change(change_id)
         change = db.get_file_change(change_id, data=True)
         try:
-            warning = _perform(change, user)
+            warning, version = _perform(change, user)
         except WorkspaceError as exc:
             db.move_file_change(change_id, "applying", "failed", error=str(exc))
         except Exception as exc:
             log.exception("file change %s failed", change_id)
             _settle(change, f"写入时出错（{type(exc).__name__}）")
         else:
-            db.move_file_change(change_id, "applying", "applied", error=warning)
+            db.move_file_change(change_id, "applying", "applied", error=warning, after_version=version)
     return db.get_file_change(change_id)
 
 
@@ -300,8 +307,8 @@ def _recycled(change_id: int, path: str) -> str:
     return f"{workspace_write.RECYCLE}/{ref(change_id)}/{path}"
 
 
-def _perform(change: dict, user: dict) -> str:
-    """真正写入；返回要提醒的话（正常为空）。没写成就抛 WorkspaceError。"""
+def _perform(change: dict, user: dict) -> tuple[str, str]:
+    """真正写入；返回 (要提醒的话, 写后补充记录的 after_version)。没写成就抛 WorkspaceError。"""
     scope = write_scope(user, change["project"])          # 按现在的权限、绑定和排除规则重新核对
     if scope.directory != change["directory"]:
         raise WorkspaceError("项目绑定的目录换过了，没有写入。", code="conflict")
@@ -309,15 +316,16 @@ def _perform(change: dict, user: dict) -> str:
     root = workspace_write.writable_root(scope.directory)
     if change["action"] == "delete":
         workspace_write.move(root, path, _recycled(change["id"], path), base=change["before_version"])
-    elif change["action"] == "restore":
+        return "", ""
+    if change["action"] == "restore":
         workspace_write.move(root, _recycled(change["restores"], path), path, base="")
-    else:
-        workspace_write.put(root, path, _unpack(change["after_data"]), base=change["before_version"],
-                            tag=ref(change["id"]))
-        found = _current(scope, path)                     # 写后从只读挂载再读一遍，和批准的内容比对
-        if found is None or workspace.content_version(found) != change["after_version"]:
-            return "已写入，但随后读回的内容和要写的不一样，可能同时有别的程序在保存，请打开文件核对"
-    return ""
+        return "", workspace_write.stat_version(_file_info(scope, path))
+    workspace_write.put(root, path, _unpack(change["after_data"]), base=change["before_version"],
+                        tag=ref(change["id"]))
+    found = _current(scope, path)                     # 写后从只读挂载再读一遍，和批准的内容比对
+    if found is None or workspace.content_version(found) != change["after_version"]:
+        return "已写入，但随后读回的内容和要写的不一样，可能同时有别的程序在保存，请打开文件核对", ""
+    return "", ""
 
 
 def _landed(change: dict) -> bool:
@@ -338,8 +346,15 @@ def _settle(change: dict, reason: str) -> None:
     if change["action"] in ("create", "write"):
         workspace_write.discard_temp(change["directory"], change["path"], ref(change["id"]))
     done = _landed(change)
+    version = ""
+    if done and change["action"] == "restore":
+        try:
+            path = workspace.NAS_FILESYSTEM / change["directory"].lstrip("/") / change["path"]
+            version = workspace_write.stat_version(path.lstat())
+        except OSError:
+            version = ""
     db.move_file_change(change["id"], "applying", "applied" if done else "failed",
-                        error="" if done else f"{reason}，文件没有变")
+                        error="" if done else f"{reason}，文件没有变", after_version=version)
 
 
 def recover() -> None:
@@ -378,8 +393,7 @@ def describe(change: dict, *, with_diff: bool = False) -> dict:
     return out
 
 
-def card(change: dict) -> dict:
-    """确认卡，按改动现在的状态画。按钮只带编号。"""
+def _build_card(change: dict, shown: str, cut: int) -> dict:
     status, number = change["status"], change["id"]
     asker = (db.get_user(change["requested_by"]) or {}).get("name") or "未知"
     lines = [f"**{ACTIONS[change['action']]}** `{change['path']}`"]
@@ -391,8 +405,6 @@ def card(change: dict) -> dict:
         lines.append("还没有写入，原文件没动。")
     elif change["error"]:
         lines.append(f"⚠️ {change['error']}")
-    shown = change["diff"][:CARD_CHARS]
-    cut = len(change["diff"]) - len(shown)
     note = views.text(f"⚠️ 差异太长，卡上没显示完（还有约 {cut} 字）。同意前建议让 AI 分几次改。") if cut else None
     buttons = None
     if status == "pending":
@@ -403,6 +415,24 @@ def card(change: dict) -> dict:
     return views.card(f"📝 项目文件 · {change['project']}（{STATUSES[status]}）",
                       [views.text("\n".join(lines)), views.code(shown), note, views.divider(), buttons],
                       tone=_TONES.get(status, "grey"))
+
+
+def card(change: dict) -> dict:
+    """确认卡，按改动现在的状态画。按钮只带编号；差异按飞书单卡字节上限尽量多显。"""
+    import feishu
+
+    full = change["diff"]
+    view = _build_card(change, full, 0)
+    if not full or feishu.card_bytes(feishu.render(view)) <= CARD_BYTES:
+        return view
+    lo, hi = 0, min(len(full), CARD_BYTES)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if feishu.card_bytes(feishu.render(_build_card(change, full[:mid], len(full) - mid))) <= CARD_BYTES:
+            lo = mid
+        else:
+            hi = mid - 1
+    return _build_card(change, full[:lo], len(full) - lo)
 
 
 def handle_card(value: dict, actor: str) -> dict:
@@ -416,11 +446,11 @@ def handle_card(value: dict, actor: str) -> dict:
             raise ops.OpError("invalid_argument", "这个按钮已失效")
         result = ops.call(operation, {"id": value.get("id")}, ops.Principal(db.get_user(actor) or {}, "card"))
     except ops.OpError as exc:
-        return {"toast": {"type": "error", "content": exc.message[:100]}}
+        return {"toast": {"type": "error", "content": exc.message[:TOAST_CHARS]}}
     change = db.get_file_change(int(result["id"][1:]))
     good = change["status"] in ("applied", "rejected")
-    return {"toast": {"type": "success" if good else "error",
-                      "content": f"{result['id']} {STATUSES[change['status']]}" + (f"：{change['error']}" if change["error"] else "")},
+    toast = f"{result['id']} {STATUSES[change['status']]}" + (f"：{change['error']}" if change["error"] else "")
+    return {"toast": {"type": "success" if good else "error", "content": toast[:TOAST_CHARS]},
             "card": {"type": "raw", "data": card(change)}}
 
 

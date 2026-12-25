@@ -11,7 +11,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import anyio
 import httpx2
@@ -26,6 +26,8 @@ import hub_oauth_keys  # noqa: E402
 import hub_resource  # noqa: E402
 import mcp_server  # noqa: E402
 import config  # noqa: E402
+import file_changes  # noqa: E402
+import notify  # noqa: E402
 import ops  # noqa: E402
 import user_keys  # noqa: E402
 import workspace  # noqa: E402
@@ -171,6 +173,51 @@ class McpTests(unittest.TestCase):
         self.assertFalse(done.is_error, done.content[0].text)
         self.assertEqual(long, (self.root / "长文.md").read_text(encoding="utf-8"))
         self.assertTrue(self.call(read, "file_write", {"path": "x.md", "content": "x"}).is_error)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "写入只在 Linux 上可用")
+    def test_workspace_confirm_flow_via_mcp(self):
+        support.write(self, "方案.md", "用 NFS 共享\n")
+        support.bind(self)
+        self.enterContext(patch.object(workspace_write, "WRITE_ROOT", self.tmp))
+        self.enterContext(patch.object(workspace, "mounts", lambda: iter([(str(self.root), ["rw"])])))
+        self.enterContext(patch.dict(notify.CHANNELS, {"feishu": AsyncMock(return_value="om_1")}))
+        workspace.command("admin", "/workspace write 719 confirm")
+        full = self.hub.token(self.url)
+        page = self.call(full, "file_read", {"path": "方案.md"}).structured_content
+        pending = self.call(full, "file_edit", {"path": "方案.md", "version": page["version"],
+                                                "edits": [{"before": "NFS", "after": "SMB"}]})
+        self.assertFalse(pending.is_error, pending.content[0].text)
+        self.assertEqual("pending", pending.structured_content["status"])
+        self.assertEqual("用 NFS 共享\n", (self.root / "方案.md").read_text(encoding="utf-8"))
+        cid = int(pending.structured_content["id"][1:])
+        file_changes.handle_card({"action": "file_change_approve", "id": cid}, "pm")
+        done = self.call(full, "file_history", {"id": cid}).structured_content
+        self.assertEqual("applied", done["status"])
+        self.assertEqual("用 SMB 共享\n", (self.root / "方案.md").read_text(encoding="utf-8"))
+
+    def test_admin_acts_as_pm_of_own_projects(self):
+        other_nas = "/volume2/工作资料/other"
+        (self.tmp / other_nas[1:]).mkdir(parents=True)
+        (self.tmp / other_nas[1:] / "机密.md").write_text("秘密", encoding="utf-8")
+        workspace.CATALOG.write_text(json.dumps({self.nas: [], other_nas: []}), encoding="utf-8")
+        support.write(self, "方案.md", "719 方案\n")
+        support.bind(self)
+        workspace.command("admin", f"/workspace bind other {other_nas}")
+        # 未绑定项目的管理员经 MCP 不能查任何项目
+        unbound_token = self.hub.token(self.url, sub="admin")
+        self.assertNotIn("fact_delete", self.tools(unbound_token))
+        self.assertTrue(self.call(unbound_token, "todo_query", {"scope": "all"}).is_error)
+        self.assertTrue(self.call(unbound_token, "file_list", {"project": "other"}).is_error)
+        # 绑定到 719 后，仅限本人项目 719，不能越权访问 other 的台账或文件
+        db.update_user("admin", project="719")
+        admin_token = self.hub.token(self.url, sub="admin")
+        self.assertNotIn("fact_delete", self.tools(admin_token))
+        todos = self.call(admin_token, "todo_query", {"scope": "all"})
+        self.assertFalse(todos.is_error, todos.content[0].text)
+        self.assertEqual(["联调接口"], [i["title"] for i in todos.structured_content["items"]])
+        self.assertTrue(self.call(admin_token, "todo_query", {"project": "other"}).is_error)
+        self.assertFalse(self.call(admin_token, "file_list", {}).is_error)
+        self.assertTrue(self.call(admin_token, "file_list", {"project": "other"}).is_error)
 
     def test_member_sees_member_view(self):
         names = self.tools(self.hub.token(self.url, sub="member"))

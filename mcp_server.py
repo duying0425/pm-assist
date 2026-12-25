@@ -65,10 +65,10 @@ _KEY_HOWTO = ("在 MCP 客户端里填服务地址（{url}），请求头 Author
               "只能放在请求头里。").format(url=config.MCP_PUBLIC_URL or "后台配置的 MCP 地址")
 KEY_READ = user_keys.scope(
     "mcp.read", label="MCP 只读", allow=_mcp_enabled, deny_message="未启用，或服务没有开启 MCP",
-    description="给不支持登录授权的 AI 客户端用：能查你负责项目的待办、风险、会话存档等，不能改。" + _KEY_HOWTO)
+    description="给不支持登录授权的 AI 客户端用：能查你负责项目的待办、风险、项目文件、会话存档等，不能改。" + _KEY_HOWTO)
 KEY_WRITE = user_keys.scope(
     "mcp.write", label="MCP 读写", allow=_mcp_enabled, deny_message="未启用，或服务没有开启 MCP",
-    description="同「MCP 只读」，另外能以你的名义改台账（记入审计）。只给信得过的客户端。" + _KEY_HOWTO)
+    description="同「MCP 只读」，另外能以你的名义改台账和已开放写入的项目文件（记入审计）。只给信得过的客户端。" + _KEY_HOWTO)
 _SCOPES_FOR_KEY = {KEY_READ.name: {SCOPE_READ}, KEY_WRITE.name: {SCOPE_READ, SCOPE_WRITE}}
 _SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("mcp_client_address", default="")
 
@@ -138,7 +138,7 @@ class _RememberClient:
 
 
 def _caller() -> tuple[ops.Principal, frozenset[str]]:
-    """本次请求的调用者和 scope。账号要在 PM 助理里启用（成员、PM 或管理员）。"""
+    """本次请求的调用者和 scope。账号要在 PM 助理里启用；管理员按本人项目的 PM 取数（与对话一致）。"""
     access_token = get_access_token()
     if access_token is None or not access_token.subject:
         raise ToolError("请求没有通过身份验证。")
@@ -148,6 +148,7 @@ def _caller() -> tuple[ops.Principal, frozenset[str]]:
         user = db.get_user(accounts.from_feishu(access_token.subject))  # Hub 令牌的 sub 是飞书 open_id
     if not access.is_active_user(user):
         raise ToolError("你的飞书账号还没有在 PM 助理里启用：请先在飞书里给 PM 助理发 /start 申请加入项目。")
+    user = access.agent_identity(user)
     principal = ops.Principal(user, "mcp", "p2p", access.private_project(user),
                               db.private_chat(user["open_id"]))
     return principal, frozenset(access_token.scopes)

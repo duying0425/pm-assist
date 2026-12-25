@@ -53,7 +53,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 
 ## Agent 运行结构
 - 入口：`main._agent_turn` → `ai_client.converse` → `agent.respond` → `agent.run_loop`。私聊、群聊、澄清卡回调、定时任务都走这里；后台任务和子代理走 `agent.run_task`（只读工具、独立上下文）。
-- 身份：模型循环里管理员按 PM 取数，唯一转换点是 `agent.Ctx.__post_init__` 调用 `access.agent_identity`。对话、续跑、定时任务和子代理用本人绑定项目；管理员用 `/workspace task|compare` 命令发起的后台任务用任务项目（`Ctx.scope_project`）。工具内重读用户走 `agent_tools._current_user`，历史回放 `agent.history_messages` 同样先转换。命令、卡片、Web 后台、收件分拣和洗盘/早报仍按真实角色，`access.py` 中的管理员分支服务这些入口。
+- 身份：模型循环里管理员按 PM 取数，唯一转换点是 `agent.Ctx.__post_init__` 调用 `access.agent_identity`；MCP 入口（`mcp_server._caller`）同样先经 `access.agent_identity` 按本人项目的 PM 取数。对话、续跑、定时任务、MCP 和子代理用本人绑定项目；管理员用 `/workspace task|compare` 命令发起的后台任务用任务项目（`Ctx.scope_project`）。工具内重读用户走 `agent_tools._current_user`，历史回放 `agent.history_messages` 同样先转换。命令、卡片、Web 后台、收件分拣和洗盘/早报仍按真实角色，`access.py` 中的管理员分支服务这些入口。
 - 未绑定项目：非管理员（以及模型循环里未绑定的管理员）解析为 `access.UNBOUND_PROJECT`（「默认」，2026-12-02 起是已关闭、不存数据的保留项目）。不能用空值代替，台账查询把空项目当作全部项目。`agent_tools.resolve_project` 对它返回 `not_bound`，系统提示写明未绑定；项目命令（`/schedule /risk /review /status /note /todo`）和项目类菜单回复先 `/start` 绑定；公司组织结构仍可用 `query_people` 查。「默认」不能 `/join`、不能重新开启、不参与分拣。
 - `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`）、台账工具（`query_todos`、`query_facts`，经操作层查询，带 `scope` 参数：默认当前项目并告诉模型还有哪些项目没查，`all` 查全部有权限的项目）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
 - 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。

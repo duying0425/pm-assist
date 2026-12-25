@@ -144,11 +144,16 @@ def read(args, principal):
 @_files
 def history(args, principal):
     if "id" in args:
-        return file_changes.describe(_change(args["id"], principal), with_diff=True)
+        change = _change(args["id"], principal)
+        scope = workspace.scope_for(principal.user, change["project"], for_model=True)
+        workspace.check_relative(scope, change["path"])
+        return file_changes.describe(change, with_diff=True)
     scope = _scope(args, principal)
     path = workspace.check_relative(scope, args["path"]) if args.get("path") else ""
-    rows = db.list_file_changes(project=scope.project["name"], path=path, limit=_limit(args, 20))
-    return {"project": scope.project["name"], "items": [file_changes.describe(row) for row in rows]}
+    limit = _limit(args, 20)
+    rows = db.list_file_changes(project=scope.project["name"], path=path, limit=max(limit * 4, 200))
+    visible = [row for row in rows if not workspace.is_excluded(row["path"], scope.excludes)][:limit]
+    return {"project": scope.project["name"], "items": [file_changes.describe(row) for row in visible]}
 
 
 # ── 写（项目打开了写入才列出，见 file_changes.write_scope）─────────────────────────

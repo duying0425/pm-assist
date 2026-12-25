@@ -6,8 +6,9 @@
 
 - **读**：MCP 新增 `file_list`、`file_find`、`file_search`、`file_read`、`file_history`（`pm.read`）。对话里的 `list_directory`、`find_files`、`search_text`、`read_document` 改为调同一组操作，权限、排除规则和返回内容不变。
 - **写**：MCP 新增 `file_write`（新建或整份覆盖）、`file_edit`（改几处）、`file_delete`（移到回收目录）、`file_restore`（撤回），要 `pm.write`，且至少一个项目打开了写入才列出。带版本核对、备份、审计、撤回和中断恢复。
-- **开关**：`/workspace write 项目 off|confirm|direct`（管理员，默认 off）；`/workspace changes 项目 [W编号]` 查看和撤回。
-- **确认卡**：`confirm` 方式下改动带差异发给提出的人，点「同意写入」才写。AI 不能批准自己的改动。
+- **开关**：`/workspace write 项目 off|confirm|direct`（管理员，默认 off；改绑到不同目录时自动重置为 off）；`/workspace changes 项目 [W编号]` 查看和撤回。
+- **确认卡**：`confirm` 方式下改动带差异发给提出的人，由本人或同项目 PM/管理员点「同意写入」才写；差异按飞书单卡字节上限（约 27 KB）动态显示。AI 不能批准自己的改动。
+- **权限**：MCP 面向 PM，管理员经 MCP 同样通过 `access.agent_identity` 按本人加入项目的 PM 身份取数（与飞书/网页对话一致）。
 - `ops.call` 把 `WorkspaceError` 的原因代码和提示原样带出（原来一律变成 `invalid_argument`、丢掉提示）。卡片视图新增 `code` 块。
 - 数据库：新表 `file_changes`，`project_workspaces` 加 `write_mode` 列，都由 `init_db` 补上，不需要迁移；旧版本忽略它们，可以直接换回旧镜像。
 - 没有新增 Python 依赖。

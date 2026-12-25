@@ -1,4 +1,5 @@
 """项目文件的读写操作（ops_files.py、file_changes.py、workspace_write.py）：权限、两种写入方式、版本、备份、撤回和中断。"""
+import json
 import os
 import sys
 import unittest
@@ -98,6 +99,64 @@ class ReadTests(FileCase):
     def test_mounts_are_parsed_from_the_kernel_table(self):
         with patch.object(workspace.Path, "read_text", return_value="36 35 8:1 / /a\\040b ro,nosuid shared:1 - btrfs /dev/x rw\n"):
             self.assertEqual([("/a b", ["ro", "nosuid"])], list(REAL_MOUNTS()))
+
+    def test_history_respects_exclusions_and_model_read(self):
+        secret = db.add_file_change(project="719", directory=self.nas, path="财务/薪资.md", action="write",
+                                    status="applied", requested_by="pm", via="mcp", mode="confirm",
+                                    diff="--- 财务/薪资.md\n+++ 财务/薪资.md\n-10000\n+20000\n")
+        normal = db.add_file_change(project="719", directory=self.nas, path="计划/方案.md", action="write",
+                                    status="applied", requested_by="pm", via="mcp", mode="confirm",
+                                    diff="--- 计划/方案.md\n+++ 计划/方案.md\n-NFS\n+SMB\n")
+        self.assertEqual(["计划/方案.md", "财务/薪资.md"], [i["path"] for i in self.call("file.history", {})["items"]])
+        workspace.command("admin", "/workspace exclude 719 add 财务")
+        self.assertEqual(["计划/方案.md"], [i["path"] for i in self.call("file.history", {})["items"]])
+        self.refused("excluded", "file.history", {"id": secret})
+        self.assertIn("SMB", self.call("file.history", {"id": normal})["diff"])
+        workspace.command("admin", "/workspace model 719 off")
+        self.refused("model_read_off", "file.history", {})
+        self.refused("model_read_off", "file.history", {"id": normal})
+
+    def test_rebind_resets_write_mode(self):
+        other_nas = "/volume2/工作资料/719-v2"
+        (self.tmp / other_nas[1:]).mkdir(parents=True)
+        workspace.CATALOG.write_text(json.dumps({self.nas: [], other_nas: []}), encoding="utf-8")
+        db.set_workspace_write_mode(self.pid, workspace.NODE, "confirm")
+        workspace.command("admin", f"/workspace bind 719 {self.nas}")
+        self.assertEqual("confirm", workspace.bindings()[self.pid]["write_mode"])
+        workspace.command("admin", f"/workspace bind 719 {other_nas}")
+        self.assertEqual("off", workspace.bindings()[self.pid]["write_mode"])
+
+    def test_card_fits_feishu_byte_limit_and_allows_longer_ascii_diffs(self):
+        ascii_id = db.add_file_change(project="719", directory=self.nas, path="计划/方案.md", action="write",
+                                      status="pending", requested_by="pm", via="mcp", mode="confirm",
+                                      diff="+" + "a" * 12000 + "\n")
+        ascii_card = file_changes.card(db.get_file_change(ascii_id))
+        self.assertNotIn("没显示完", str(ascii_card))
+        self.assertLessEqual(feishu.card_bytes(feishu.render(ascii_card)), file_changes.CARD_BYTES)
+        emoji_id = db.add_file_change(project="719", directory=self.nas, path="计划/方案.md", action="write",
+                                      status="pending", requested_by="pm", via="mcp", mode="confirm",
+                                      diff="😀" * 8000)
+        emoji_card = file_changes.card(db.get_file_change(emoji_id))
+        self.assertIn("没显示完", str(emoji_card))
+        self.assertLessEqual(feishu.card_bytes(feishu.render(emoji_card)), file_changes.CARD_BYTES)
+
+    def test_undo_restore_checks_version_and_undo_delete_checks_recycled(self):
+        db.set_workspace_write_mode(self.pid, workspace.NODE, "confirm")
+        with patch.object(workspace_write, "writable_root", return_value=self.root):
+            # restore 后文件被改过：撤回 restore 必须报 conflict
+            info = self.plan.stat()
+            restored_id = db.add_file_change(project="719", directory=self.nas, path="计划/方案.md", action="restore",
+                                             status="applied", after_version="stale-version", restores=1,
+                                             requested_by="pm", via="mcp", mode="confirm")
+            self.refused("conflict", "file.restore", {"id": restored_id})
+            # 版本一致时允许提交撤回（confirm 模式下进入 pending）
+            db.move_file_change(restored_id, "applied", "applied", after_version=workspace_write.stat_version(info))
+            pending = self.call("file.restore", {"id": restored_id})
+            self.assertEqual(("pending", "delete"), (pending["status"], pending["action"]))
+            # delete 的回收目录原件已不存在：撤回 delete 直接报 not_found，不发空确认卡
+            gone_id = db.add_file_change(project="719", directory=self.nas, path="计划/已删.md", action="delete",
+                                         status="applied", requested_by="pm", via="mcp", mode="confirm")
+            self.refused("not_found", "file.restore", {"id": gone_id})
 
 
 REAL_MOUNTS = workspace.mounts
@@ -228,11 +287,24 @@ class WriteTests(FileCase):
         support.write(self, "报告.docx", "占位")
         self.refused("conflict", "file.restore", {"id": gone["id"][1:]})
         report.unlink()
-        self.call("file.restore", {"id": gone["id"][1:]})
+        restored = self.call("file.restore", {"id": gone["id"][1:]})
         self.assertEqual(b"PK\x03\x04 any format", report.read_bytes())
+        # 回收目录里的原件已被移出，再删原文件后再次恢复原 delete 应直接报 not_found
+        report.write_bytes(b"PK\x03\x04 modified after restore")
+        self.refused("conflict", "file.restore", {"id": restored["id"][1:]})
+        self.assertEqual(b"PK\x03\x04 modified after restore", report.read_bytes())
+        report.unlink()
+        self.refused("not_found", "file.restore", {"id": gone["id"][1:]})
         with self.assertRaises(ops.OpError):
             self.call("file.delete", {"path": "计划"})       # 目录不能删
         self.assertTrue(self.plan.exists())
+
+    def test_fchmod_oserror_does_not_fail_write(self):
+        self.mode("direct")
+        with patch.object(os, "fchmod", side_effect=PermissionError(1, "Operation not permitted")):
+            result = self.edit()
+        self.assertEqual("applied", result["status"])
+        self.assertIn("SMB", self.plan.read_text(encoding="utf-8"))
 
     def test_history(self):
         self.mode("direct")
@@ -345,11 +417,20 @@ class ConfirmTests(FileCase):
                 self.assertEqual("applied" if landed else "failed", db.get_file_change(number)["status"])
                 self.assertEqual([], self.leftovers())
 
+    def test_same_project_pm_can_approve_card(self):
+        db.upsert_user("pm2", name="协作PM", role="pm", project="719", status="active")
+        change = self.edit(reason="协作审批")
+        answer = self.press("file_change_approve", change, "pm2")
+        self.assertEqual("success", answer["toast"]["type"])
+        self.assertIn("SMB", self.plan.read_text(encoding="utf-8"))
+        self.assertEqual("pm2", db.get_file_change(int(change["id"][1:]))["decided_by"])
+
     def test_long_diffs_say_they_are_cut_and_fences_stay_closed(self):
         self.call("file.write", {"path": "长.md", "content": "```\n代码\n```\n" + "行\n" * 9000})
         card = file_changes.card(db.get_file_change(1))
         self.assertIn("没显示完", str(card))
         rendered = feishu.render(card)
+        self.assertLessEqual(feishu.card_bytes(rendered), file_changes.CARD_BYTES)
         block = next(e["content"] for e in rendered["body"]["elements"] if e.get("content", "").startswith("```diff"))
         self.assertEqual(2, block.count("```"))
 
