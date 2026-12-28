@@ -851,7 +851,7 @@ function workspaceSummary(project,data){
   const mode = data.write_modes.find(m=>m.value===project.write_mode);
   const lines = [
     line('模型读取：'+(project.model_read?'允许':'不允许')),
-    line('外部 AI 改文件：'+(mode?mode.label:project.write_mode)),
+    line('AI 改文件：'+(mode?mode.label:project.write_mode)),
   ];
   if(project.write_mode!=='off' && !project.model_read) lines.push(line('现在还写不了：没有允许模型读取。','#92400e'));
   else if(project.write_mode!=='off' && project.write_problem) lines.push(line('现在还写不了：'+project.write_problem,'#92400e'));
@@ -871,7 +871,7 @@ function editWorkspace(project,data){
     <div class="fg"><label for="ws-read">模型读取项目文件</label>
       <select id="ws-read"><option value="1"${project.model_read?' selected':''}>允许</option><option value="0"${project.model_read?'':' selected'}>不允许</option></select>
       <p class="org-meta">不允许时，对话、资料吸收和外部 AI 都读不到这个项目的文件名和正文，也就不能改文件。</p></div>
-    <div class="fg"><label for="ws-write">外部 AI 改文件</label>
+    <div class="fg"><label for="ws-write">AI 改文件（飞书、网页对话和外部 AI）</label>
       <select id="ws-write">${modes.map(m=>`<option value="${escA(m.value)}"${m.value===project.write_mode?' selected':''}>${esc(m.label)}</option>`).join('')}</select>
       <p class="org-meta">「逐次确认」：每次改动先发确认卡，本人或同项目的 PM、管理员点「同意写入」才写。</p>
       ${project.write_problem?`<p style="font-size:12px;color:#92400e">打开了也还写不了：${esc(project.write_problem)}可写挂载要在服务器上加。</p>`:''}</div>
@@ -891,17 +891,17 @@ function editWorkspace(project,data){
   });
 }
 
-// 外部 AI 改过的项目文件（「配置」页和「项目」页共用）。能不能看、能不能撤回由后端判断。
+// AI 改过的项目文件（「配置」页和「项目」页共用）。能不能看、能不能撤回由后端判断。
 const CHANGE_STATUS_S = {pending:['#dbeafe','#1e40af'],applying:['#dbeafe','#1e40af'],applied:['#d1fae5','#065f46'],failed:['#fee2e2','#991b1b']};
 const changeBadge = c => bdg(c.status_name,...(CHANGE_STATUS_S[c.status]||['#f1f5f9','#64748b']));
 async function showFileChanges(name){
   const {items} = await api('GET','/projects/'+encodeURIComponent(name)+'/file-changes');
-  openModal(name+' · 外部 AI 改过的文件',items.length?`<p class="org-meta" style="margin-bottom:8px">最近 ${items.length} 条</p>`+items.map(c=>`
+  openModal(name+' · AI 改过的文件',items.length?`<p class="org-meta" style="margin-bottom:8px">最近 ${items.length} 条</p>`+items.map(c=>`
     <div style="padding:8px 0;border-top:1px solid var(--border)">
       <div style="font-size:13px;overflow-wrap:anywhere">${changeBadge(c)} ${esc(c.action_name)} <strong>${esc(c.path)}</strong></div>
       <div style="display:flex;align-items:center;gap:8px"><span class="org-meta" style="flex:1">${esc(c.id)} · ${esc(c.requested_by||'')} · ${esc(c.created_at.slice(0,16))}${c.reason?' · '+esc(c.reason):''}</span>
         <button class="btn btn-sm" onclick="showFileChange(${Number(c.id.slice(1))})">详情</button></div>
-    </div>`).join(''):'<p style="font-size:13px;color:var(--muted)">还没有外部 AI 改动项目文件的记录。</p>',null);
+    </div>`).join(''):'<p style="font-size:13px;color:var(--muted)">还没有 AI 改动项目文件的记录。</p>',null);
 }
 async function showFileChange(id){
   const c = await api('GET','/file-changes/'+id);

@@ -46,6 +46,11 @@ def code(content: str) -> dict | None:
     return {"type": "code", "text": content} if content else None
 
 
+def fence(diff: str) -> str:
+    """文件差异的 Markdown 代码块。内容里的 ``` 用零宽空格隔开，免得提前结束。"""
+    return "```diff\n" + diff.replace("```", "`\u200b`\u200b`").rstrip("\n") + "\n```"
+
+
 def heading(title: str) -> dict:
     return {"type": "heading", "text": title}
 

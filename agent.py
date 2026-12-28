@@ -37,6 +37,7 @@ import ops
 import project_profile
 import sessions
 import settings
+import views
 import workspace
 
 log = logging.getLogger(__name__)
@@ -283,7 +284,7 @@ def hook_audit(call: Call, ctx: Ctx):
     """Tool name, safe argument digest, size, status and duration. Never file text."""
     digest = {}
     for key, value in call.args.items():
-        if key in ("before", "after", "items", "question", "task", "steps"):
+        if key in ("before", "after", "edits", "content", "items", "question", "task", "steps"):
             digest[key] = f"<{len(json.dumps(value, ensure_ascii=False))} 字>"
         else:
             digest[key] = value if not isinstance(value, str) else value[:200]
@@ -305,7 +306,9 @@ _PROGRESS = {
     "list_directory": "浏览目录", "find_files": "查找文件", "read_document": "读取", "search_text": "检索正文",
     "query_todos": "查询待办", "query_facts": "查询台账", "delegate": "子任务阅读", "load_skill": "加载方法",
     "find_meetings": "查找会议", "read_meeting": "读取会议", "query_people": "查询人员",
-    "propose_ledger_changes": "整理入库建议", "preview_edit": "生成修改预览", "workspace_status": "检查工作区",
+    "propose_ledger_changes": "整理入库建议", "preview_edit": "生成修改预览",
+    "write_file": "准备写文件", "edit_file": "准备改文件", "delete_file": "准备移走文件", "list_file_changes": "查询文件改动",
+    "workspace_status": "检查工作区",
     "start_background_task": "提交后台任务", "update_plan": "更新计划", "ask_user": "准备澄清问题",
 }
 
@@ -603,7 +606,7 @@ def calendar_text(today=None) -> str:
 
 
 # 写入规则单独成行：子任务是只读的，会从 AGENT_RULES 里去掉这一行。
-_WRITE_RULE = ("- 写入只能通过 propose_ledger_changes 生成待审建议卡，用户点「入库」后才写入；不要说\"已记录\"\"已保存\"。"
+_WRITE_RULE = ("- 写台账只能通过 propose_ledger_changes 生成待审建议卡，用户点「入库」后才写入；不要说\"已记录\"\"已保存\"。"
                "提出的内容称「待审建议」，入库前不要叫它待办；会议纪要里的分工叫「行动项」，入库后才成为待办（#T）。")
 
 AGENT_RULES = """## 工作方式
@@ -651,6 +654,23 @@ def write_rule(ctx: Ctx) -> str:
             "答复里说「已加入待办」并提示可在卡片上撤回；其他改动仍是待审建议。")
 
 
+def file_rules(ctx: Ctx) -> str:
+    """改项目文件的规则，按现在给了哪些工具说：能写、只能预览，或都不能。"""
+    import agent_tools
+    offered = {t.name for t in offered_tools(ctx)}
+    rules = []
+    if "write_file" in offered:
+        rules.append(f"- 能改文件的项目：{'、'.join(agent_tools.writable_projects(ctx))}。用户要新建、修改或删除文件时，"
+                     "直接用 write_file、edit_file、delete_file 提出，系统会发确认卡，用户点「同意写入」才真的改。")
+        rules.append("- 答复里说确认卡已发、同意后写入；不要说已经写好，也不要让用户在对话里回复确认。")
+        rules.append("- 用户没说文件名或位置时，自己定一个合理的并写明，卡片上看得到；要写什么内容说不清时才问。"
+                     "只是提问、讨论或要一段草稿时，不要改文件。")
+    if "preview_edit" in offered:
+        rules.append(("- 其他项目" if rules else "- 项目") + "的文件没有开放写入，只能用 preview_edit 看差异，没有接受或保存的入口。"
+                     "用户要真正改文件时如实说明，由管理员在后台「配置 → 项目工作区」打开。")
+    return "## 改项目文件\n" + "\n".join(rules) if rules else ""
+
+
 def cost_section(ctx: Ctx) -> str:
     """把耗时的工具单独列出来：先判断问题是否真的需要它们。"""
     costly = [t for t in offered_tools(ctx) if t.cost == "high"]
@@ -674,6 +694,9 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
     if ctx.role == "pm":
         sections.append(AGENT_RULES.replace(_WRITE_RULE, write_rule(ctx)))
         sections.append(LEDGER_RULES)
+        files = file_rules(ctx)
+        if files:
+            sections.append(files)
         costly = cost_section(ctx)
         if costly:
             sections.append(costly)
@@ -861,7 +884,7 @@ _INTERNAL_FIELDS = re.compile(
     r"updated_from|updated_to|created_at|updated_at|in_transcript|from_time|to_time|next_offset|"
     r"total_chars|path_date|root_alias|model_read|files_with_hits|transcript_lines|summary_truncated|content_truncated|"
     # Tool names are internal too; users should read plain Chinese.
-    r"list_directory|find_files|read_document|search_text|workspace_status|preview_edit|query_todos|query_facts|"
+    r"list_directory|find_files|read_document|search_text|workspace_status|preview_edit|write_file|edit_file|delete_file|list_file_changes|query_todos|query_facts|"
     r"query_people|find_meetings|read_meeting|propose_ledger_changes|schedule_task|ask_user|update_plan|"
     r"load_skill|delegate|start_background_task)\b",
     re.ASCII,
@@ -1025,7 +1048,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         log.warning("agent answer echoed server marks turn=%s marks=%s", ctx.turn_id, leaked)
     text = answer or "未得到可显示的回复，请换个说法重试。"
     if ctx.previews:
-        text += "\n\n" + marks.PREVIEW + "\n" + "\n".join(ctx.previews)
+        text += "\n\n" + marks.PREVIEW + "\n" + "\n".join(views.fence(diff) for diff in ctx.previews)
     if ctx.incomplete:
         text += "\n\n" + marks.COVERAGE + "\n" + "\n".join(dict.fromkeys(ctx.incomplete))
     text += source_footer(ctx)

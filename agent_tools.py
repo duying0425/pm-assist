@@ -13,6 +13,7 @@ import access
 import agent
 from agent import Ctx, ToolError, tool
 import db
+import file_changes
 import ledger
 import meetings
 import onboarding
@@ -59,6 +60,22 @@ def _files(ctx: Ctx):
 
 def _main_files(ctx: Ctx):
     return ctx.depth == 0 and _files(ctx)
+
+
+def writable_projects(ctx: Ctx) -> list[str]:
+    """主对话里能提出改文件的项目（打开了写入）。子任务和后台任务只读。"""
+    if "writable_projects" not in ctx.cache:
+        ctx.cache["writable_projects"] = file_changes.writable_projects(file_projects(ctx)) if ctx.depth == 0 else []
+    return ctx.cache["writable_projects"]
+
+
+def _main_writable(ctx: Ctx):
+    return bool(writable_projects(ctx))
+
+
+def _main_preview_only(ctx: Ctx):
+    """还有项目没打开写入时才给预览；都能写时用 edit_file，免得模型拿预览当修改。"""
+    return ctx.depth == 0 and len(writable_projects(ctx)) < len(file_projects(ctx))
 
 
 def _main_staff(ctx: Ctx):
@@ -267,10 +284,11 @@ def workspace_status(args, ctx):
 
 
 @tool("preview_edit",
-      "为项目文件生成修改差异（只预览，不写入）。before 必须在文件中唯一出现，after 是拟改文字。差异会附在答复末尾供用户审阅。",
+      "为没有开放写入的项目文件生成修改差异，附在答复末尾供用户对照。只能看：没有接受或保存的入口，用户要自己去改文件。"
+      "before 必须在文件中唯一出现，after 是拟改文字。项目开放了写入时改用 edit_file。",
       {"path": {"type": "string"}, "before": {"type": "string", "maxLength": 6000},
        "after": {"type": "string", "maxLength": 6000}, "project": _PROJECT},
-      required=("path", "before", "after"), offer=_main_files, limit=14000)
+      required=("path", "before", "after"), offer=_main_preview_only, limit=14000)
 def preview_edit(args, ctx):
     import agent_work
     project, scope = _scope(ctx, args)
@@ -280,7 +298,80 @@ def preview_edit(args, ctx):
     ctx.previews.append(diff)
     ctx.reads.setdefault((project, path), {"chars": page.total, "identity": page.version, "complete": True})
     _trace(ctx, f"preview_edit({path})")
-    return {"project": project, "path": path, "diff": diff, "note": "差异已附在答复末尾，原文件未改动。"}
+    return {"project": project, "path": path, "diff": diff, "note": "差异已附在答复末尾，原文件未改动。用户在对话里不能接受或保存这份差异，不要这样说。"}
+
+
+# ── 改项目文件（打开了写入的项目；每次都发确认卡，用户同意才写）──────────────────
+
+_REASON = {"type": "string", "maxLength": 200, "description": "一句话说明为什么改，显示在确认卡上"}
+_CARD_NOTE = "系统会给用户发确认卡，点「同意写入」才真的改。"
+
+
+def _read_version(ctx: Ctx, project: str, path: str, *, whole: bool = False) -> str:
+    """这份文件在本轮读到的版本。模型不用抄版本号；没读过为空。"""
+    seen = ctx.reads.get((project, path))
+    if seen and whole and not seen["complete"]:
+        raise ToolError("invalid_argument", f"{path} 只读了一部分，不能整份覆盖。", "先用 read_document 读完，或用 edit_file 只改几处。")
+    return seen["identity"] if seen else ""
+
+
+def _propose_file(name: str, args: dict, ctx: Ctx, tool_name: str, *, versioned: str = "") -> dict:
+    """三个改文件的工具共用：带上本轮读到的版本，提交到操作层，告诉模型现在只是等确认。"""
+    project, scope = _scope(ctx, args)
+    path = workspace.check_relative(scope, args["path"])
+    args = {**args, "path": path}
+    version = _read_version(ctx, project, path, whole=versioned == "whole") if versioned else ""
+    if version:
+        args["version"] = version
+    elif versioned == "required":
+        raise ToolError("invalid_argument", f"还没有读过 {path}。", "先用 read_document 读这份文件，再按原文修改。")
+    _, change = _file_op(name, args, ctx)
+    _trace(ctx, f"{tool_name}({path}) → {change['id']} {change['status_name']}")
+    return {key: change[key] for key in ("id", "project", "path", "action_name", "status_name")} | {
+        "message": "确认卡已发给用户，文件现在还没变。告诉用户去卡片上点「同意写入」，不要说已经写好；"
+                   "写入后可在同一张卡上撤回。"}
+
+
+@tool("write_file",
+      "在项目目录新建一份文本文件（md、txt、csv 等），或整份改写一份本轮已读完的文件。只改几处时用 edit_file。" + _CARD_NOTE,
+      {"path": {"type": "string", "description": "项目相对路径，含文件名，如 02每日/1228/测试.md；上级目录没有会自动建"},
+       "content": {"type": "string", "maxLength": 60000, "description": "完整正文"}, "reason": _REASON,
+       "project": _PROJECT},
+      required=("path", "content"), mode="ask", offer=_main_writable, parallel=False)
+def write_file(args, ctx):
+    return _propose_file("file.write", args, ctx, "write_file", versioned="whole")
+
+
+@tool("edit_file",
+      "修改项目里一份文本文件的几处文字，其余不动。先用 read_document 读过，每处给出原文 before（在文件里只出现一次，一字不差）"
+      "和改后的 after。同一份文件的几处改动放在一次调用里。" + _CARD_NOTE,
+      {"path": {"type": "string"},
+       "edits": {"type": "array", "maxItems": 50, "description": "按顺序执行的修改",
+                 "items": {"type": "object", "properties": {"before": {"type": "string"}, "after": {"type": "string"}},
+                           "required": ["before", "after"]}},
+       "reason": _REASON, "project": _PROJECT},
+      required=("path", "edits"), mode="ask", offer=_main_writable, parallel=False)
+def edit_file(args, ctx):
+    return _propose_file("file.edit", args, ctx, "edit_file", versioned="required")
+
+
+@tool("delete_file",
+      "把项目里的一个文件移到回收目录（不是真删，能恢复；目录不能删）。只在用户明确要删这份文件时用。" + _CARD_NOTE,
+      {"path": {"type": "string"}, "reason": _REASON, "project": _PROJECT},
+      required=("path",), mode="ask", offer=_main_writable, parallel=False)
+def delete_file(args, ctx):
+    return _propose_file("file.delete", args, ctx, "delete_file")
+
+
+@tool("list_file_changes",
+      "查 AI 提出过的项目文件改动：改了哪份、等确认还是已写入、为什么没写成。用户问“写进去了吗”“刚才改了什么”时用。给 id 查一条（带差异）。",
+      {"id": {"type": "integer", "description": "改动编号（W12 写 12）"}, "path": {"type": "string"},
+       "limit": {"type": "integer", "description": "默认 20，最多 100"}, "project": _PROJECT},
+      offer=_main_writable, limit=16000)
+def list_file_changes(args, ctx):
+    project, result = _file_op("file.history", args, ctx)
+    _trace(ctx, f"list_file_changes → {result.get('id') or len(result['items'])}")
+    return result
 
 
 # ── 台账工具 ────────────────────────────────────────────────────

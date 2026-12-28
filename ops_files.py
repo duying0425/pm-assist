@@ -1,7 +1,7 @@
 """项目文件的操作：列目录、查找、搜正文、读，以及新建、修改、移到回收目录、恢复。
 
 读的部分和对话工具（agent_tools 的 list_directory、find_files、read_document、search_text）共用这里；
-写的部分只给外部 AI（MCP）和确认卡，规则在 file_changes.py，默认关闭、按项目由管理员打开。
+写的部分给外部 AI（MCP）、对话工具（write_file、edit_file、delete_file）和确认卡，规则在 file_changes.py，默认关闭、按项目由管理员打开。
 项目权限、路径边界、敏感排除、「允许模型读取」开关都在 workspace.py。
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ _CHANGE = {"type": "integer", "description": "改动编号（W12 写 12）"}
 
 # workspace.py 的提示按对话工具的名字写；给外部 AI 时换成 MCP 工具名
 _TOOL_NAMES = {"list_directory": "file_list", "find_files": "file_find", "read_document": "file_read",
-               "search_text": "file_search", "query_todos": "todo_query", "query_facts": "fact_query"}
+               "search_text": "file_search", "list_file_changes": "file_history", "query_todos": "todo_query", "query_facts": "fact_query"}
 
 
 def _named(text: str) -> str:
@@ -70,9 +70,8 @@ def _reader(principal) -> bool:
 
 
 def _writer(principal) -> bool:
-    """外部 AI 只在有项目打开写入时才列出；人在后台点的一律放行，写不了的原因由 write_scope 说清楚。"""
-    return _reader(principal) and (principal.via == "web" or principal.via != "agent"
-                                   and file_changes.can_write_anywhere(principal.user))
+    """AI（MCP 和对话）只在有项目打开写入时才能用；人在后台点的一律放行，写不了的原因由 write_scope 说清楚。"""
+    return _reader(principal) and (principal.via == "web" or file_changes.can_write_anywhere(principal.user))
 
 
 def _decider(principal) -> bool:
@@ -144,7 +143,7 @@ def read(args, principal):
             "next_offset": page.next_offset, "total_chars": page.total, "text": page.text}
 
 
-@op("file.history", "查外部 AI 改过哪些项目文件：谁、什么时候、改了什么、确认了没有、能不能撤回。"
+@op("file.history", "查 AI 改过哪些项目文件：谁、什么时候、改了什么、确认了没有、能不能撤回。"
                     "给 id 查一条（带差异），用来看提交的改动用户有没有同意。",
     {"id": _CHANGE, "path": {**_PATH, "description": "只看这份文件"},
      "limit": {"type": "integer", "description": "默认 20，最多 100"}, "project": _PROJECT}, allow=_reader)

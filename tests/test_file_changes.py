@@ -1,6 +1,9 @@
 """项目文件的读写操作（ops_files.py、file_changes.py、workspace_write.py）：权限、两种写入方式、版本、备份、撤回和中断。"""
+import asyncio
+import contextlib
 import json
 import os
+import sqlite3
 import sys
 import time
 import unittest
@@ -10,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import support
+from support import reply
 
 import actions
 import agent_tools
@@ -217,14 +221,13 @@ class WriteTests(FileCase):
         with self.assertRaises(workspace.WorkspaceError):
             workspace.command("pm", "/workspace write 719 direct")
         self.assertIn("直接写入", self.mode("direct"))
-        self.assertIn("外部 AI 改文件：直接写入", workspace.command("pm", "/workspace status 719"))
+        self.assertIn("AI 改文件：直接写入", workspace.command("pm", "/workspace status 719"))
         self.call("file.write", {"path": "a.md", "content": "x"})
         self.refused("no_permission", "file.write", {"path": "a.md", "content": "x"}, mcp("other-pm", "other"))
         self.refused("no_permission", "file.write", {"path": "a.md", "content": "x"}, mcp("member"))
-        # 对话里的模型没有写操作，只能预览
-        self.refused("no_permission", "file.write", {"path": "a.md", "content": "x"},
-                     ops.Principal(db.get_user("pm"), "agent", "p2p", "719"))
-        self.assertFalse([t for t in agent_tools.agent.REGISTRY if "write" in t])
+        for who in (ops.Principal(db.get_user("member"), "agent", "p2p", "719"),
+                    ops.Principal(db.get_user("pm"), "agent", "group", "719")):
+            self.refused("no_permission", "file.write", {"path": "b.md", "content": "x"}, who)
 
     def test_needs_a_writable_mount_of_the_same_directory(self):
         self.mount[1] = ["ro"]
@@ -481,6 +484,103 @@ class ConfirmTests(FileCase):
         self.assertLessEqual(feishu.card_bytes(rendered), file_changes.CARD_BYTES)
         block = next(e["content"] for e in rendered["body"]["elements"] if e.get("content", "").startswith("```diff"))
         self.assertEqual(2, block.count("```"))
+
+class ChatTests(FileCase):
+    """对话里的模型改文件：和 MCP 同一条路，但一律等人在确认卡上点。"""
+
+    def converse(self, *script, user="pm", chat_type="p2p"):
+        api = AsyncMock(side_effect=script)
+        person = db.get_user(user)
+        with patch.object(support.ai_client._client.chat.completions, "create", api):
+            result = asyncio.run(support.ai_client.converse(
+                history=[{"role": "user", "content": "改文件"}], user=person, role=person["role"], chat_id="chat",
+                chat_type=chat_type, project="719", sender_info="", question_id=1, ai_text="改文件"))
+        first = api.await_args_list[0].kwargs
+        self.tools = {t["function"]["name"] for t in first.get("tools", [])}
+        self.system = first["messages"][0]["content"]
+        self.results = list(support.tool_messages(api.await_args_list[-1].kwargs["messages"]).values())
+        return result
+
+    def test_new_file_waits_for_the_card_then_is_written(self):
+        for mode in ("confirm", "direct"):          # 设成直接写入，对话里照样要确认
+            self.mode(mode)
+            self.sent.reset_mock()
+            path = f"02每日/1228/{mode}.md"
+            result = self.converse(reply(calls=[("write_file", {"path": path, "content": "测试\n"})]), reply("卡已发"))
+            self.assertTrue(self.results[0]["ok"], self.results[0])
+            self.assertEqual("等确认", self.results[0]["status_name"])
+            self.assertIn("还没变", self.results[0]["message"])
+            self.assertFalse((self.root / path).exists())
+            self.sent.assert_awaited_once()
+            self.assertIn("PM 助理按杜莹芳的对话提出", str(self.sent.await_args))
+            self.assertIn("同意写入", str(self.sent.await_args))
+            self.assertIn(f"write_file({path}) → {self.results[0]['id']} 等确认", result.trace)
+            self.assertEqual("success", self.press("file_change_approve", self.results[0])["toast"]["type"])
+            self.assertEqual("测试\n", (self.root / path).read_text(encoding="utf-8"))
+
+    def test_edit_uses_the_version_read_in_this_turn(self):
+        self.mode("confirm")
+        edit = ("edit_file", {"path": "计划/方案.md", "edits": [{"before": "NFS", "after": "SMB"}], "reason": "改协议"})
+        self.converse(reply(calls=[edit]), reply("先读"))
+        self.assertEqual("invalid_argument", self.results[0]["error"])
+        self.assertIn("read_document", self.results[0]["next"])
+        self.converse(reply(calls=[("read_document", {"path": "计划/方案.md"})]), reply(calls=[edit]), reply("卡已发"))
+        change = self.results[-1]
+        self.plan.write_text("# 方案\n别人改过\n", encoding="utf-8")
+        self.assertEqual("error", self.press("file_change_approve", change)["toast"]["type"])   # 读后又被改过，不写
+        self.assertEqual("# 方案\n别人改过\n", self.plan.read_text(encoding="utf-8"))
+
+    def test_overwrite_needs_the_whole_file_read(self):
+        self.mode("confirm")
+        write = ("write_file", {"path": "计划/方案.md", "content": "新\n"})
+        self.converse(reply(calls=[write]), reply("已存在"))
+        self.assertEqual("conflict", self.results[0]["error"])
+        self.converse(reply(calls=[("read_document", {"path": "计划/方案.md", "offset": 3})]), reply(calls=[write]), reply("x"))
+        self.assertIn("只读了一部分", self.results[-1]["message"])
+        self.converse(reply(calls=[("read_document", {"path": "计划/方案.md"})]), reply(calls=[write]), reply("x"))
+        self.assertEqual("修改", self.results[-1]["action_name"])
+
+    def test_delete_and_asking_what_happened(self):
+        self.mode("confirm")
+        self.converse(reply(calls=[("delete_file", {"path": "计划/方案.md"})]), reply("卡已发"))
+        self.assertTrue(self.plan.exists())
+        self.press("file_change_approve", self.results[0])
+        self.assertFalse(self.plan.exists())
+        self.converse(reply(calls=[("list_file_changes", {})]), reply("移走了"))
+        self.assertEqual(["已写入"], [c["status_name"] for c in self.results[0]["items"]])
+
+    def test_tools_and_rules_follow_the_project_setting(self):
+        writers = {"write_file", "edit_file", "delete_file", "list_file_changes"}
+        self.converse(reply("好"))
+        self.assertFalse(writers & self.tools)
+        self.assertIn("preview_edit", self.tools)
+        self.assertIn("没有接受或保存的入口", self.system)
+        self.mode("confirm")
+        self.converse(reply("好"))
+        self.assertLessEqual(writers, self.tools)
+        self.assertNotIn("preview_edit", self.tools)
+        self.assertIn("能改文件的项目：719", self.system)
+        for who, chat in (("member", "p2p"), ("pm", "group")):
+            self.converse(reply("好"), user=who, chat_type=chat)
+            self.assertFalse((writers | {"preview_edit"}) & self.tools)
+            self.assertNotIn("改项目文件", self.system)
+
+    def test_excluded_paths_and_audit(self):
+        self.mode("confirm")
+        self.converse(reply(calls=[("write_file", {"path": "personal/a.md", "content": "机密正文"}),
+                                   ("write_file", {"path": "b.md", "content": "机密正文"})]), reply("x"))
+        self.assertEqual(["excluded", None], [r.get("error") for r in self.results])
+        with contextlib.closing(sqlite3.connect(db.DB_PATH)) as conn:
+            traces = conn.execute("SELECT args FROM agent_traces WHERE tool='write_file'").fetchall()
+        self.assertEqual(2, len(traces))
+        self.assertNotIn("机密正文", str(traces))
+
+    def test_preview_is_a_code_block_and_says_it_cannot_be_accepted(self):
+        result = self.converse(reply(calls=[("preview_edit", {"path": "计划/方案.md", "before": "NFS", "after": "SMB"})]),
+                               reply("见差异"))
+        self.assertIn("```diff\n--- 计划/方案.md", result.text)
+        self.assertIn("不能接受或保存", self.results[0]["note"])
+        self.assertEqual("见差异", support.agent.marks.strip(result.text)[0])
 
 
 if __name__ == "__main__":

@@ -55,7 +55,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 入口：`main._agent_turn` → `ai_client.converse` → `agent.respond` → `agent.run_loop`。私聊、群聊、澄清卡回调、定时任务都走这里；后台任务和子代理走 `agent.run_task`（只读工具、独立上下文）。
 - 身份：模型循环里管理员按 PM 取数，唯一转换点是 `agent.Ctx.__post_init__` 调用 `access.agent_identity`；MCP 入口（`mcp_server._caller`）同样先经 `access.agent_identity` 按本人项目的 PM 取数。对话、续跑、定时任务、MCP 和子代理用本人绑定项目；管理员用 `/workspace task|compare` 命令发起的后台任务用任务项目（`Ctx.scope_project`）。工具内重读用户走 `agent_tools._current_user`，历史回放 `agent.history_messages` 同样先转换。命令、卡片、Web 后台、收件分拣和洗盘/早报仍按真实角色，`access.py` 中的管理员分支服务这些入口。
 - 未绑定项目：非管理员（以及模型循环里未绑定的管理员）解析为 `access.UNBOUND_PROJECT`（「默认」，2026-12-02 起是已关闭、不存数据的保留项目）。不能用空值代替，台账查询把空项目当作全部项目。`agent_tools.resolve_project` 对它返回 `not_bound`，系统提示写明未绑定；项目命令（`/schedule /risk /review /status /note /todo`）和项目类菜单回复先 `/start` 绑定；公司组织结构仍可用 `query_people` 查。「默认」不能 `/join`、不能重新开启、不参与分拣。
-- `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`、`preview_edit`）、台账工具（`query_todos`、`query_facts`，经操作层查询，带 `scope` 参数：默认当前项目并告诉模型还有哪些项目没查，`all` 查全部有权限的项目）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
+- `agent_tools.py` 注册文件工具（`list_directory`、`find_files`、`read_document`、`search_text`、`workspace_status`；打开了写入的项目有 `write_file`、`edit_file`、`delete_file`、`list_file_changes`，没打开的只有 `preview_edit`）、台账工具（`query_todos`、`query_facts`，经操作层查询，带 `scope` 参数：默认当前项目并告诉模型还有哪些项目没查，`all` 查全部有权限的项目）、会议工具（`find_meetings`、`read_meeting`）、人员工具（`query_people`）及交互工具（`propose_ledger_changes`、`schedule_task`、`ask_user`、`update_plan`、`load_skill`、`delegate`、`start_background_task`）。会议工具供 PM 和管理员私聊使用。人员工具也向成员和绑定项目的群聊提供。
 - 技能：`skills/*.md`（frontmatter 含 name、description、可选 roles），名称进系统提示，全文用 `load_skill`。
 - 系统提示注入角色、规则、时间、可访问项目、预设假设和台账概况（`db.get_context_overview`）。PM 和管理员私聊还会注入本人可见的近期会议概况（`meetings.overview`）。人员详情由 `query_people` 按需查。`agent_context=full` 可恢复整份台账注入。
 - 历史：`conversations` 的 `project`、`uses_files`、`trace` 列；`agent.history_messages` 按当前权限过滤并附工具轨迹；`conversation_summaries` 保存窗口外对话的摘要。回放时用户消息带北京时间的发送时间。
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.29.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.30.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -322,7 +322,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
 
-**file_changes**（v1.28.0）：`id（W12）/ project / directory / path / action(create|write|delete|restore) / status(pending|applying|applied|rejected|expired|failed) / before_version / after_version / before_data（改前内容，zlib，默认留 90 天）/ after_data（待写内容，写完清掉）/ diff / reason / restores / requested_by / via / mode / decided_by / error / created_at / finished_at`，外部 AI 改项目文件的每一次。
+**file_changes**（v1.28.0）：`id（W12）/ project / directory / path / action(create|write|delete|restore) / status(pending|applying|applied|rejected|expired|failed) / before_version / after_version / before_data（改前内容，zlib，默认留 90 天）/ after_data（待写内容，写完清掉）/ diff / reason / restores / requested_by / via / mode / decided_by / error / created_at / finished_at`，AI（MCP 和对话）改项目文件的每一次。
 
 **project_workspaces**：`project_id / node / root_alias / model_read / excludes / owner / absorb_skips / write_mode(off|confirm|direct，v1.28.0) / updated_at`，每个项目唯一生效的工作区配置。`owner` 为资料作者 open_id（资料里的「我」按此人理解，空则取项目唯一的 PM 或管理员，否则不认定），`absorb_skips` 为不吸收清单（JSON 模式列表，规则同 `excludes`，对话里仍可读）。
 
@@ -487,7 +487,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - 管理员看全部项目；PM 只看、只改自己负责的项目（`access.projects_of`，含另外加入的项目）：知识库、待办、项目档案（含项目背景）、用户列表、概览统计。点名别的项目或改别的项目的条目返回 403。
 - 新建事项、待办时项目必填，经 `access.check_project` 检查（「默认」和关闭的项目返回 400）；条目所属的项目不能在后台改（传了不同的 `project` 返回 400）。
 - 部门、全局、客户范围的预设 PM 只读；应用日志、组织、配置、新建项目、改用户只给管理员。改用户检查角色、状态和项目，不能在后台改自己的角色或状态。
-- 工作区设置（v1.29.0）只给管理员；外部 AI 的文件改动记录给项目的 PM 和管理员，查看、同意、拒绝、撤回都走 `file.*` 操作。
+- 工作区设置（v1.29.0）只给管理员；AI 的文件改动记录给项目的 PM 和管理员，查看、同意、拒绝、撤回都走 `file.*` 操作。
 - 测试：`tests/test_admin_scope.py`。新增后台接口时用 `Depends(staff_user)` 并按项目过滤，或 `Depends(active_admin)`；不要再用只看会话的 `require_auth` 取数据。
 
 ### 注册与加入项目
@@ -605,7 +605,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /workspace ls|find|read|status|fields|todo 项目 ...
 /workspace task 项目 文件 | 问题   /workspace compare 项目 文件一 | 文件二 | 问题
 /workspace jobs|result|cancel 项目 [ID]
-/workspace changes 项目 [W编号]   外部 AI 改过的文件；带编号出卡片，可同意、拒绝、撤回
+/workspace changes 项目 [W编号]   AI 改过的文件；带编号出卡片，可同意、拒绝、撤回
 ```
 
 ### 管理员专用
@@ -614,7 +614,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /admin trace [轮数]                     最近几轮 AI 对话的工具调用轨迹（不含正文）
 /workspace bind|unbind 项目 [NAS 路径]
 /workspace model 项目 on|off            是否允许模型读取项目文件名和正文
-/workspace write 项目 off|confirm|direct  外部 AI（MCP）能不能改项目文件，默认 off；还要有可写挂载
+/workspace write 项目 off|confirm|direct  AI（对话和 MCP）能不能改项目文件，默认 off；还要有可写挂载；对话里总要确认
   （model、write、exclude 在后台「配置 → 项目工作区」也能改，v1.29.0，共用 workspace.configure）
 /workspace exclude 项目 [add|remove 模式]  敏感排除规则（默认已排除 personal/私人/个人 等）
 

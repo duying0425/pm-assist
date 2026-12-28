@@ -565,8 +565,9 @@ PM 助理可以接到 claude.ai、Claude Code、Codex 这类支持 MCP 的 AI �
 | 管理员：设置资料作者 | `/absorb owner 719 姓名`（`-` 恢复默认） |
 | 让助手读新资料、提出台账更新（私聊） | 每天的确认卡点「开始吸收」；或 `/absorb run 719 [目录或文件]` |
 | 查看项目工作区配置 | `/workspace status 719` |
-| 看外部 AI 改过哪些项目文件，同意、拒绝或撤回 | 后台「项目 → AI 改过的文件」；或 `/workspace changes 719`、`/workspace changes 719 W12` |
-| 管理员：外部 AI 能不能改项目文件（关闭 / 逐次确认 / 直接写入） | 后台「配置 → 项目工作区 → 设置」；或 `/workspace write 719 off\|confirm\|direct` |
+| 看 AI 改过哪些项目文件，同意、拒绝或撤回 | 后台「项目 → AI 改过的文件」；或 `/workspace changes 719`、`/workspace changes 719 W12` |
+| 让 PM 助理新建、修改或删除项目文件（项目要先打开写入） | 私聊直接说，如「在 02每日/1228 下建一份测试.md，写……」；收到确认卡后点「同意写入」才生效，写入后可在卡上撤回 |
+| 管理员：AI 能不能改项目文件（关闭 / 逐次确认 / 直接写入） | 后台「配置 → 项目工作区 → 设置」；或 `/workspace write 719 off\|confirm\|direct` |
 | 管理员：开关模型读取 / 维护排除目录 | 同上；或 `/workspace model 719 on\|off`、`/workspace exclude 719 add\|remove 模式` |
 | 管理员：查看最近的工具调用轨迹 | `/admin trace [轮数]` |
 | 管理员维护人员别名 | `/admin org alias 姓名 [别名1,别名2]` |

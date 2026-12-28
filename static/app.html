@@ -25,7 +25,7 @@
   .card .row { display:flex; gap:8px; align-items:center; padding:6px 0; border-bottom:1px dashed var(--line); }
   .card .row > div { flex:1; }
   .card hr { border:0; border-top:1px solid var(--line); margin:8px 0; }
-  .card pre.code { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; max-height:360px; overflow:auto; margin:8px 0; }
+  pre.code { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; max-height:360px; overflow:auto; margin:8px 0; }
   .card .head { font-weight:600; margin-top:8px; }
   .tone-blue h4,.tone-wathet h4 { background:#e1eaff; } .tone-green h4,.tone-turquoise h4 { background:#d9f5d6; }
   .tone-yellow h4,.tone-orange h4 { background:#fff3d6; } .tone-red h4 { background:#fde2e2; }
@@ -90,7 +90,10 @@ const log = $("#log");
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 // 有限 Markdown：加粗、行内代码、换行；其余原样显示
-function md(s) { return esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\n/g, "<br>"); }
+function md(s) {   // 代码块原样显示，其余只认粗体、行内代码和换行
+  return esc(s).split(/```\w*\n([\s\S]*?)\n```/).map((part, i) => i % 2 ? `<pre class="code">${part}</pre>` : inline(part)).join("");
+}
+function inline(s) { return s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\n/g, "<br>"); }
 
 async function api(path, body) {
   const opt = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};

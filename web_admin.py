@@ -293,7 +293,7 @@ def api_configure_workspace(project_id: int, data: WorkspaceChange, user: dict =
     return {"message": message or "没有改动。"}
 
 
-# 外部 AI 改过的项目文件：查看、同意、拒绝、撤回都走操作层（ops_files.py），权限和审计在那里。
+# AI 改过的项目文件：查看、同意、拒绝、撤回都走操作层（ops_files.py），权限和审计在那里。
 _CHANGE_ACTIONS = {"approve": "file.approve", "reject": "file.reject", "restore": "file.restore"}
 
 

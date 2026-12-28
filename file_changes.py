@@ -6,6 +6,8 @@
 * ``confirm``：先发确认卡给提出改动的人（飞书或网页），点「同意写入」才写；
 * ``direct``：记下后马上写。
 
+PM 助理自己在对话里提出的改动（via="agent"）不看方式，一律等人确认。
+
 写入时按当时的权限、绑定、排除规则和文件版本重新核对；文件被改过就不写，记为失败。
 改前内容留作备份（KEEP_DAYS），撤回也是一条新的改动，同样核对版本。真正动文件的只有 workspace_write.py。
 """
@@ -34,7 +36,7 @@ KEEP_DAYS = settings.define(
     description="AI 改动项目文件前的内容保留多久，期内可以撤回。改动记录本身一直保留；移到回收目录的文件不自动清理。")
 PENDING_DAYS = 7
 MAX_BYTES = 2 * 1024 * 1024
-DIFF_CHARS, DIFF_SHOWN = 200_000, 20_000     # 存多少、给外部 AI 看多少
+DIFF_CHARS, DIFF_SHOWN = 200_000, 20_000     # 存多少、给 AI 看多少
 CARD_BYTES = 27000                           # 飞书单卡约 30 KB 上限（同 bootstrap_cards.py）
 TOAST_CHARS = 200
 
@@ -61,12 +63,17 @@ def write_scope(user: dict, project: str) -> workspace.Scope:
     return scope
 
 
+def writable_projects(names) -> list[str]:
+    """这些项目里哪些模型可读、又打开了写入，按给的顺序。挂载等到提交时由 write_scope 核对。"""
+    saved = workspace.bindings()
+    opened = {project_id for project_id, binding in saved.items() if binding["write_mode"] != "off"}
+    return [name for name in workspace.file_projects(names, saved) if db.get_project_by_name(name)["id"] in opened]
+
+
 def can_write_anywhere(user: dict) -> bool:
-    """有没有一个项目打开了写入（没有就不给外部 AI 列出写工具）。"""
-    if not access.is_active_staff(user):
-        return False
-    opened = {project_id for project_id, binding in workspace.bindings().items() if binding["write_mode"] != "off"}
-    return any(project["id"] in opened and access.can_use_project(user, project["name"]) for project in db.list_projects())
+    """有没有一个项目打开了写入（没有就不给 AI 列出写工具）。"""
+    return access.is_active_staff(user) and bool(writable_projects(
+        project["name"] for project in db.list_projects() if access.can_use_project(user, project["name"])))
 
 
 # ── 内容 ────────────────────────────────────────────────────────
@@ -262,8 +269,9 @@ def _exists(scope, path) -> bool:
 
 
 def _submit(user, scope, path, action, *, via, **fields) -> dict:
-    """记下改动；按项目的方式等确认或马上写。人在卡片、命令、后台里自己做的，这一下就是确认。"""
-    confirm = scope.write_mode == "confirm" and via not in ("card", "command", "web")
+    """记下改动；按项目的方式等确认或马上写。人在卡片、命令、后台里自己做的，这一下就是确认；
+    PM 助理在对话里提出的（agent）总要确认。"""
+    confirm = via == "agent" or (scope.write_mode == "confirm" and via not in ("card", "command", "web"))
     fields["reason"] = " ".join((fields.get("reason") or "").split())[:200]
     change_id = db.add_file_change(project=scope.project["name"], directory=scope.directory, path=path, action=action,
                                    status="pending", requested_by=user["open_id"], via=via, mode=scope.write_mode,
@@ -371,7 +379,7 @@ def prune() -> None:
 # ── 展示 ────────────────────────────────────────────────────────
 
 def describe(change: dict, *, with_diff: bool = False) -> dict:
-    """给外部 AI 和命令看的一条改动。"""
+    """给 AI 和命令看的一条改动。"""
     people = {key: (db.get_user(change[key]) or {}).get("name") or change[key]
               for key in ("requested_by", "decided_by") if change[key]}
     out = {"id": ref(change["id"]), "project": change["project"], "path": change["path"],
@@ -399,8 +407,8 @@ def _build_card(change: dict, shown: str, cut: int) -> dict:
     lines = [f"**{ACTIONS[change['action']]}** `{change['path']}`"]
     if change["reason"]:
         lines.append(f"说明：{change['reason']}")
-    lines.append(f"{ref(number)} · 由{asker}的 AI 客户端提出 · {change['created_at'][:16]}" if change["via"] == "mcp"
-                 else f"{ref(number)} · 由{asker}提出 · {change['created_at'][:16]}")
+    source = {"mcp": f"由{asker}的 AI 客户端提出", "agent": f"PM 助理按{asker}的对话提出"}.get(change["via"], f"由{asker}提出")
+    lines.append(f"{ref(number)} · {source} · {change['created_at'][:16]}")
     if status == "pending":
         lines.append("还没有写入，原文件没动。")
     elif change["error"]:

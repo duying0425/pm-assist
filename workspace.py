@@ -62,7 +62,7 @@ _WORKSPACE_HELP = (
     "- `/workspace read 项目 [--page 页码] 相对路径` 分页读取文本文件\n"
     "- `/workspace fields 项目` 查看台账字段及含义\n"
     "- `/workspace todo 项目 待办ID` 查看指定待办\n"
-    "- `/workspace changes 项目 [W编号]` 查看外部 AI 改过的文件；带编号可确认、拒绝或撤回\n\n"
+    "- `/workspace changes 项目 [W编号]` 查看 AI 改过的文件；带编号可确认、拒绝或撤回\n\n"
     "**后台文件任务（私聊）**\n\n"
     "- `/workspace task 项目 文件相对路径 | 问题` 后台处理一份文件\n"
     "- `/workspace compare 项目 文件一 | 文件二 | 问题` 后台对照两份文件，可在问题前加 `| 文件三`\n"
@@ -75,7 +75,7 @@ _WORKSPACE_ADMIN_HELP = (
     "- `/workspace bind 项目 NAS绝对路径` 绑定项目工作区\n"
     "- `/workspace unbind 项目` 解除工作区绑定并清除该项目的后台文件任务\n"
     "- `/workspace model 项目 on|off` 开关模型读取项目文件的权限\n"
-    "- `/workspace write 项目 off|confirm|direct` 外部 AI 能不能改项目文件：关闭、逐次确认、直接写入\n"
+    "- `/workspace write 项目 off|confirm|direct` AI 能不能改项目文件：关闭、逐次确认、直接写入（直接写入只对外部 AI 有效，对话里总要确认）\n"
     "- `/workspace exclude 项目` 查看敏感排除规则\n"
     "- `/workspace exclude 项目 add|remove 模式` 添加或移除排除规则"
 )
@@ -95,7 +95,7 @@ _KINDS = {
     ".gif": "image", ".zip": "archive", ".7z": "archive", ".rar": "archive",
 }
 TEXT_KINDS = {"markdown", "text", "table"}
-# 外部 AI 改项目文件的方式，按项目由管理员设（/workspace write）；默认关闭
+# AI（对话和 MCP）改项目文件的方式，按项目由管理员设（/workspace write）；默认关闭
 WRITE_MODES = {"off": "不能改", "confirm": "逐次确认后写入", "direct": "直接写入"}
 ADMIN_WRITE_MODES = ("off", "confirm")     # 后台只提供这两种（2026-12-25 定：改文件要审批，direct 不启用）
 MAX_EXCLUDES = 50
@@ -508,7 +508,7 @@ def write_problem(directory):
 def configure(user, project_name, *, model_read=None, write_mode=None, exclude_add=(), exclude_remove=()):
     """改一个项目的工作区设置，/workspace 命令和后台共用：先全部检查，再一次写入。返回说明，每项一行。
 
-    write_mode 是外部 AI（MCP）改项目文件的方式；目录要另有可写挂载才真能写（workspace_write.writable_root）。
+    write_mode 是 AI（对话和 MCP）改项目文件的方式；目录要另有可写挂载才真能写（workspace_write.writable_root）。
     排除规则按增减改，不整份覆盖：两个人先后保存时，不会把对方刚加的规则冲掉。"""
     if write_mode is not None and write_mode not in WRITE_MODES:
         raise WorkspaceError("请写 off（关闭）、confirm（逐次确认）或 direct（直接写入）。", code="invalid_argument")
@@ -524,7 +524,7 @@ def configure(user, project_name, *, model_read=None, write_mode=None, exclude_a
             lines.append(f"{name}：{'允许' if model_read else '不允许'}模型读取项目文件名和正文。")
         if write_mode is not None:
             db.set_workspace_write_mode(*where, write_mode, conn=conn)
-            lines.append(f"{name}：外部 AI 改项目文件 → {WRITE_MODES[write_mode]}。")
+            lines.append(f"{name}：AI 改项目文件 → {WRITE_MODES[write_mode]}。")
         if exclude_add or exclude_remove:
             current = _excludes(conn, where)
             kept = [p for p in current if p not in exclude_remove or p in exclude_add]
@@ -1149,7 +1149,7 @@ def query(user, operation, project_name, argument="", *, chat_id=""):
             f"{project['name']} · NAS · {directory}（{state}）",
             "可按文件名、目录名和日期查找整个绑定目录，读取其中的文本文件",
             "模型读取：" + ("已开启（可接收文件名和正文）" if binding["model_read"] else "未开启（仅 /workspace 命令可查看）"),
-            "外部 AI 改文件：" + WRITE_MODES[binding["write_mode"]],
+            "AI 改文件：" + WRITE_MODES[binding["write_mode"]],
             "敏感排除：" + excludes,
             f"绑定更新时间 {binding['updated_at']} UTC · 本次检查 {now}"])
     scope = scope_for(user, project["name"])
