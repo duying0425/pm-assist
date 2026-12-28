@@ -485,6 +485,7 @@ class ConfirmTests(FileCase):
         block = next(e["content"] for e in rendered["body"]["elements"] if e.get("content", "").startswith("```diff"))
         self.assertEqual(2, block.count("```"))
 
+
 class ChatTests(FileCase):
     """对话里的模型改文件：和 MCP 同一条路，但一律等人在确认卡上点。"""
 
@@ -501,6 +502,7 @@ class ChatTests(FileCase):
         self.results = list(support.tool_messages(api.await_args_list[-1].kwargs["messages"]).values())
         return result
 
+    @unittest.skipUnless(LINUX, "写入只在 Linux 上可用")
     def test_new_file_waits_for_the_card_then_is_written(self):
         for mode in ("confirm", "direct"):          # 设成直接写入，对话里照样要确认
             self.mode(mode)
@@ -518,6 +520,7 @@ class ChatTests(FileCase):
             self.assertEqual("success", self.press("file_change_approve", self.results[0])["toast"]["type"])
             self.assertEqual("测试\n", (self.root / path).read_text(encoding="utf-8"))
 
+    @unittest.skipUnless(LINUX, "写入只在 Linux 上可用")
     def test_edit_uses_the_version_read_in_this_turn(self):
         self.mode("confirm")
         edit = ("edit_file", {"path": "计划/方案.md", "edits": [{"before": "NFS", "after": "SMB"}], "reason": "改协议"})
@@ -530,6 +533,7 @@ class ChatTests(FileCase):
         self.assertEqual("error", self.press("file_change_approve", change)["toast"]["type"])   # 读后又被改过，不写
         self.assertEqual("# 方案\n别人改过\n", self.plan.read_text(encoding="utf-8"))
 
+    @unittest.skipUnless(LINUX, "写入只在 Linux 上可用")
     def test_overwrite_needs_the_whole_file_read(self):
         self.mode("confirm")
         write = ("write_file", {"path": "计划/方案.md", "content": "新\n"})
@@ -540,6 +544,7 @@ class ChatTests(FileCase):
         self.converse(reply(calls=[("read_document", {"path": "计划/方案.md"})]), reply(calls=[write]), reply("x"))
         self.assertEqual("修改", self.results[-1]["action_name"])
 
+    @unittest.skipUnless(LINUX, "写入只在 Linux 上可用")
     def test_delete_and_asking_what_happened(self):
         self.mode("confirm")
         self.converse(reply(calls=[("delete_file", {"path": "计划/方案.md"})]), reply("卡已发"))
@@ -565,6 +570,7 @@ class ChatTests(FileCase):
             self.assertFalse((writers | {"preview_edit"}) & self.tools)
             self.assertNotIn("改项目文件", self.system)
 
+    @unittest.skipUnless(LINUX, "写入只在 Linux 上可用")
     def test_excluded_paths_and_audit(self):
         self.mode("confirm")
         self.converse(reply(calls=[("write_file", {"path": "personal/a.md", "content": "机密正文"}),
