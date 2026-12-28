@@ -269,6 +269,51 @@ def api_set_workspace(project_id: int, data: WorkspaceSelection, user: dict = De
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class WorkspaceChange(BaseModel):
+    """只带要改的字段。排除规则传增减，不传整份。"""
+    model_read: bool | None = None
+    write_mode: str | None = None
+    exclude_add: list[str] = []
+    exclude_remove: list[str] = []
+
+
+@router.patch("/api/workspaces/{project_id}")
+def api_configure_workspace(project_id: int, data: WorkspaceChange, user: dict = Depends(workspace_admin)):
+    project = db.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    if data.write_mode is not None and data.write_mode not in workspace.ADMIN_WRITE_MODES:
+        raise HTTPException(status_code=400, detail="后台只能选关闭或逐次确认。")
+    try:
+        message = workspace.configure(user, project["name"], **data.model_dump())
+    except workspace.WorkspaceError as exc:
+        raise HTTPException(status_code=400, detail=f"{exc}{exc.hint}") from exc
+    if message:
+        log.info("workspace %s by %s: %s", project["name"], user["open_id"], message.replace("\n", " / "))
+    return {"message": message or "没有改动。"}
+
+
+# 外部 AI 改过的项目文件：查看、同意、拒绝、撤回都走操作层（ops_files.py），权限和审计在那里。
+_CHANGE_ACTIONS = {"approve": "file.approve", "reject": "file.reject", "restore": "file.restore"}
+
+
+@router.get("/api/projects/{name}/file-changes")
+def api_file_changes(name: str, user: dict = Depends(staff_user)):
+    return _op("file.history", {"project": name, "limit": 50}, user)
+
+
+@router.get("/api/file-changes/{change_id}")
+def api_file_change(change_id: int, user: dict = Depends(staff_user)):
+    return _op("file.history", {"id": change_id}, user)
+
+
+@router.post("/api/file-changes/{change_id}/{action}")
+def api_decide_file_change(change_id: int, action: str, user: dict = Depends(staff_user)):
+    if action not in _CHANGE_ACTIONS:
+        raise HTTPException(status_code=404, detail="没有这个操作。")
+    return _op(_CHANGE_ACTIONS[action], {"id": change_id}, user)
+
+
 @router.get("/api/workspace-directories")
 def api_workspace_directories(path: str = "", user: dict = Depends(workspace_admin)):
     try:

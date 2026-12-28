@@ -221,6 +221,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
       <span class="toolbar-label">项目</span>
       <select id="proj-pick" onchange="loadProjectPage(true)"></select>
       <button class="btn" onclick="loadProjectPage()">刷新</button>
+      <button class="btn" onclick="curProj()&&showFileChanges(curProj())">AI 改过的文件</button>
     </div>
     <p class="org-meta" style="margin:-4px 0 10px">项目档案只放框架信息（定位、客户、阶段、目标、范围、关注点等），助手对话时会参考；里程碑、风险、待办仍记在台账里。干系人是人员树里的人在本项目的角色，影响力只有本项目 PM 和管理员看得到。</p>
     <div id="ob-started" class="table-wrap" style="margin:0 0 14px" hidden><table>
@@ -361,7 +362,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         <button class="btn btn-sm" onclick="loadWorkspaces()">刷新</button>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>项目</th><th>当前绑定</th><th>模型读取 · 敏感排除</th><th>NAS 目录路径</th><th>操作</th></tr></thead>
+        <thead><tr><th>项目</th><th>当前绑定</th><th>AI 读写 · 敏感排除</th><th>NAS 目录路径</th><th>操作</th></tr></thead>
         <tbody id="workspace-rows"></tbody>
       </table></div>
       <p id="workspace-result" role="status" style="margin:8px 0;color:var(--muted)"></p>
@@ -805,12 +806,7 @@ async function loadWorkspaces(){
     const row = tbody.insertRow();
     row.insertCell().textContent = project.name;
     row.insertCell().textContent = project.path ? project.path+' · '+project.status : project.status;
-    // 修改方式：飞书私聊 /workspace model 项目 on|off、/workspace exclude 项目 add|remove 模式、
-    // /workspace write 项目 off|confirm|direct
-    row.insertCell().textContent = project.path
-      ? (project.model_read ? '已开启' : '未开启') + ' · ' +
-        [...(data.default_excludes||[]), ...(project.excludes||[])].join('、') + ' · 外部 AI 改文件：' + project.write_mode
-      : '—';
+    row.insertCell().append(...workspaceSummary(project,data));
     const input = document.createElement('input');
     input.type = 'text';
     input.setAttribute('aria-label',project.name+' 的 NAS 路径');
@@ -846,6 +842,86 @@ async function loadWorkspaces(){
     row.insertCell().append(button,remove);
   }
   document.getElementById('workspace-settings').hidden = false;
+}
+
+// 「AI 读写 · 敏感排除」一格：现状、为什么还写不了、设置和改动记录两个按钮。规则在后端 workspace.configure。
+function workspaceSummary(project,data){
+  if(!project.path) return ['—'];
+  const line = (text,color) => { const p=document.createElement('div'); p.textContent=text; p.style.cssText='font-size:12px;overflow-wrap:anywhere'+(color?';color:'+color:''); return p; };
+  const mode = data.write_modes.find(m=>m.value===project.write_mode);
+  const lines = [
+    line('模型读取：'+(project.model_read?'允许':'不允许')),
+    line('外部 AI 改文件：'+(mode?mode.label:project.write_mode)),
+  ];
+  if(project.write_mode!=='off' && !project.model_read) lines.push(line('现在还写不了：没有允许模型读取。','#92400e'));
+  else if(project.write_mode!=='off' && project.write_problem) lines.push(line('现在还写不了：'+project.write_problem,'#92400e'));
+  lines.push(line('排除：'+[...data.default_excludes,...project.excludes].join('、'),'var(--muted)'));
+  const bar = document.createElement('div');
+  bar.style.cssText = 'display:flex;gap:4px;margin-top:4px';
+  for(const [label,run] of [['设置',()=>editWorkspace(project,data)],['改动记录',()=>showFileChanges(project.name)]]){
+    const b = document.createElement('button');
+    b.className = 'btn btn-sm'; b.textContent = label; b.onclick = run;
+    bar.append(b);
+  }
+  return [...lines,bar];
+}
+function editWorkspace(project,data){
+  const modes = data.write_modes.filter(m=>m.offered||m.value===project.write_mode);
+  openModal(project.name+' · 工作区设置',`
+    <div class="fg"><label for="ws-read">模型读取项目文件</label>
+      <select id="ws-read"><option value="1"${project.model_read?' selected':''}>允许</option><option value="0"${project.model_read?'':' selected'}>不允许</option></select>
+      <p class="org-meta">不允许时，对话、资料吸收和外部 AI 都读不到这个项目的文件名和正文，也就不能改文件。</p></div>
+    <div class="fg"><label for="ws-write">外部 AI 改文件</label>
+      <select id="ws-write">${modes.map(m=>`<option value="${escA(m.value)}"${m.value===project.write_mode?' selected':''}>${esc(m.label)}</option>`).join('')}</select>
+      <p class="org-meta">「逐次确认」：每次改动先发确认卡，本人或同项目的 PM、管理员点「同意写入」才写。</p>
+      ${project.write_problem?`<p style="font-size:12px;color:#92400e">打开了也还写不了：${esc(project.write_problem)}可写挂载要在服务器上加。</p>`:''}</div>
+    <div class="fg"><label for="ws-excludes">敏感排除规则（每行一条）</label>
+      <textarea id="ws-excludes" rows="5">${esc(project.excludes.join('\n'))}</textarea>
+      <p class="org-meta">不含 / 的匹配任一级目录或文件名，含 / 的从项目根目录匹配，可用 *。始终排除：${esc(data.default_excludes.join('、'))}。</p></div>`,
+  async()=>{
+    const change = {}, typed = document.getElementById('ws-excludes').value.split('\n').map(s=>s.trim()).filter(Boolean);
+    const read = document.getElementById('ws-read').value==='1', mode = document.getElementById('ws-write').value;
+    if(read!==project.model_read) change.model_read = read;
+    if(mode!==project.write_mode) change.write_mode = mode;
+    change.exclude_add = typed.filter(p=>!project.excludes.includes(p));
+    change.exclude_remove = project.excludes.filter(p=>!typed.includes(p));
+    const result = await api('PATCH','/workspaces/'+project.id,change);
+    document.getElementById('workspace-result').textContent = result.message;
+    await loadWorkspaces();
+  });
+}
+
+// 外部 AI 改过的项目文件（「配置」页和「项目」页共用）。能不能看、能不能撤回由后端判断。
+const CHANGE_STATUS_S = {pending:['#dbeafe','#1e40af'],applying:['#dbeafe','#1e40af'],applied:['#d1fae5','#065f46'],failed:['#fee2e2','#991b1b']};
+const changeBadge = c => bdg(c.status_name,...(CHANGE_STATUS_S[c.status]||['#f1f5f9','#64748b']));
+async function showFileChanges(name){
+  const {items} = await api('GET','/projects/'+encodeURIComponent(name)+'/file-changes');
+  openModal(name+' · 外部 AI 改过的文件',items.length?`<p class="org-meta" style="margin-bottom:8px">最近 ${items.length} 条</p>`+items.map(c=>`
+    <div style="padding:8px 0;border-top:1px solid var(--border)">
+      <div style="font-size:13px;overflow-wrap:anywhere">${changeBadge(c)} ${esc(c.action_name)} <strong>${esc(c.path)}</strong></div>
+      <div style="display:flex;align-items:center;gap:8px"><span class="org-meta" style="flex:1">${esc(c.id)} · ${esc(c.requested_by||'')} · ${esc(c.created_at.slice(0,16))}${c.reason?' · '+esc(c.reason):''}</span>
+        <button class="btn btn-sm" onclick="showFileChange(${Number(c.id.slice(1))})">详情</button></div>
+    </div>`).join(''):'<p style="font-size:13px;color:var(--muted)">还没有外部 AI 改动项目文件的记录。</p>',null);
+}
+async function showFileChange(id){
+  const c = await api('GET','/file-changes/'+id);
+  const buttons = c.status==='pending'
+    ? `<button class="btn btn-primary" onclick="decideFileChange(this,${id},'approve')">同意写入</button><button class="btn btn-danger-ghost" onclick="decideFileChange(this,${id},'reject')">拒绝</button>`
+    : c.can_restore ? `<button class="btn" onclick="decideFileChange(this,${id},'restore')">撤回这次改动</button>` : '';
+  openModal(c.id+' · '+c.action_name,`
+    <p style="overflow-wrap:anywhere">${changeBadge(c)} <strong>${esc(c.path)}</strong></p>
+    <p class="org-meta">提出：${esc(c.requested_by||'—')} · ${esc(c.created_at)}${c.decided_by?` · 处理：${esc(c.decided_by)}`:''}${c.restores?` · 撤回 ${esc(c.restores)}`:''}</p>
+    ${c.reason?`<p style="font-size:13px">说明：${esc(c.reason)}</p>`:''}
+    ${c.error?`<p style="font-size:13px;color:#991b1b">${esc(c.error)}</p>`:''}
+    ${c.diff?`<pre style="background:#f8fafc;border:1px solid var(--border);border-radius:6px;padding:10px;font-size:12px;max-height:45vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0">${esc(c.diff)}</pre>`:''}
+    ${c.diff_truncated?'<p style="font-size:12px;color:#92400e">差异太长，这里没显示完。</p>':''}
+    <div style="display:flex;gap:8px;margin-top:10px">${buttons}<button class="btn" data-name="${escA(c.project)}" onclick="showFileChanges(this.dataset.name)">返回列表</button></div>`,null);
+}
+async function decideFileChange(button,id,action){
+  if(action==='restore' && !confirm('撤回这次改动？文件会马上改回去；之后又被改过就不会撤。')) return;
+  button.disabled = true;
+  try{ const done = await api('POST',`/file-changes/${id}/${action}`); await showFileChange(Number(done.id.slice(1))); }
+  finally{ button.disabled = false; }
 }
 
 // 配置项全部来自后端各模块的 settings.define 声明：新增配置项不用改这里。

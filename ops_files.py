@@ -70,7 +70,9 @@ def _reader(principal) -> bool:
 
 
 def _writer(principal) -> bool:
-    return _reader(principal) and principal.via != "agent" and file_changes.can_write_anywhere(principal.user)
+    """外部 AI 只在有项目打开写入时才列出；人在后台点的一律放行，写不了的原因由 write_scope 说清楚。"""
+    return _reader(principal) and (principal.via == "web" or principal.via != "agent"
+                                   and file_changes.can_write_anywhere(principal.user))
 
 
 def _decider(principal) -> bool:
@@ -79,6 +81,11 @@ def _decider(principal) -> bool:
 
 def _scope(args, principal) -> workspace.Scope:
     return workspace.scope_for(principal.user, args["project"], for_model=True)
+
+
+def _history_scope(project, principal) -> workspace.Scope:
+    """改动记录：人在后台看不受「允许模型读取」限制（关掉模型读取以后仍要能查、能核对），给 AI 看的照旧。"""
+    return workspace.scope_for(principal.user, project, for_model=principal.via != "web")
 
 
 def _limit(args, default, most=100) -> int:
@@ -145,10 +152,10 @@ def read(args, principal):
 def history(args, principal):
     if "id" in args:
         change = _change(args["id"], principal)
-        scope = workspace.scope_for(principal.user, change["project"], for_model=True)
+        scope = _history_scope(change["project"], principal)
         workspace.check_relative(scope, change["path"])
         return file_changes.describe(change, with_diff=True)
-    scope = _scope(args, principal)
+    scope = _history_scope(args["project"], principal)
     path = workspace.check_relative(scope, args["path"]) if args.get("path") else ""
     limit = _limit(args, 20)
     rows = db.list_file_changes(project=scope.project["name"], path=path, limit=max(limit * 4, 200))

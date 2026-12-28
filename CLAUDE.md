@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.28.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.29.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -487,6 +487,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 - 管理员看全部项目；PM 只看、只改自己负责的项目（`access.projects_of`，含另外加入的项目）：知识库、待办、项目档案（含项目背景）、用户列表、概览统计。点名别的项目或改别的项目的条目返回 403。
 - 新建事项、待办时项目必填，经 `access.check_project` 检查（「默认」和关闭的项目返回 400）；条目所属的项目不能在后台改（传了不同的 `project` 返回 400）。
 - 部门、全局、客户范围的预设 PM 只读；应用日志、组织、配置、新建项目、改用户只给管理员。改用户检查角色、状态和项目，不能在后台改自己的角色或状态。
+- 工作区设置（v1.29.0）只给管理员；外部 AI 的文件改动记录给项目的 PM 和管理员，查看、同意、拒绝、撤回都走 `file.*` 操作。
 - 测试：`tests/test_admin_scope.py`。新增后台接口时用 `Depends(staff_user)` 并按项目过滤，或 `Depends(active_admin)`；不要再用只看会话的 `require_auth` 取数据。
 
 ### 注册与加入项目
@@ -614,6 +615,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /workspace bind|unbind 项目 [NAS 路径]
 /workspace model 项目 on|off            是否允许模型读取项目文件名和正文
 /workspace write 项目 off|confirm|direct  外部 AI（MCP）能不能改项目文件，默认 off；还要有可写挂载
+  （model、write、exclude 在后台「配置 → 项目工作区」也能改，v1.29.0，共用 workspace.configure）
 /workspace exclude 项目 [add|remove 模式]  敏感排除规则（默认已排除 personal/私人/个人 等）
 
 # 统一信息管理

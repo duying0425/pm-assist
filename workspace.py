@@ -97,6 +97,8 @@ _KINDS = {
 TEXT_KINDS = {"markdown", "text", "table"}
 # 外部 AI 改项目文件的方式，按项目由管理员设（/workspace write）；默认关闭
 WRITE_MODES = {"off": "不能改", "confirm": "逐次确认后写入", "direct": "直接写入"}
+ADMIN_WRITE_MODES = ("off", "confirm")     # 后台只提供这两种（2026-12-25 定：改文件要审批，direct 不启用）
+MAX_EXCLUDES = 50
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0e-\x1f]")
 _DATE8 = re.compile(r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)")
 _DATE4 = re.compile(r"(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])")
@@ -449,9 +451,12 @@ def overview(user):
         projects.append({"id": project["id"], "name": project["name"], "path": directory, "status": state,
                          "updated_at": binding.get("updated_at", ""),
                          "model_read": binding.get("model_read", False),
-                         "write_mode": WRITE_MODES[binding.get("write_mode", "off")],
+                         "write_mode": binding.get("write_mode", "off"),
+                         "write_problem": write_problem(directory) if directory else "",
                          "excludes": binding.get("excludes", [])})
-    return {"node": NODE, "projects": projects, "default_excludes": list(DEFAULT_EXCLUDES), "roots": [
+    return {"node": NODE, "projects": projects, "default_excludes": list(DEFAULT_EXCLUDES),
+            "write_modes": [{"value": mode, "label": label, "offered": mode in ADMIN_WRITE_MODES}
+                            for mode, label in WRITE_MODES.items()], "roots": [
         {"path": path, "status": mount_state(path)} for path in roots if user["role"] == "super_admin"
     ]}
 
@@ -490,42 +495,66 @@ def _binding_row(user, project_name):
     return project
 
 
-def set_model_read(user, project_name, enabled):
-    project = _binding_row(user, project_name)
-    with db.get_conn() as conn:
-        conn.execute("UPDATE project_workspaces SET model_read=? WHERE project_id=? AND node=?",
-                     (int(enabled), project["id"], NODE))
-    return f"{project_name}：{'允许' if enabled else '不允许'}模型读取项目文件名和正文。"
+def write_problem(directory):
+    """这个目录现在为什么写不了（没有可写挂载等）；写得了返回空串。"""
+    import workspace_write
+    try:
+        workspace_write.writable_root(directory)
+    except WorkspaceError as exc:
+        return str(exc)
+    return ""
 
 
-def set_write_mode(user, project_name, mode):
-    """外部 AI（MCP）改项目文件的方式。目录要另有可写挂载才真能写（workspace_write.writable_root）。"""
-    if mode not in WRITE_MODES:
+def configure(user, project_name, *, model_read=None, write_mode=None, exclude_add=(), exclude_remove=()):
+    """改一个项目的工作区设置，/workspace 命令和后台共用：先全部检查，再一次写入。返回说明，每项一行。
+
+    write_mode 是外部 AI（MCP）改项目文件的方式；目录要另有可写挂载才真能写（workspace_write.writable_root）。
+    排除规则按增减改，不整份覆盖：两个人先后保存时，不会把对方刚加的规则冲掉。"""
+    if write_mode is not None and write_mode not in WRITE_MODES:
         raise WorkspaceError("请写 off（关闭）、confirm（逐次确认）或 direct（直接写入）。", code="invalid_argument")
+    exclude_add = [_clean_pattern(p) for p in exclude_add]
+    exclude_remove = [_clean_pattern(p) for p in exclude_remove]
     project = _binding_row(user, project_name)
-    db.set_workspace_write_mode(project["id"], NODE, mode)
-    text = f"{project_name}：外部 AI 改项目文件 → {WRITE_MODES[mode]}。"
-    if mode != "off":
-        import workspace_write
-        try:
-            workspace_write.writable_root(bindings()[project["id"]]["path"])
-        except WorkspaceError as exc:
-            text += f"\n现在还写不了：{exc}"
-    return text
+    name, lines = project["name"], []
+    where = (project["id"], NODE)
+    with db.transaction(write=True) as conn:
+        if model_read is not None:
+            conn.execute("UPDATE project_workspaces SET model_read=? WHERE project_id=? AND node=?",
+                         (int(model_read), *where))
+            lines.append(f"{name}：{'允许' if model_read else '不允许'}模型读取项目文件名和正文。")
+        if write_mode is not None:
+            db.set_workspace_write_mode(*where, write_mode, conn=conn)
+            lines.append(f"{name}：外部 AI 改项目文件 → {WRITE_MODES[write_mode]}。")
+        if exclude_add or exclude_remove:
+            current = _excludes(conn, where)
+            kept = [p for p in current if p not in exclude_remove or p in exclude_add]
+            kept += [p for p in dict.fromkeys(exclude_add) if p not in kept]
+            if len(kept) > MAX_EXCLUDES and len(kept) > len(current):
+                raise WorkspaceError(f"敏感排除规则最多 {MAX_EXCLUDES} 条，没有保存。", code="invalid_argument",
+                                     hint="先删掉不用的规则，或用上级目录名合并几条。")
+            conn.execute("UPDATE project_workspaces SET excludes=? WHERE project_id=? AND node=?",
+                         (json.dumps(kept, ensure_ascii=False), *where))
+            lines.append(f"{name} 敏感排除规则：" + ("、".join(kept) if kept else "（只有默认的）"))
+    if write_mode not in (None, "off"):
+        problem = write_problem(bindings()[project["id"]]["path"])
+        if problem:
+            lines.append(f"现在还写不了：{problem}")
+    return "\n".join(lines)
+
+
+def _excludes(conn, where):
+    row = conn.execute("SELECT excludes FROM project_workspaces WHERE project_id=? AND node=?", where).fetchone()
+    try:
+        return [p for p in json.loads(row["excludes"] or "[]") if isinstance(p, str)]
+    except ValueError:
+        return []
 
 
 def set_excludes(user, project_name, op, pattern):
     project = _binding_row(user, project_name)
-    current = bindings()[project["id"]]["excludes"]
     if op in ("add", "remove"):
-        pattern = _clean_pattern(pattern)
-        if op == "add" and pattern not in current:
-            current = [*current, pattern][:50]
-        if op == "remove":
-            current = [p for p in current if p != pattern]
-        with db.get_conn() as conn:
-            conn.execute("UPDATE project_workspaces SET excludes=? WHERE project_id=? AND node=?",
-                         (json.dumps(current, ensure_ascii=False), project["id"], NODE))
+        configure(user, project_name, **{f"exclude_{op}": [pattern]})
+    current = bindings()[project["id"]]["excludes"]
     lines = [f"{project_name} 敏感排除规则", "默认：" + "、".join(DEFAULT_EXCLUDES)]
     lines.append("项目：" + ("、".join(current) if current else "（无）"))
     lines.append("不含 / 的模式匹配任一级目录或文件名，含 / 的模式从项目根目录匹配，可用 *。")
@@ -1195,9 +1224,9 @@ def command(open_id, text, chat_id=""):
     if op == "unbind" and not argument:
         return set_binding(user, project, None)
     if op == "model" and argument in ("on", "off"):
-        return set_model_read(user, project, argument == "on")
+        return configure(user, project, model_read=argument == "on")
     if op == "write" and argument:
-        return set_write_mode(user, project, argument)
+        return configure(user, project, write_mode=argument)
     if op == "changes":
         import file_changes
         return file_changes.command(user, project, argument)

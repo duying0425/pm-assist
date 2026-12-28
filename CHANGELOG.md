@@ -1,5 +1,13 @@
 # pm-assist 变更历史
 
+## v1.29.0 — 后台能改项目工作区设置、查看和撤回外部 AI 的文件改动
+
+- **设置**：后台「配置 → 项目工作区 · NAS」每个已绑定的项目多了「设置」：允许模型读取、外部 AI 改文件（不能改 / 逐次确认，后台不提供「直接写入」）、敏感排除规则。只给管理员。打开了但目录没有可写挂载时写明「现在还写不了」和原因。
+- **改动记录**：同一处的「改动记录」和「项目」页的「AI 改过的文件」列出最近 50 条，能看差异、同意、拒绝、撤回。项目的 PM 和管理员可用，走 `file.history` / `file.approve` / `file.reject` / `file.restore`，权限和审计在操作层；人在后台点撤回就是确认，不再发确认卡。关掉模型读取以后，后台照样能看记录（给 AI 看的不变）。
+- 规则只有一份：`/workspace model|write|exclude` 命令和后台都走 `workspace.configure`，先全部检查再一次写入。排除规则按增减保存，两人先后改不会互相冲掉；超过 50 条会报错，原来是悄悄丢掉多出来的。
+- 接口：`PATCH /admin/api/workspaces/{id}`、`GET /admin/api/projects/{name}/file-changes`、`GET /admin/api/file-changes/{id}`、`POST /admin/api/file-changes/{id}/approve|reject|restore`。
+- 没有数据迁移、没有新依赖，`.env` 和挂载不变，可以直接换回 1.28.0。
+
 ## v1.28.0 — 外部 AI 经 MCP 读写项目文件
 
 **上线记录（2026-12-28 16:07）**：镜像 `pm-assist:1.28.0-e2afc61`，发布目录 `releases/mcp-workspace-e2afc61`，上一版 `1.27.0-06696a6`。只换业务镜像，一次切换通过；`.env`、挂载、Hub、chatlog-mcp 都没动，没有数据迁移和新依赖。只上线了读：两个已绑定目录的项目 `write_mode` 都是 off，没有可写挂载。发布检查：978 项测试在 Linux 通过；线上库副本上经 MCP 操作列目录、查找、读文件（719、本田）正常，写入被拒，旧镜像能直接在新表结构上启动。上线后 `live.py` 通过，公网 `/mcp`、`/api/ingest` 返回 401。备份 `backups/20261228T080624Z-pre-mcp-workspace-0171mmyf`，回退在发布目录执行 `python3 ship.py rollback`。

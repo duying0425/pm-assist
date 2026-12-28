@@ -56,7 +56,7 @@ def write_scope(user: dict, project: str) -> workspace.Scope:
     scope = workspace.scope_for(user, project, for_model=True)
     if scope.write_mode == "off":
         raise WorkspaceError(f"{scope.project['name']} 没有开放改动项目文件。", code="write_off",
-                             hint="管理员可私聊发送 /workspace write 项目 confirm（逐次确认）或 direct（直接写入）打开。")
+                             hint="管理员可在后台「配置 → 项目工作区」打开，或私聊发送 /workspace write 项目 confirm。")
     workspace_write.writable_root(scope.directory)
     return scope
 
@@ -262,8 +262,8 @@ def _exists(scope, path) -> bool:
 
 
 def _submit(user, scope, path, action, *, via, **fields) -> dict:
-    """记下改动；按项目的方式等确认或马上写。人在卡片、命令里自己做的，这一下就是确认。"""
-    confirm = scope.write_mode == "confirm" and via not in ("card", "command")
+    """记下改动；按项目的方式等确认或马上写。人在卡片、命令、后台里自己做的，这一下就是确认。"""
+    confirm = scope.write_mode == "confirm" and via not in ("card", "command", "web")
     fields["reason"] = " ".join((fields.get("reason") or "").split())[:200]
     change_id = db.add_file_change(project=scope.project["name"], directory=scope.directory, path=path, action=action,
                                    status="pending", requested_by=user["open_id"], via=via, mode=scope.write_mode,

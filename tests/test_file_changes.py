@@ -2,8 +2,12 @@
 import json
 import os
 import sys
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 import support
 
@@ -17,6 +21,7 @@ import notify
 import ops
 import workspace
 import workspace_write
+import web_admin
 
 LINUX = sys.platform.startswith("linux")
 
@@ -159,11 +164,54 @@ class ReadTests(FileCase):
             self.refused("not_found", "file.restore", {"id": gone_id})
 
 
+    def web(self, who="pm"):
+        app = FastAPI()
+        app.include_router(web_admin.router)
+        client = self.enterContext(TestClient(app))
+        client.cookies.set("pm_session", web_admin._make_session(
+            {"open_id": who, "name": who, "role": "pm", "exp": time.time() + 60}))
+        return client
+
+    def test_admin_page_lists_changes_even_with_model_read_off(self):
+        change = db.add_file_change(project="719", directory=self.nas, path="计划/方案.md", action="write",
+                                    status="pending", requested_by="pm", via="mcp", mode="confirm", diff="-NFS\n+SMB\n")
+        workspace.command("admin", "/workspace model 719 off")
+        client = self.web()
+        listed = client.get("/admin/api/projects/719/file-changes").json()["items"]
+        self.assertEqual([("W%s" % change, "pending")], [(c["id"], c["status"]) for c in listed])
+        self.assertIn("SMB", client.get(f"/admin/api/file-changes/{change}").json()["diff"])
+        self.assertEqual(404, client.post(f"/admin/api/file-changes/{change}/apply").status_code)
+        self.assertEqual("rejected", client.post(f"/admin/api/file-changes/{change}/reject").json()["status"])
+        other = self.web("other-pm")
+        self.assertEqual(403, other.get("/admin/api/projects/719/file-changes").status_code)
+        for call in (other.get(f"/admin/api/file-changes/{change}"),
+                     other.post(f"/admin/api/file-changes/{change}/approve")):
+            self.assertEqual(404, call.status_code)
+        self.assertEqual(403, self.web("member").get(f"/admin/api/file-changes/{change}").status_code)
+
+
 REAL_MOUNTS = workspace.mounts
 
 
 @unittest.skipUnless(LINUX, "写入只在 Linux 上可用")
 class WriteTests(FileCase):
+    def test_admin_page_approves_and_undoes(self):
+        self.mode("confirm")
+        before = self.plan.read_bytes()
+        number = int(self.edit()["id"][1:])
+        self.assertEqual(before, self.plan.read_bytes())
+        client = ReadTests.web(self)
+        self.assertEqual("applied", client.post(f"/admin/api/file-changes/{number}/approve").json()["status"])
+        self.assertIn(b"SMB", self.plan.read_bytes())
+        undone = client.post(f"/admin/api/file-changes/{number}/restore")      # 人自己点的，不再等一次确认
+        self.assertEqual((200, "applied"), (undone.status_code, undone.json().get("status")), undone.text)
+        self.assertEqual(before, self.plan.read_bytes())
+        again = client.post(f"/admin/api/file-changes/{number}/restore")
+        self.assertEqual(409, again.status_code)
+        self.mode("off")
+        refused = client.post(f"/admin/api/file-changes/{undone.json()['id'][1:]}/restore")
+        self.assertIn("没有开放改动", refused.json()["detail"])
+
     def test_off_by_default_and_only_admins_open_it(self):
         self.refused("no_permission", "file.write", {"path": "a.md", "content": "x"})
         with self.assertRaises(workspace.WorkspaceError):

@@ -4537,8 +4537,8 @@ _FILE_CHANGE_COLUMNS = ("id, project, directory, path, action, status, before_ve
                         " before_data IS NOT NULL AS has_backup")
 
 
-def set_workspace_write_mode(project_id: int, node: str, mode: str) -> None:
-    with _write_connection() as conn:
+def set_workspace_write_mode(project_id: int, node: str, mode: str, *, conn=None) -> None:
+    with _writing(conn) as conn:
         conn.execute("UPDATE project_workspaces SET write_mode=? WHERE project_id=? AND node=?",
                      (mode, project_id, node))
 

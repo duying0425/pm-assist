@@ -48,6 +48,34 @@ class WorkspaceTests(unittest.TestCase):
         db.update_user("admin", status="rejected")
         self.assertEqual(self.client.get("/admin/api/workspaces").status_code, 403)
 
+    def test_admin_page_configures_the_workspace(self):
+        url = f"/admin/api/workspaces/{self.pid}"
+        shown = lambda: next(p for p in self.client.get("/admin/api/workspaces").json()["projects"] if p["name"] == "719")
+        self.assertEqual(self.client.patch(url, json={"model_read": False}).status_code, 401)
+        self.login()
+        self.assertEqual(self.client.patch(url, json={"model_read": False}).status_code, 400)   # 还没绑定
+        self.assertEqual(self.client.patch("/admin/api/workspaces/99999", json={}).status_code, 404)
+        self.bind()
+        self.assertEqual("off", shown()["write_mode"])
+        self.assertIn("没有开放写入", shown()["write_problem"])
+        answer = self.client.patch(url, json={"model_read": False, "write_mode": "confirm", "exclude_add": ["财务/", "合同"]})
+        self.assertEqual(200, answer.status_code, answer.text)
+        self.assertIn("现在还写不了", answer.json()["message"])
+        self.assertEqual((False, "confirm", ["财务", "合同"]),
+                         tuple(shown()[k] for k in ("model_read", "write_mode", "excludes")))
+        # 只带的字段才改；按增减改，别人刚加的规则不会被冲掉
+        workspace.command("admin", "/workspace exclude 719 add 薪资")
+        self.client.patch(url, json={"exclude_remove": ["合同"], "exclude_add": ["报价"]})
+        self.assertEqual((False, "confirm", ["财务", "薪资", "报价"]),
+                         tuple(shown()[k] for k in ("model_read", "write_mode", "excludes")))
+        # 有一项不合格就一项都不改；后台不提供 direct，满了要说出来而不是悄悄丢掉
+        for bad in ({"write_mode": "direct"}, {"write_mode": "x"}, {"model_read": True, "exclude_add": ["../x"]},
+                    {"model_read": True, "exclude_add": [f"d{i}" for i in range(60)]}):
+            self.assertEqual(400, self.client.patch(url, json=bad).status_code, bad)
+        self.assertEqual((False, "confirm", 3), (shown()["model_read"], shown()["write_mode"], len(shown()["excludes"])))
+        self.login("pm")
+        self.assertEqual(self.client.patch(url, json={"write_mode": "off"}).status_code, 403)
+
     def test_scope_and_mount(self):
         with self.assertRaises(workspace.WorkspaceError):
             workspace.command("pm", "/workspace bind 719 " + self.nas)
