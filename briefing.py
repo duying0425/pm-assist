@@ -25,6 +25,7 @@ import candidates
 import db
 import due_reminder
 import intake
+import ledger
 import notify
 import onboarding
 import ops
@@ -173,7 +174,8 @@ def _askable(row: dict, reader: Reader) -> bool:
 
 
 def _find_new(reader: Reader) -> list[Found]:
-    """平时先记着不问。只有这几种现在问：看起来可以关了、和已记的说法不一致、要改日期或负责人、一周内到期。"""
+    """平时先记着不问。只有这几种现在问：看起来可以关了、和已记的说法不一致、要改日期或负责人、一周内到期、
+    换了一天在别处又被提到。"""
     found, day = [], reader.day
     for row in db.list_candidates(projects=reader.projects, background=True) if reader.projects else []:
         if not _askable(row, reader):
@@ -195,10 +197,21 @@ def _matters(row: dict, item: dict, day: date) -> tuple[int, str]:
         return 30, NEW
     if field_name in ("due_date", "owner"):
         return 32, NEW
+    if row["origin"] == "question" and row["op"] == "add":      # 按开工日期推算的里程碑：日期要本人核对
+        return 34, NEW
     due = due_reminder.parse_day(item.get("due_date"))
     if row["op"] == "add" and due and day - timedelta(days=3) <= due <= day + timedelta(days=SOON_DAYS):
         return 35, NEW
+    if row["op"] == "add" and item.get("again"):
+        return 36, NEW
     return 0, ""
+
+
+def _place(ref: str, day: str) -> str:
+    when = f"（{day[5:]}）" if day else ""
+    if re.fullmatch(r"M\d+", ref):
+        return f"会议《{_clean((db.get_meeting(int(ref[1:])) or {}).get('title') or '未命名会议', 30)}》{when}"
+    return f"《{_clean(PurePosixPath(ref).stem, 40)}》{when}"
 
 
 def source_text(item: dict) -> str:
@@ -208,11 +221,8 @@ def source_text(item: dict) -> str:
         if meeting:
             return f"会议《{_clean(meeting['title'] or '未命名会议', 30)}》（{(meeting['day'] or '')[5:] or '日期未明'}）"
     evidence = item.get("evidence") or {}
-    if ref := evidence.get("ref"):
-        when = f"（{evidence['date'][5:]}）" if evidence.get("date") else ""
-        if re.fullmatch(r"M\d+", ref):
-            return f"会议《{_clean((db.get_meeting(int(ref[1:])) or {}).get('title') or '未命名会议', 30)}》{when}"
-        return f"《{_clean(PurePosixPath(ref).stem, 40)}》{when}"
+    if evidence.get("ref"):
+        return _place(evidence["ref"], evidence.get("date") or "")
     reason = re.sub(r"\bM\d+\b", "", str(item.get("reason") or ""))
     return _clean(reason, 60) if quiet.plain(reason) else ""
 
@@ -224,6 +234,10 @@ def _noticed(evidence: dict) -> str:
             "got": f"{day} 微信「{chat}」里收到了《{name}》。这件事可以关掉吗？",
             "done": f"{day} 有了《{name}》，看起来已经做完了。可以关掉吗？",
             "draft": f"{day} 有了《{name}》，看起来已经写好了。发给对方了吗？"}.get(evidence.get("how") or "", "")
+
+
+def _noun(row: dict) -> str:
+    return wording.TYPE_LABELS.get(row["payload"].get("type", ""), "事项") if row["target_type"] == "fact" else "待办"
 
 
 def _new_text(row: dict) -> tuple[str, str, str]:
@@ -242,8 +256,10 @@ def _new_text(row: dict) -> tuple[str, str, str]:
                 "以新的为准", "保持原样")
     if item.get("field"):
         return f"{title}\n{_clean(wording.change_text(item))}{f'，{basis}' if basis else ''}。要改吗？", "改过去", "不改"
-    kind = wording.TYPE_LABELS.get(item.get("type", ""), "事项") if row["target_type"] == "fact" else "待办"
-    meta = "，".join(filter(None, [f"{source}里提到" if source else "", f"{_clean(item.get('owner'), 20)} 负责" if item.get("owner")
+    kind = _noun(row)
+    more = item.get("again") or []
+    said = f"{source}里提到" + (f"，{_place(more[-1]['ref'], more[-1]['date'])}里又说到" if more else "") if source else ""
+    meta = "，".join(filter(None, [said, f"{_clean(item.get('owner'), 20)} 负责" if item.get("owner")
                                   else "", f"{item['due_date'][5:]} 到期" if item.get("due_date") else ""]))
     return f"{title}\n{meta or '新读到的'}。要记成{kind}吗？", "记下来", "不用"
 
@@ -580,6 +596,21 @@ def _project_of(entry: dict) -> str:
     return entry.get("project") or ""
 
 
+def _filed(row: dict) -> str:
+    """上一条定时消息以后，系统自己归到项目的会议：顺带说一句，归错了好纠正。"""
+    since = (date.fromisoformat(row["day"]) - timedelta(days=MEETING_DAYS)).isoformat()
+    earlier = max((old["created_at"] for old in db.list_briefings(row["open_id"], since)
+                   if old["slot"] in (AM, PM) and old["items"] and old["created_at"] < row["created_at"]), default=since)
+    found: dict[str, list[str]] = {}
+    for meeting in db.filed_meetings(row["open_id"], sorted(routing.CORRECTABLE), earlier, row["created_at"]):
+        found.setdefault(meeting["project"], []).append(f"《{_clean(meeting['title'] or '未命名会议', 30)}》")
+    if not found:
+        return ""
+    said = "；".join(f"{''.join(names[:3])}{f'等 {len(names)} 场会议' if len(names) > 3 else ''}记到 {project} 了"
+                    for project, names in found.items())
+    return f"顺带说一声：会议{said}。不对就直接跟我说。"
+
+
 def card(row: dict, *, opened: int | None = None) -> dict:
     """一条定时消息，按库里现在的状态画。opened：点了「换个日子」、要展开的那件。"""
     reader = Reader(db.get_user(row["open_id"]) or {"open_id": row["open_id"]}, date.fromisoformat(row["day"]))
@@ -604,6 +635,8 @@ def card(row: dict, *, opened: int | None = None) -> dict:
         blocks.append(views.divider())
     if row["more"]:
         blocks.append(views.text(f"另外还有 {row['more']} 件到期或逾期的没列。想看就问我「还有哪些到期了」。"))
+    if not row["slot"].startswith(NOW) and (filed := _filed(row)):
+        blocks.append(views.text(filed))
     projects = list(dict.fromkeys(filter(None, named)))
     about = f"{projects[0]} " if len(projects) == 1 else ""
     if row["slot"].startswith(NOW):
@@ -652,22 +685,102 @@ def handle_card(value: dict, actor: str) -> dict:
     return _toast("success", text, db.get_briefing(row["id"]))
 
 
+# ── 对话里改了什么（candidates.view 在无感支持的项目里用这个画法） ────────────────────
+
+def _change_text(row: dict) -> tuple[str, str, str, str]:
+    """(说的是什么, 记下以后怎么说, 同意的按钮, 不同意的按钮)。不带编号，不用内部说法。"""
+    item, kind = row["payload"], str(row["payload"].get("kind") or "")
+    if not row.get("batch") and row["target_type"] in _LEDGER and row["op"] in ("add", "update"):
+        text, yes, no = _new_text(row)          # 会议和资料里读到的：带出处
+        if row["status"] != "pending":
+            text = text.partition("\n")[0]
+        return text, "✅ 关掉了" if candidates.closing(item) else "✅ 记下了" if row["op"] == "add" else "✅ 改好了", yes, no
+    name = _clean(item.get("title") or item.get("entity_title") or item.get("name"))
+    if row["op"] == "merge":
+        titles = "、".join(f"「{_clean(title, 30)}」" for title in item.get("merged_titles") or [])
+        return f"**{_clean(item.get('entity_title'))}**\n{titles}并到这一条", "✅ 并好了", "并起来", "不用"
+    if row["op"] == "link":
+        source = source_text(item)
+        return f"**{name}**\n就是{source or '会议'}里说的那件事", "✅ 记下出处了", "对", "不是"
+    if candidates.closing(item):
+        return f"**{name}**", {"done": "✅ 做完了，关掉了", "resolved": "✅ 解除了，关掉了"}.get(item["value"], "✅ 关掉了"), "关掉", "不用"
+    if item.get("field") == "note":
+        return f"**{name}**\n{_clean(item.get('value'), 200)}", "✅ 记上进展了", "记下来", "不用"
+    if kind in ("update_todo", "update_fact"):
+        return f"**{name}**\n{_clean(wording.change_text(item))}", "✅ 改好了", "改过去", "不改"
+    if kind == "new_schedule":
+        return (f"**{_clean(item.get('when_text'))}**\n{name}\n第一次：{item.get('first_run', '')}", "✅ 定好了，到时候提醒你", "定下来", "不用")
+    if row["target_type"] in _LEDGER:
+        meta = "，".join(filter(None, [
+            _noun(row), f"{_clean(item.get('owner'), 20)} 负责" if item.get("owner") else "",
+            f"{item['due_date'][5:]} 到期" if item.get("due_date") else "",
+            f"代替原来的「{_clean(item.get('entity_title'), 30)}」" if row["op"] == "supersede" else ""]))
+        return f"**{name}**\n{meta}", "✅ 记下了", "记下来", "不用"
+    head, _, detail = wording.suggestion_row_text(item).partition("\n")
+    return "\n".join(filter(None, [quiet.soften(head), _clean(quiet.soften(detail), 200)])), "✅ 记下了", "记下来", "不用"
+
+
+def changes_card(items: list[dict], *, remaining: int | None = None) -> dict:
+    """对话里记下的、要本人点一下的改动，和主动来看的「还没确认的事」。按钮和 candidates.view 是同一套，状态每次从库里读。"""
+    base = {"ids": [c["id"] for c in items], **({"inbox": 1} if remaining is not None else {})}
+    mixed, blocks = len({c["project"] for c in items}) > 1, []
+    for row in items:
+        text, done, yes, no = _change_text(row)
+        if mixed:
+            text = text.replace("\n", f"（{row['project']}）\n", 1) if "\n" in text else f"{text}（{row['project']}）"
+        similar, buttons = row["payload"].get("similar"), []
+        if row["status"] == "pending":
+            if similar and row["op"] == "add":
+                text += f"\n和已有的有点像：{_clean(quiet.soften(similar.get('note', '')), 80)}"
+            buttons = [views.button(yes, {"action": "candidate_approve", "id": row["id"], **base}, "primary"),
+                       views.button(no, {"action": "candidate_ignore", "id": row["id"], **base})]
+        else:
+            state = {"approved": done, "ignored": "⏭ 没有动", "expired": "已经过时，没有记", "reverted": "↩️ 已撤回"}.get(
+                row["status"], f"没记成：{_clean(quiet.soften(row.get('error') or '原来的内容可能已经改过'), 100)}")
+            text += f"\n{state}"
+            if row["status"] == "approved" and row["reviewer"] and ledger.can_undo(row["target_type"], row["payload"]):
+                buttons = [views.button("撤回", {"action": "candidate_undo", "id": row["id"], **base})]
+        blocks += [views.item(text, buttons), views.divider()]
+    waiting, done = (sum(c["status"] == status for c in items) for status in ("pending", "approved"))
+    foot = []
+    if waiting > 1:
+        foot += [views.button("都记下来", {"action": "candidate_approve_all", **base}, "primary"),
+                 views.button("都不用", {"action": "candidate_ignore_all", **base})]
+    if (remaining or 0) > 0:
+        blocks.append(views.text(f"后面还有 {remaining} 件。"))
+        foot.append(views.button("看下一批", {"action": "candidate_more", **base}))
+    if foot:
+        blocks.append(views.actions(foot))
+    title = (f"还有 {waiting} 件等你说一声" if waiting and done else f"这 {waiting} 件要记吗？" if waiting > 1 else "这件事要记吗？"
+             if waiting else f"✅ 记下了{f' {done} 件' if done > 1 else ''}" if done else "处理好了")
+    return views.card(title, blocks, tone="blue" if waiting else "green")
+
+
 # ── 对话里用 ──────────────────────────────────────────────────
+
+_FROM_CHAT = ("sent", "got")     # 微信里对上的（tracking.py）：聊天名、聊天里的文件名只给本人看，不给模型
+
+
+def told_source(item: dict) -> str:
+    """出处，给对话模型看的说法。"""
+    evidence = item.get("evidence") or {}
+    return f"微信收发文件的记录（{(evidence.get('date') or '')[5:]}）" if evidence.get("how") in _FROM_CHAT else source_text(item)
+
 
 def unconfirmed(row: dict) -> dict:
     """一条还没确认的事，给对话模型看：说了什么、谁负责、什么时候、出自哪里。"""
     item = row["payload"]
     evidence, conflict = item.get("evidence") or {}, item.get("conflict") or {}
-    from_chat = evidence.get("how") in ("sent", "got")       # 微信里对上的：聊天名、聊天里的文件名不给模型（tracking.py）
+    from_chat = evidence.get("how") in _FROM_CHAT
     kind = "待办" if row["target_type"] == "todo" else wording.TYPE_LABELS.get(item.get("type", ""), "事项")
     about = f"对已有{kind}「{_clean(item.get('entity_title'))}」的改动" if row["op"] != "add" else f"新{kind}"
-    shown = {"what": about, "title": _clean(item.get("title") or item.get("entity_title")),
+    shown = {"id": f"N{row['id']}", "what": about, "title": _clean(item.get("title") or item.get("entity_title")),
              "change": _clean(wording.change_text(item), 200) if item.get("field") else "",
              "body": _clean(item.get("body"), 200), "owner": item.get("owner") or "", "due_date": item.get("due_date") or "",
-             "earlier": _clean(conflict.get("old"), 200),
-             "source": f"微信收发文件的记录（{(evidence.get('date') or '')[5:]}）" if from_chat else source_text(item),
+             "earlier": _clean(conflict.get("old"), 200), "source": told_source(item),
              "file": "" if from_chat else evidence.get("ref") or "",
-             "quote": "" if from_chat else _clean(evidence.get("quote"), 120), "project": row["project"], "read_at": row["created_at"][:10]}
+             "quote": "" if from_chat else _clean(evidence.get("quote"), 120), "project": row["project"], "read_at": row["created_at"][:10],
+             "mentioned_again": "、".join(_place(more["ref"], more["date"]) for more in item.get("again") or [])}
     return {key: value for key, value in shown.items() if value}
 
 
@@ -679,9 +792,11 @@ def _spoken(entry: dict) -> str:
         return f"待答问题 Q{row['id']}：{_clean(row['text'], 120)}"
     if entry["kind"] in ("new", "chase") and (row := next(iter(db.get_candidates([entry["id"]])), None)):
         name = _clean(row["payload"].get("title") or row["payload"].get("entity_title"))
-        if entry["kind"] == "chase" or row["target_type"] == "todo" and candidates.closing(row["payload"]):
-            return f"待办 #T{row['target_id']} {name}：{'对方在催' if entry['kind'] == 'chase' else '问用户是不是做完了、能不能关'}"
-        return f"还没确认的事：{name}"
+        if entry["kind"] == "chase":
+            return f"待办 #T{row['target_id']} {name}：对方在催"
+        if candidates.closing(row["payload"]):
+            return f"N{row['id']} {name}：问用户是不是做完了、能不能关"
+        return f"N{row['id']} 还没确认的事：{name}"
     if entry["kind"] == "meeting":
         return f"会议 M{entry['id']} 归哪个项目"
     return ""
@@ -701,5 +816,7 @@ def prompt_section(user: dict, chat_type: str) -> str:
     if waiting:
         parts.append(f"会议和资料里读到、用户还没确认的事有 {waiting} 条，不在待办和事项里。答待办、风险、进展、"
                      "谁负责什么这类问题时，一并用 query_unconfirmed 查；用到的要写明出处，并说明还没有跟用户确认过。")
+    parts.append("用户对 N 开头的某件事表了态（「记下来」「关掉吧」「第 2 件发了」「不用管」「还没完」），用 answer_unconfirmed 交上去，"
+                 "不要另提一条新的；说会议是哪个项目的，用 file_meeting。N 编号只给工具用，不写进答复。")
     parts.append(f"跟用户只说事情本身，不要提这些内部说法：{'、'.join(quiet.JARGON)}。")
     return "## 定时消息和说话方式\n" + "\n".join(parts)

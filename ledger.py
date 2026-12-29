@@ -93,7 +93,7 @@ def apply(change: Change, *, project: str, actor: str, conn) -> int | None:
 
 
 def can_undo(target_type: str, payload: dict) -> bool:
-    return _TARGETS[target_type].undo is not None and payload.get("field") != "note"
+    return _TARGETS[target_type].undo is not None
 
 
 def undo(change: Change, *, project: str, target_id: int | None, actor: str, conn) -> None:
@@ -102,6 +102,11 @@ def undo(change: Change, *, project: str, target_id: int | None, actor: str, con
         raise ValueError("这类改动不能自动撤回，请在后台改。")
     _TARGETS[change.target_type].undo(change.op, change.payload, project=project, target_id=target_id, actor=actor,
                                       conn=conn)
+
+
+def target_of(kind: str) -> tuple[str, str]:
+    """(target type, op) of a proposal kind."""
+    return _KINDS[kind]
 
 
 def fingerprint(change: Change) -> str:
@@ -250,10 +255,14 @@ _LEDGER_ROWS = {"todo": (db.get_todo, db.update_todo, "open", "cancelled"),     
 
 
 def _undo_entry(target_type: str) -> Callable[..., None]:
-    """改过一个字段的改回原值；新增的作废（待办）或归档（事项），被替代的旧事项恢复在用。"""
+    """改过一个字段的改回原值；追加的进展去掉那一行；新增的作废（待办）或归档（事项），被替代的旧事项恢复在用。"""
     read, write, created, withdrawn = _LEDGER_ROWS[target_type]
 
     def undo_entry(op: str, payload: dict, *, project: str, target_id: int | None, actor: str, conn) -> None:
+        if payload.get("field") == "note":
+            if not db.remove_note({"todo": "todos", "fact": "facts"}[target_type], target_id, payload["value"], conn=conn):
+                raise ValueError(CHANGED_SINCE)
+            return
         wrote = ({payload["field"]: payload["value"]} if op == "update" else
                  {"status": created, **{key: payload[key] for key in ("title", "owner", "due_date", "priority")
                                         if payload.get(key)}})

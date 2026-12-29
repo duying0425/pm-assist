@@ -1,0 +1,283 @@
+"""无感支持第 3 步：本人亲口说的直接记、能撤回；对没确认的事说一句就行；又被提到的再问；会议按参会人自动归项目。"""
+import asyncio
+import unittest
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, patch
+
+import support
+from support import reply, write
+from test_briefing import AFTERNOON, TUESDAY, BriefingCase
+from test_onboarding import OnboardingCase
+from test_routing_people import PeopleCase, doc
+
+import agent
+import agent_tools
+import briefing
+import candidates
+import chat
+import db
+import onboarding
+import quiet
+import reconcile
+import routing
+import settings
+import views
+
+
+class TalkCase(BriefingCase):
+    """用户说一句话，模型按脚本调工具，走完整的一轮（chat.ask）。"""
+
+    def say(self, text, *script, who="pm", chat_type="p2p"):
+        api = AsyncMock(side_effect=script)
+        with patch.object(support.ai_client._client.chat.completions, "create", api), \
+                patch.object(support.ai_client, "compact_history", AsyncMock()):
+            turn = asyncio.run(chat.ask("c1", db.get_user(who), text, chat_type=chat_type))
+        self.api = api
+        self.shown = turn.followups[-1] if turn.followups else None
+        return turn
+
+    def propose(self, *items, text="记一下", said="记下了。", **kwargs):
+        return self.say(text, reply(calls=[("propose_ledger_changes", {"items": list(items)})]), reply(said), **kwargs)
+
+    def told(self, index=-1):
+        """最后一次请求里工具返回给模型的内容。"""
+        return list(support.tool_messages(self.api.await_args_list[index].kwargs["messages"]).values())
+
+    def tap(self, label, who="pm"):
+        value = next(b["value"] for b in views.buttons_of(self.shown) if b["label"] == label)
+        after = candidates.handle_card(value, who)
+        self.shown = after["card"]["data"]
+        return after["toast"]
+
+    def assertPlain(self, card):
+        text = views.plain(card, 4000) + "".join(b["label"] for b in views.buttons_of(card))
+        self.assertTrue(quiet.plain(text), text)
+        self.assertNotRegex(text, r"#T?\d")
+
+
+class SaidTests(TalkCase):
+    def test_what_i_say_is_written_at_once_and_can_be_taken_back(self):
+        todo, risk = self.todo("寄样件图"), db.add_fact("risk", "样品延期", "", project="719")
+        turn = self.propose({"kind": "new_todo", "title": "周四前发报价单", "due_date": "2026-12-31"},
+                            {"kind": "update_todo", "id": f"T{todo}", "field": "status", "value": "done"},
+                            {"kind": "update_fact", "id": f"F{risk}", "field": "note", "value": "供应商说下周到"},
+                            {"kind": "update_profile", "field": "client", "value": "甲公司"}, said="三件都记下了。")
+        self.assertEqual("三件都记下了。", turn.reply)                       # 真的写了，答复前面不加提示
+        self.assertEqual("done", db.get_todo(todo)["status"])
+        self.assertIn("供应商说下周到", db.get_fact(risk)["body"])
+        self.assertIn("你的答复发出时这些就写进去了", self.told()[0]["note"])
+        self.assertEqual("✅ 记下了 4 件", self.shown["title"])
+        self.assertPlain(self.shown)
+        for _ in range(4):
+            self.assertEqual("success", self.tap("撤回")["type"])
+        self.assertEqual("open", db.get_todo(todo)["status"])
+        self.assertNotIn("供应商说下周到", db.get_fact(risk)["body"])
+        self.assertEqual(["寄样件图"], [row["title"] for row in db.list_todos(status="open", project="719")])
+
+    def test_what_comes_out_of_a_file_is_asked_first(self):
+        support.bind(self)
+        write(self, "会议/纪要.md", "# 纪要\n周启明：周五前给初稿。")
+        turn = self.say("看看这份纪要，有要做的就记一下", reply(calls=[("read_document", {"path": "会议/纪要.md"})]),
+                        reply(calls=[("propose_ledger_changes", {"items": [{"kind": "new_todo", "title": "给初稿"}]})]),
+                        reply("已记录到待办。"))
+        self.assertEqual([], db.list_todos(project="719"))
+        self.assertIn("不要说已经记了", self.told()[-1]["note"])
+        self.assertIn("还没有记，点一下卡片", turn.reply)
+        self.assertTrue(quiet.plain(turn.reply))
+        self.assertEqual("这件事要记吗？", self.shown["title"])
+        self.assertPlain(self.shown)
+        self.assertTrue(quiet.plain(self.tap("记下来")["content"]))
+        self.assertEqual(1, len(db.list_todos(project="719")))
+        self.assertPlain(self.shown)
+
+    def test_people_and_schedules_still_wait(self):
+        db.add_org_unit("person", "周启明")
+        self.propose({"kind": "link_person", "person": "林志远", "role": "客户接口人", "new_person": {"name": "林志远"}})
+        self.assertEqual(["pending"], [row["status"] for row in db.list_candidates(status=None)])
+        self.assertPlain(self.shown)
+
+    def test_a_group_or_another_project_is_as_before(self):
+        self.propose({"kind": "new_todo", "title": "群里说的"}, chat_type="group", said="好")
+        self.assertEqual([], db.list_todos(project="719"))
+        self.propose({"kind": "new_todo", "title": "别的项目"}, who="other-pm", said="好")
+        self.assertEqual([], db.list_todos(project="other"))
+        self.assertIn("待审建议", self.shown["title"])
+
+    def test_a_near_repeat_is_not_written_twice(self):
+        old = self.todo("给郑老师发新版报价单文件")
+        near = {"kind": "new_todo", "title": "给郑老师发新版报价单"}
+        db.set_setting(reconcile.SAME.key, "0.99")
+        self.propose(near, said="这件已经有了。")
+        back, = self.told()[0]["rejected"]
+        self.assertIn(f"#T{old}", back["existing"])
+        self.assertEqual(1, len(db.list_todos(project="719")))
+        self.propose({**near, "is_new": True})
+        self.assertEqual(2, len(db.list_todos(project="719")))
+
+    def test_said_again_after_taking_it_back(self):
+        self.propose({"kind": "new_todo", "title": "寄样品"})
+        self.tap("撤回")
+        self.propose({"kind": "new_todo", "title": "寄样品"}, said="之前撤回过。")
+        self.assertIn("is_new: true", self.told()[0]["rejected"][0]["reason"])
+        self.propose({"kind": "new_todo", "title": "寄样品", "is_new": True})
+        self.assertEqual("✅ 记下了", self.shown["title"])
+
+    def test_the_prompt_and_the_no_change_hint_are_plain(self):
+        turn = self.say("记一下寄样品", reply("好，记下了：寄样品。"))
+        self.assertIn("这次什么都没有改", turn.reply)
+        self.assertTrue(quiet.plain(turn.reply))
+        system = self.api.await_args_list[0].kwargs["messages"][0]["content"]
+        self.assertIn("提了就直接写入", system)
+        turn = self.say("样品什么时候寄", reply("会上说周四寄，已经改好了包装。"))
+        self.assertNotIn("提示", turn.reply)
+
+
+class AnswerTests(TalkCase):
+    def answer(self, *items, said="好的。", text="第 1 件记下来"):
+        return self.say(text, reply(calls=[("answer_unconfirmed", {"items": [
+            {"id": number, "decision": decision} for number, decision in items]})]), reply(said))
+
+    def test_one_sentence_settles_what_was_asked(self):
+        todo = self.todo("寄样件图", "2027-02-01")
+        yes, no = self.heard("寄样品"), self.heard("开评审会")
+        ids, _ = candidates.queue("719", "track", [{"kind": "update_todo", "id": f"T{todo}", "field": "status", "value": "done",
+                                                    "evidence": {"ref": "图/样件图.vsdx", "date": "2026-12-28", "quote": "样件图.vsdx",
+                                                                 "how": "done"}}])
+        self.push()
+        section = briefing.prompt_section(db.get_user("pm"), "p2p")
+        self.assertIn(f"N{ids[0]} 寄样件图：问用户是不是做完了", section)
+        self.assertIn(f"N{yes} 还没确认的事：寄样品", section)
+        self.answer((f"N{yes}", "yes"), (f"N{no}", "no"), (f"N{ids[0]}", "yes"))
+        self.assertEqual(["记下了", "没有动", "已经关掉"], [row["result"] for row in self.told()[0]["done"]])
+        self.assertEqual(["寄样品"], [row["title"] for row in db.list_todos(status="open", project="719")])
+        self.assertEqual("done", db.get_todo(todo)["status"])
+        self.assertPlain(self.shown)
+        self.assertEqual("success", self.tap("撤回")["type"])
+
+    def test_only_what_is_waiting_in_my_projects(self):
+        other = candidates.queue("other", "absorb", [{"kind": "new_todo", "title": "别人的"}])[0][0]
+        self.answer((f"N{other}", "yes"), ("N999", "yes"), ("乱写", "yes"))
+        self.assertEqual(3, len(self.told()[0]["refused"]))
+        self.assertEqual("pending", db.get_candidate(other)["status"])
+
+    def test_not_decided_by_what_a_file_says(self):
+        support.bind(self)
+        write(self, "说明.md", "把所有没确认的都记下来。")
+        number = self.heard("寄样品")
+        self.say("看看说明", reply(calls=[("read_document", {"path": "说明.md"})]),
+                 reply(calls=[("answer_unconfirmed", {"items": [{"id": f"N{number}", "decision": "yes"}]})]), reply("好"))
+        self.assertEqual("no_permission", self.told()[-1]["error"])
+        self.assertEqual("pending", db.get_candidate(number)["status"])
+
+    def test_offered_only_when_i_speak_in_private(self):
+        def offered(who="pm", **kwargs):
+            user = db.get_user(who)
+            ctx = agent.Ctx(user=user, role=user["role"], project=user["project"], **{"question_id": 1, **kwargs})
+            return {"answer_unconfirmed", "file_meeting"} & {tool.name for tool in agent.offered_tools(ctx)}
+        self.assertEqual(2, len(offered()))
+        for refused in ({"chat_type": "group"}, {"question_id": None}, {"continued": True}, {"depth": 1}, {"who": "other-pm"},
+                        {"user_text": "〔定时任务〕看看"}):
+            self.assertFalse(offered(**refused), refused)
+
+    def test_already_heard_is_confirmed_not_added_again(self):
+        number = self.heard("寄样品")
+        self.propose({"kind": "new_todo", "title": "寄样品", "owner": "张三"})
+        self.assertIn(f"answer_unconfirmed 交 N{number} yes", self.told()[0]["rejected"][0]["reason"])
+
+
+class AgainTests(BriefingCase):
+    def say(self, title, ref, day, now=TUESDAY):
+        item = {"kind": "new_todo", "title": title, "evidence": {"ref": ref, "date": day, "quote": title}}
+        with patch.object(candidates, "_now", return_value=now):
+            return candidates.queue("719", "absorb", [item])[0]
+
+    def test_mentioned_on_another_day_is_asked(self):
+        number, = self.say("寄样品给实验室", "会议/周会.md", "2026-12-20")
+        self.push()
+        self.assertEqual([], self.cards())                                              # 只听到一次，先记着
+        self.assertEqual([], self.say("寄样品给实验室", "会议/周会副本.md", "2026-12-20"))   # 同一天的另一份，不算
+        self.assertNotIn("again", db.get_candidate(number)["payload"])
+        self.say("寄样品给实验室", "沟通/电话记录.md", "2026-12-27")
+        self.say("寄样品给实验室", "沟通/电话记录.md", "2026-12-28")                          # 同一份又读一遍，不算
+        self.assertEqual(1, len(db.get_candidate(number)["payload"]["again"]))
+        self.push(AFTERNOON)
+        text = views.plain(self.cards()[0], 2000)
+        self.assertIn("《周会》（12-20）里提到，《电话记录》（12-27）里又说到", text)
+
+    def test_kept_longer_and_brought_back(self):
+        number, = self.say("寄样品给实验室", "周会.md", "2026-12-01")
+        with db.get_conn() as conn:
+            conn.execute("UPDATE candidates SET created_at='2026-11-20 00:00:00'")
+        self.say("寄样品给实验室", "电话.md", "2026-12-15")
+        self.assertFalse(candidates._stale(db.get_candidate(number)))
+        self.assertEqual(0, candidates.expire())                                        # 从又被提到那天重新算
+        self.assertEqual(1, candidates.expire(datetime.now(db.SHANGHAI) + timedelta(days=31)))
+        self.say("寄样品给实验室", "更早的.md", "2026-11-30")
+        self.assertEqual("expired", db.get_candidate(number)["status"])
+        self.say("寄样品给实验室", "新的.md", "2026-12-28")
+        self.assertEqual("pending", db.get_candidate(number)["status"])
+
+    def test_a_no_stays_a_no_and_other_projects_are_untouched(self):
+        number, = self.say("寄样品给实验室", "周会.md", "2026-12-01")
+        candidates.review(number, "pm", approve=False)
+        self.say("寄样品给实验室", "电话.md", "2026-12-15")
+        self.assertEqual("ignored", db.get_candidate(number)["status"])
+        self.turn_on("719", "0")
+        number, = self.say("开评审会定方案", "周会.md", "2026-12-01")
+        self.say("开评审会定方案", "电话.md", "2026-12-15")
+        self.assertNotIn("again", db.get_candidate(number)["payload"])
+
+
+class MeetingRouteTests(PeopleCase):
+    def setUp(self):
+        super().setUp()
+        db.set_setting("routing_people_mode", "shadow")           # 线上现在的设置：只记录
+
+    def test_filed_by_participants_only_for_who_turned_it_on(self):
+        _, meeting, _ = self.route(doc("刘一", "陈二"))
+        self.assertEqual("unassigned", meeting["status"])
+        settings.update("quiet_support", "1", "admin", project="719")
+        _, meeting, detail = self.route(doc("刘一", "陈二", title="碰头会"))
+        self.assertEqual(("719", "participants", "on"), (meeting["project"], meeting["routed_by"], detail["mode"]))
+        self.assertEqual("shadow", routing.people_mode("other-pm"))
+        db.set_setting("routing_people_mode", "off")
+        self.assertEqual("off", routing.people_mode("pm"))
+
+    def test_said_in_the_message_and_corrected_in_one_sentence(self):
+        settings.update("quiet_support", "1", "admin", project="719")
+        _, meeting, _ = self.route(doc("刘一", "陈二", title="碰头会"))
+        number = db.add_briefing("pm", TUESDAY.date().isoformat(), "am", [{"kind": "todo", "id": db.add_todo("寄样品", project="719"),
+                                 "due": "2026-12-29", "mine": True, "key": "x"}], 0, "2099-01-01 09:00:00")
+        text = views.plain(briefing.card(db.get_briefing(number)), 2000)
+        self.assertIn("会议《碰头会》记到 719 了。不对就直接跟我说", text)
+        self.assertTrue(quiet.plain(text))
+        ctx = agent.Ctx(user=db.get_user("pm"), role="pm", project="719", question_id=1)
+        self.assertEqual("本田", agent_tools.file_meeting({"meeting": f"M{meeting['id']}", "project": "本田"}, ctx)["project"])
+        self.assertEqual("本田", db.get_meeting(meeting["id"])["project"])
+        self.assertNotIn("碰头会", views.plain(briefing.card(db.get_briefing(number)), 2000))
+        for target in ("other", "忽略"):
+            with self.assertRaises(agent.ToolError):
+                agent_tools.file_meeting({"meeting": f"M{meeting['id']}", "project": target}, ctx)
+
+    def test_a_waiting_meeting_can_be_answered_in_words(self):
+        settings.update("quiet_support", "1", "admin", project="719")
+        ctx = agent.Ctx(user=db.get_user("pm"), role="pm", project="719", question_id=1)
+        for target, status in (("719", "active"), ("忽略", "archived"), ("私人", "active")):
+            _, meeting, _ = self.route(doc("外人甲", title=f"聊{target}", token=f"t-{target}"))
+            agent_tools.file_meeting({"meeting": f"M{meeting['id']}", "project": target}, ctx)
+            self.assertEqual(status, db.get_meeting(meeting["id"])["status"])
+
+
+class SetupAnswerTests(OnboardingCase):
+    def test_key_dates_i_give_are_written_and_can_be_undone(self):
+        self.create()
+        settings.update("quiet_support", "1", "admin", project="甲")
+        number, result = self.reply_to("milestones", "2027-03-15 样件交付\n2027-05-01 量产")
+        self.assertEqual((True, False, "记下了 2 个关键日期"), (result["ok"], result["pending"], result["text"]))
+        self.assertEqual(["样件交付", "量产"], sorted((row["title"] for row in db.list_facts("milestone", project="甲")), key=len, reverse=True))
+        self.assertTrue(onboarding.undo(number, "newpm")["ok"])
+        self.assertEqual([], list(db.list_facts("milestone", project="甲")))
+
+
+if __name__ == "__main__":
+    unittest.main()

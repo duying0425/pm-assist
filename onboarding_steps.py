@@ -19,6 +19,7 @@ import db
 import onboarding
 import people
 import project_profile
+import quiet
 import sources
 import stakeholders
 import templates
@@ -37,6 +38,27 @@ def _queue(project: str, proposals: list[dict], source: str) -> tuple[int, int, 
     ids, dropped = candidates.queue(project, "question", [
         {**item, "reason": f"启动问答 {source} 的回答"} for item in proposals])
     return len(ids), len(proposals) - len(ids) - len(dropped), dropped
+
+
+def _record(project: str, proposals: list[dict], actor: str) -> tuple[list[int], list[str]]:
+    """无感支持的项目：本人自己答的直接写进去，记在他名下，能撤销。返回 (写进去的建议编号, 没写成的原因)。"""
+    done, problems = [], []
+    for item in proposals:
+        try:
+            result = candidates.decide(project, "question", {**item, "reason": "本人回答建档问题"}, actor)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        done += [result["candidate_id"]] if result["ok"] and result["status"] == "approved" else []
+        problems += [] if result["ok"] else [result["message"]]
+    return done, problems
+
+
+@undo_handler("changes")
+def _undo_changes(project: str, info: dict, actor: str) -> None:
+    failed = [result["message"] for number in reversed(info["ids"]) if not (result := candidates.undo(number, actor))["ok"]]
+    if failed:
+        raise ValueError(quiet.soften(failed[0]))
 
 
 # ── 这道题现在问不问 ───────────────────────────────────────────
@@ -128,6 +150,11 @@ def _pick_template(project: str, key: str, value: str, actor: str, source: str) 
         return _save_field(project, key, value, actor, source)
     if not access.can_manage_project(db.get_user(actor), like[1]):
         raise ValueError(f"你不负责「{like[1]}」，不能照它建。请选一个类型。")
+    if quiet.enabled(project):
+        done, problems = _record(project, templates.copy_from(project, like[1]), actor)
+        if not done:
+            raise ValueError("；".join(problems) or f"「{like[1]}」没有可以照着填的内容。")
+        return Answer(f"照「{like[1]}」填好了客户、类型和例会", undo={"type": "changes", "ids": done})
     sent, _, dropped = _queue(project, templates.copy_from(project, like[1]), source)
     if not sent:
         raise ValueError("；".join(dropped) or f"「{like[1]}」的内容之前已经提过。")
@@ -284,6 +311,11 @@ def _queue_milestones(project: str, key: str, value: str, actor: str, source: st
                               "due_date": day.isoformat()})
         else:
             problems.append(f"「{line[:30]}」没认出日期和事件")
+    if proposals and quiet.enabled(project):
+        done, failed = _record(project, proposals, actor)
+        if not done:
+            raise ValueError("；".join(problems + failed) or "这些日期没有记成，换个说法再试一次。")
+        return Answer("；".join([f"记下了 {len(done)} 个关键日期", *problems, *failed]), undo={"type": "changes", "ids": done})
     sent, repeated, dropped = _queue(project, proposals, source) if proposals else (0, 0, [])
     parts = ([f"{sent} 个关键日期已进待审建议，点「入库」才记为里程碑"] if sent else []) + (
         [f"{repeated} 个之前提过，没有重复送审"] if repeated else [])

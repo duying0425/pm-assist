@@ -14,6 +14,7 @@ import db
 import intake
 import people
 import project_profile
+import quiet
 import roster
 import settings
 import views
@@ -40,7 +41,8 @@ PEOPLE_MODE = settings.define(
     choices=(("off", "关闭"), ("shadow", "只记录，不影响分拣"), ("hint", "只给模型线索"),
              ("on", "可直接归入，并给模型线索")),
     description="名称规则定不下来时，把资料里的人和上传人各项目的成员、台账负责人、历史资料参会人对照打分。"
-                "「只记录」把打分结果写进分拣历史，用来对照规则本来会怎么分；出问题时改回「关闭」即恢复原分拣。")
+                "「只记录」把打分结果写进分拣历史，用来对照规则本来会怎么分；出问题时改回「关闭」即恢复原分拣。"
+                "用无感支持的人传来的会议，只要不是「关闭」就按「可直接归入」处理。")
 PEOPLE_MIN_SCORE = settings.define(
     "routing_people_min_score", group=_GROUP, label="参会人分拣：最低得分", kind="float", default=1.5,
     minimum=0.1, maximum=20, unit="分", description="第一名项目的得分至少这么高才直接归入。")
@@ -54,6 +56,12 @@ PEOPLE_MIN_PEOPLE = settings.define(
 PEOPLE_LOOKBACK = settings.define(
     "routing_people_lookback_days", group=_GROUP, label="参会人分拣：历史回看", kind="int", default=180,
     minimum=7, maximum=730, unit="天", description="项目人员画像只看这么多天内已归入项目的资料。")
+def people_mode(uploader: str) -> str:
+    """这个人传来的资料怎么用参会人线索：负责的项目打开了无感支持的人直接归入，其他人按后台设置；「关闭」对谁都有效。"""
+    mode = PEOPLE_MODE.get()
+    return "on" if mode != "off" and quiet.person(uploader) else mode
+
+
 HINT_MODES = ("hint", "on")  # modes in which the model and the sorting card see the people clues
 MODEL_PEOPLE = 20       # people sent to the model, and listed on a sorting card
 MODEL_NAME_CHARS = 32
@@ -191,12 +199,12 @@ def route(item: RoutingInput, uploader: dict, *, conn=None) -> Route:
 
 def _people_route(decision: Route, item: RoutingInput, uploader: dict, scope: list[str], *, conn,
                   prefix: str = "") -> Route:
-    """Score the people named in the item against the projects in scope, then act as routing_people_mode says.
+    """Score the people named in the item against the projects in scope, then act as people_mode says.
 
     A name rule that already decided is kept; when the people clearly point elsewhere the uploader gets a warning.
     Otherwise the people may decide. The scoring is kept in decision.detail["people"] for the history and the model.
     """
-    mode = PEOPLE_MODE.get()
+    mode = people_mode(uploader.get("open_id", ""))
     if mode == "off" or not item.people or not scope:
         return decision
     scored = _score_people(item, scope, uploader.get("open_id", ""), conn=conn)
@@ -227,12 +235,13 @@ class PeopleView:
 
     people: name, role, side and whether the name is on record (已登记 / 未登记), cleaned and capped.
     hints / counts: the leading projects in scope with their reasons and how many people point to each;
-    empty unless routing_people_mode is hint or on.
+    empty unless people_mode is hint or on.
     """
     people: tuple[dict, ...] = ()
     total: int = 0
     hints: tuple[dict, ...] = ()
     counts: tuple[tuple[str, int], ...] = ()
+    mode: str = ""
 
     def clues(self) -> str:
         """「719：2 人；本田：1 人」"""
@@ -256,11 +265,12 @@ def people_view(item: RoutingInput, scope: list[str], uploader: str, *, conn=Non
                           "side": clean(mention.side).strip()[:MODEL_NAME_CHARS],
                           "known": "已登记" if status in ("exact", "ambiguous") else "未登记"})
     hints, counts = (), ()
-    if PEOPLE_MODE.get() in HINT_MODES and scope and named:
+    mode = people_mode(uploader)
+    if mode in HINT_MODES and scope and named:
         scored = _score_people(item, scope, uploader, conn=conn, index=index, today=today)
         hints = tuple(scored.hints(HINT_PROJECTS))
         counts = tuple((project, len(scored.evidence[project])) for project, _ in scored.ranked()[:HINT_PROJECTS])
-    return PeopleView(tuple(named[:MODEL_PEOPLE]), len(named), hints, counts)
+    return PeopleView(tuple(named[:MODEL_PEOPLE]), len(named), hints, counts, mode)
 
 
 def _description(project: dict) -> str:
@@ -343,7 +353,7 @@ async def classify_with_model(
     """view: the people clues to send (hint/on mode); the route then records them as detail["people"]."""
     route = await _classify(item, projects, model_call=model_call, view=view)
     if view and view.people:
-        route.detail["people"] = {"mode": PEOPLE_MODE.get(), "hints": list(view.hints)}
+        route.detail["people"] = {"mode": view.mode, "hints": list(view.hints)}
     return route
 
 
@@ -406,7 +416,7 @@ async def sort_with_model(kind: str, item_id: int, *, model_call=None) -> dict:
         if projects and item["uploader"] in deciders:
             data = handler.routing_input(item)
             view = None
-            if PEOPLE_MODE.get() in HINT_MODES and data.people:
+            if people_mode(item["uploader"]) in HINT_MODES and data.people:
                 view = await asyncio.to_thread(people_view, data, [p["name"] for p in projects], item["uploader"])
             decision = await classify_with_model(data, projects, model_call=model_call, view=view)
         else:

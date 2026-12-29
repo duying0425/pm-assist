@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import json as _json
 import logging as _logging
 import os as _os
+import re
 import time as _time
 
 import access
@@ -3466,6 +3467,15 @@ def meetings_awaiting_sorting_notice(since: str, *, limit: int = 50) -> list[int
             " AND sorting_notified_at='' AND created_at>=? ORDER BY id LIMIT ?", (since, limit))]
 
 
+def filed_meetings(uploader: str, routed_by: list[str], since: str, until: str) -> list[dict]:
+    """这个人上传的会议里，(since, until] 之间登记、由系统自己归到项目的（routed_by 是哪几种归法）：id、title、project。"""
+    with closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT id, title, project FROM meetings WHERE status='active' AND visibility='project' AND uploader=?"
+            f" AND routed_by IN ({','.join('?' * len(routed_by))}) AND created_at>? AND created_at<=? ORDER BY id",
+            (uploader, *routed_by, since, until))]
+
+
 def unsorted_meetings(uploader: str, since: str, *, limit: int = 20) -> list[int]:
     """这个人上传的、还没归到项目的会议（since 之后建的），新的在前。"""
     with closing(get_conn()) as conn:
@@ -3833,11 +3843,11 @@ def projects_with_unpushed_candidates() -> list[str]:
 
 
 def expire_candidates(before: str) -> int:
-    """Pending candidates created before `before` (UTC) become expired."""
+    """Pending candidates created, or last mentioned again (reconcile.note_again), before `before` (UTC) become expired."""
     with _write_connection() as conn:
         return conn.execute(
             "UPDATE candidates SET status='expired', updated_at=CURRENT_TIMESTAMP"
-            " WHERE status='pending' AND created_at<?", (before,),
+            " WHERE status='pending' AND COALESCE(json_extract(payload, '$.seen_at'), created_at)<?", (before,),
         ).rowcount
 
 
@@ -4073,6 +4083,21 @@ def append_note(table: str, row_id: int, text: str, *, conn=None) -> None:
             body = (row["body"] or "").rstrip()
             conn.execute(f"UPDATE {table} SET body=?, updated_at=datetime('now','localtime') WHERE id=?",
                          ((body + "\n" if body else "") + f"[{stamp} 进展] {text}", row_id))
+
+
+def remove_note(table: str, row_id: int, text: str, *, conn=None) -> bool:
+    """Take back the newest progress line append_note wrote with this text; False when it is no longer there."""
+    if table not in ("facts", "todos"):
+        raise ValueError(table)
+    with nullcontext(conn) if conn is not None else _write_connection() as conn:
+        row = conn.execute(f"SELECT body FROM {table} WHERE id=?", (row_id,)).fetchone()
+        body = (row["body"] or "") if row else ""
+        found = list(re.finditer(r"(?:^|\n)\[\d{4}-\d\d-\d\d 进展\] " + re.escape(text) + r"(?=\n|$)", body))
+        if not found:
+            return False
+        conn.execute(f"UPDATE {table} SET body=?, updated_at=datetime('now','localtime') WHERE id=?",
+                     ((body[:found[-1].start()] + body[found[-1].end():]).strip("\n"), row_id))
+    return True
 
 
 # ── 冷启动（P5a）：项目档案、项目干系人、项目级设置 ─────────────────
