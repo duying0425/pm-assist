@@ -233,6 +233,13 @@ class ModelUseTests(TrackingCase):
         for secret in ("机密正文", "私下说的话", "郑明"):
             self.assertNotIn(secret, said)
 
+    def test_the_chat_record_itself_is_not_a_result(self):
+        self.todo("和周启明确认门锁协同")
+        self.at(WEDNESDAY)
+        self.file("_微信聊天/周启明门锁协同.md", chat(("我", "2026-12-30 10:00", "在吗"), ("周启明", "2026-12-30 10:01", "嗯")))
+        self.look(None, verdicts("no"))
+        self.assertEqual([], self.model.calls)
+
     def test_a_batch_for_several_people_is_judged_together(self):
         self.todo("把门锁协同文档三份发两家供应商")
         self.at(WEDNESDAY)

@@ -215,8 +215,11 @@ def register(project: str, walked, now: datetime) -> tuple[list[File], set[str],
     return out, {row[0] for row in changed}, first
 
 
-def _worth_a_look(file: File, skips: tuple) -> bool:
+def _worth_a_look(file: File, skips: tuple, chats: set[str]) -> bool:
+    """可能是哪件事的成果。聊天导出本身不是（chats），里面发过的文件另外看（shared_files）。"""
     name = posixpath.basename(file.path)
+    if file.path in chats:
+        return False
     return (posixpath.splitext(name)[1].casefold() in _SUFFIXES and not _SKIP_NAME.search(name)
             and not _ATTACHMENT.search(file.path) and not workspace.is_excluded(file.path, skips))
 
@@ -278,15 +281,20 @@ _chats: dict[tuple[str, str], tuple[tuple, list[Shared]]] = {}     # (项目, �
 _CHAT_DIR = re.compile(r"聊天|微信|wechat|chatlog", re.I)
 
 
-def shared_files(scope, project: str, walked) -> list[Shared]:
-    """工作区里所有聊天导出发过的文件。只在本机解析，没变的不重读。"""
-    out, seen = [], set()
+def chat_paths(walked) -> set[str]:
+    """工作区里的聊天导出：在导出目录里的 Markdown。"""
     folders = {posixpath.dirname(path[:match.start()]) if (match := _ATTACHMENT.search(path)) else posixpath.dirname(path)
                for path, _ in walked[0] if _ATTACHMENT.search(path) or path.endswith("_media.json")}    # 导出工具留下的
+    return {path for path, info in walked[0] if path.casefold().endswith(".md") and not _ATTACHMENT.search(path)
+            and info.st_size <= CHAT_BYTES
+            and ((folder := posixpath.dirname(path)) in folders or _CHAT_DIR.search(folder))}
+
+
+def shared_files(scope, project: str, walked) -> list[Shared]:
+    """工作区里所有聊天导出发过的文件。只在本机解析，没变的不重读。"""
+    out, seen, chats = [], set(), chat_paths(walked)
     for path, info in walked[0]:
-        folder = posixpath.dirname(path)
-        if (not path.casefold().endswith(".md") or _ATTACHMENT.search(path) or info.st_size > CHAT_BYTES
-                or not (folder in folders or _CHAT_DIR.search(folder))):
+        if path not in chats:
             continue
         key, version = (project, path), (info.st_size, info.st_mtime)
         seen.add(key)
@@ -588,7 +596,8 @@ def _survey(project: str, now: datetime):
     if not first and any(sources.readable(project, path) for path in changed):
         sources.scan(project, triggered_by=ORIGIN, walked=walked)
     items = matters(project)
-    files = [file for file in files if _worth_a_look(file, scope.absorb_skips)]
+    chats = chat_paths(walked)
+    files = [file for file in files if _worth_a_look(file, scope.absorb_skips, chats)]
     weights = Weights([*(file.name for file in files), *(matter.title for matter in items)])
     me = (db.get_user(sources.project_owner(project)) or {}).get("name") or ""
     known = {(row["target_type"], row["target_id"], row["ref"]) for row in db.list_clues(project)}
