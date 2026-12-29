@@ -295,10 +295,10 @@ class ChatTests(TrackingCase):
 
     def test_plain_text_files_and_group_chats(self):
         text = chat(("甲方 李工", "2026-12-29 09:00", "[文件] 需求规格.docx"), ("我", "2026-12-29 09:05", "[文件] 测试纲要.docx"),
-                    ("王大龙", "2026-12-29 09:06", "收到"))
+                    ("王小满", "2026-12-29 09:06", "收到"))
         one, two = tracking.parse_chat("聊天/测试验证.md", text)
         self.assertEqual(("需求规格.docx", False, False), (one.name, one.mine, one.private))
-        self.assertEqual(("2026-12-29 09:05:00", True, {"王大龙", "甲方", "李工"}), (two.at, two.mine, set(two.people)))
+        self.assertEqual(("2026-12-29 09:05:00", True, {"王小满", "甲方", "李工"}), (two.at, two.mine, set(two.people)))
         self.assertEqual([], tracking.parse_chat("说明.md", "# 说明\n**重点** 2026-12-29 09:00\n一句话"))
 
 
