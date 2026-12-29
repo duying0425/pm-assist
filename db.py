@@ -3972,6 +3972,32 @@ def save_clue(project: str, target_type: str, target_id: int, ref: str, *, at: s
             (project, target_type, target_id, ref, at, _json.dumps(detail, ensure_ascii=False), verdict, candidate_id))
 
 
+def activity_rows(project: str, *, since_utc: str, since_local: str, routed_by: list[str]) -> dict:
+    """后台运行记录（activity.py）要的原始行：这个项目从 since 起读资料、整理、发消息、自动记上、归会议各做了什么。"""
+    with closing(get_conn()) as conn:
+        def rows(sql: str, *params) -> list[dict]:
+            return [dict(row) for row in conn.execute(sql, params)]
+
+        def changes(where: str) -> list[dict]:
+            return [_candidate_row(row) for row in conn.execute(
+                "SELECT c.*, (SELECT MIN(k.at) FROM clues k WHERE k.candidate_id=c.id) AS seen FROM candidates c"
+                f" WHERE c.project=? AND {where} ORDER BY c.id", (project, since_utc))]
+
+        return {
+            "runs": rows("SELECT * FROM absorb_runs WHERE project=? AND created_at>=?", project, since_utc),
+            "reports": [_report_row(row) for row in conn.execute(
+                "SELECT * FROM project_reports WHERE project=? AND kind='review' AND created_at>=?", (project, since_local))],
+            "briefings": [_briefing_row(row) for row in conn.execute(
+                "SELECT * FROM briefings WHERE created_at>=? AND items!='[]'", (since_local,))],
+            "automatic": changes("c.status='approved' AND c.reviewer LIKE 'system:%' AND c.reviewed_at>=?"),
+            "closings": changes("c.batch='' AND c.pushed_at>=? AND c.reviewer NOT LIKE 'system:%'"),
+            "meetings": rows("SELECT id, title, created_at FROM meetings WHERE project=? AND status='active' AND created_at>=?"
+                             f" AND routed_by IN ({','.join('?' * len(routed_by))})", project, since_local, *routed_by),
+            "outbox": rows("SELECT open_id, kind, preview FROM outbox WHERE created_at>=?", since_local),
+            "track": next(iter(rows("SELECT * FROM track_state WHERE project=? AND checked_at!=''", project)), None),
+        }
+
+
 def track_state(project: str) -> dict:
     with closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM track_state WHERE project=?", (project,)).fetchone()

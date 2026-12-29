@@ -690,11 +690,9 @@ def handle_card(value: dict, actor: str) -> dict:
 def _change_text(row: dict) -> tuple[str, str, str, str]:
     """(说的是什么, 记下以后怎么说, 同意的按钮, 不同意的按钮)。不带编号，不用内部说法。"""
     item, kind = row["payload"], str(row["payload"].get("kind") or "")
-    if not row.get("batch") and row["target_type"] in _LEDGER and row["op"] in ("add", "update"):
-        text, yes, no = _new_text(row)          # 会议和资料里读到的：带出处
-        if row["status"] != "pending":
-            text = text.partition("\n")[0]
-        return text, "✅ 关掉了" if candidates.closing(item) else "✅ 记下了" if row["op"] == "add" else "✅ 改好了", yes, no
+    if row["status"] == "pending" and not row.get("batch") and row["target_type"] in _LEDGER and row["op"] in ("add", "update"):
+        text, yes, no = _new_text(row)          # 会议和资料里读到的：带出处，问法和定时消息里一样
+        return text, "", yes, no
     name = _clean(item.get("title") or item.get("entity_title") or item.get("name"))
     if row["op"] == "merge":
         titles = "、".join(f"「{_clean(title, 30)}」" for title in item.get("merged_titles") or [])
@@ -720,7 +718,13 @@ def _change_text(row: dict) -> tuple[str, str, str, str]:
     return "\n".join(filter(None, [quiet.soften(head), _clean(quiet.soften(detail), 200)])), "✅ 记下了", "记下来", "不用"
 
 
-def changes_card(items: list[dict], *, remaining: int | None = None) -> dict:
+def change_line(row: dict) -> str:
+    """一条已经改过的，写成一行：说的是什么、改成了什么。"""
+    text, done, *_ = _change_text({**row, "status": "approved"})
+    return "，".join(filter(None, [text.replace("**", "").replace("\n", "，"), done.removeprefix("✅ ")]))
+
+
+def changes_card(items: list[dict], *, remaining: int | None = None, title: str = "") -> dict:
     """对话里记下的、要本人点一下的改动，和主动来看的「还没确认的事」。按钮和 candidates.view 是同一套，状态每次从库里读。"""
     base = {"ids": [c["id"] for c in items], **({"inbox": 1} if remaining is not None else {})}
     mixed, blocks = len({c["project"] for c in items}) > 1, []
@@ -737,7 +741,8 @@ def changes_card(items: list[dict], *, remaining: int | None = None) -> dict:
         else:
             state = {"approved": done, "ignored": "⏭ 没有动", "expired": "已经过时，没有记", "reverted": "↩️ 已撤回"}.get(
                 row["status"], f"没记成：{_clean(quiet.soften(row.get('error') or '原来的内容可能已经改过'), 100)}")
-            text += f"\n{state}"
+            source = "" if row.get("batch") or row["op"] == "link" else source_text(row["payload"])
+            text += "\n".join(["", *([f"出自{source}"] if source else []), state])
             if row["status"] == "approved" and row["reviewer"] and ledger.can_undo(row["target_type"], row["payload"]):
                 buttons = [views.button("撤回", {"action": "candidate_undo", "id": row["id"], **base})]
         blocks += [views.item(text, buttons), views.divider()]
@@ -751,7 +756,7 @@ def changes_card(items: list[dict], *, remaining: int | None = None) -> dict:
         foot.append(views.button("看下一批", {"action": "candidate_more", **base}))
     if foot:
         blocks.append(views.actions(foot))
-    title = (f"还有 {waiting} 件等你说一声" if waiting and done else f"这 {waiting} 件要记吗？" if waiting > 1 else "这件事要记吗？"
+    title = title or (f"还有 {waiting} 件等你说一声" if waiting and done else f"这 {waiting} 件要记吗？" if waiting > 1 else "这件事要记吗？"
              if waiting else f"✅ 记下了{f' {done} 件' if done > 1 else ''}" if done else "处理好了")
     return views.card(title, blocks, tone="blue" if waiting else "green")
 

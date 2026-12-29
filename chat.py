@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import access
 import agent
 import ai_client
+import briefing
 import candidates
 import db
 import marks
@@ -231,6 +232,9 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
         turn.followups.append(continuation_view(**result.continuation))
     if submitted.view:
         turn.followups.append(submitted.view)
+    if result and result.shown:
+        turn.followups.append(await asyncio.to_thread(lambda: briefing.changes_card(
+            db.get_candidates(result.shown), title="最近改过的，点错了可以撤回")))
     if clarify and staff and clarify.get("q"):
         db.save_pending_clarify(chat_id, clarify["q"], context=ai_text)
         turn.followups.append(clarify_view(clarify["q"], clarify.get("opts") or [], chat_id,

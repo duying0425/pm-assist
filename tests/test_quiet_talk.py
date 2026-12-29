@@ -1,5 +1,6 @@
 """无感支持第 3 步：本人亲口说的直接记、能撤回；对没确认的事说一句就行；又被提到的再问；会议按参会人自动归项目。"""
 import asyncio
+import time
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
@@ -10,6 +11,7 @@ from test_briefing import AFTERNOON, TUESDAY, BriefingCase
 from test_onboarding import OnboardingCase
 from test_routing_people import PeopleCase, doc
 
+import activity
 import agent
 import agent_tools
 import briefing
@@ -183,6 +185,92 @@ class AnswerTests(TalkCase):
         number = self.heard("寄样品")
         self.propose({"kind": "new_todo", "title": "寄样品", "owner": "张三"})
         self.assertIn(f"answer_unconfirmed 交 N{number} yes", self.told()[0]["rejected"][0]["reason"])
+
+
+class RecordTests(TalkCase):
+    """后台做了什么都查得到：对话里问、撤回，管理员看运行记录。"""
+
+    def noted(self, todo, value="样品到了"):
+        ids, _ = candidates.queue("719", "absorb", [{"kind": "update_todo", "id": f"T{todo}", "field": "note", "value": value,
+                                                     "evidence": {"ref": "沟通/电话记录.md", "date": "2026-12-28", "quote": value}}])
+        return ids[0]
+
+    def test_what_did_you_change_for_me(self):
+        todo = self.todo("寄样品", "2027-02-01")
+        number = self.noted(todo)
+        self.propose({"kind": "new_todo", "title": "发报价单"})
+        turn = self.say("你最近替我改了什么", reply(calls=[("recent_changes", {})]), reply("改了 2 条。"))
+        self.assertEqual("改了 2 条。", turn.reply)
+        listed = self.told()[0]["items"]
+        self.assertEqual(["资料里读到，自动记的", "用户说的"], [row["how"] for row in listed])
+        self.assertIn("《电话记录》", listed[0]["source"])
+        self.assertEqual("最近改过的，点错了可以撤回", self.shown["title"])
+        self.assertPlain(self.shown)
+        self.say("第一条撤回", reply(calls=[("undo_changes", {"ids": [f"N{number}", "N999"]})]), reply("撤回了。"))
+        self.assertEqual([True, False], [row["ok"] for row in self.told()[0]["results"]])
+        self.assertNotIn("样品到了", db.get_todo(todo)["body"])
+        self.assertPlain(self.shown)
+
+    def test_chat_names_are_shown_to_me_but_not_told_to_the_model(self):
+        todo = self.todo("发报价单")
+        ids, _ = candidates.queue("719", "track", [{"kind": "update_todo", "id": f"T{todo}", "field": "status", "value": "done",
+            "evidence": {"ref": "聊天/周启明.md#1", "date": "2026-12-28", "quote": "报价单_v3.docx", "to": "周启明", "how": "sent"}}])
+        candidates.review(ids[0], "pm", approve=True)
+        self.say("你最近替我改了什么", reply(calls=[("recent_changes", {})]), reply("关掉了一条。"))
+        self.assertEqual("微信收发文件的记录（12-28）", self.told()[0]["items"][0]["source"])
+        for private in ("周启明", "报价单_v3", "聊天/"):
+            self.assertNotIn(private, str(self.told()))
+
+    def test_other_projects_are_not_listed_or_undone(self):
+        ids, _ = candidates.queue("other", "absorb", [{"kind": "new_todo", "title": "别人的"}])
+        candidates.review(ids[0], "other-pm", approve=True)
+        self.say("撤回", reply(calls=[("recent_changes", {}), ("undo_changes", {"ids": [f"N{ids[0]}"]})]), reply("没有。"))
+        listed, undone = self.told()
+        self.assertEqual(0, listed["total"])
+        self.assertFalse(undone["results"][0]["ok"])
+        self.assertEqual("approved", db.get_candidate(ids[0])["status"])
+
+    def test_the_admin_sees_what_happened_and_how_well(self):
+        todo, late = self.todo("寄样品"), self.todo("发报价单", "2027-02-01")
+        self.noted(todo)
+        ids = [candidates.queue("719", "track", [{"kind": "update_todo", "id": f"T{number}", "field": "status", "value": "done",
+               "evidence": {"ref": f"{number}.docx", "date": "2026-12-28", "quote": f"{number}.docx", "how": "done"}}])[0][0]
+               for number in (todo, late)]
+        db.mark_candidates_pushed(ids, "2026-12-29 01:00:00")
+        candidates.review(ids[0], "pm", approve=True)
+        candidates.review(ids[1], "pm", approve=False)
+        self.push()
+        seen = activity.overview("719", 60)
+        figures = {row["label"]: row["value"] for row in seen["figures"]}
+        self.assertEqual("50%", figures["问能不能关，问对的"])
+        self.assertEqual("0 条", figures["消息里出现内部说法"])
+        self.assertIn("自动记上", {row["what"] for row in seen["entries"]})
+        self.assertIn("寄样品，样品到了（《电话记录》12-28），记上进展了", {row["result"] for row in seen["entries"]})
+        self.assertEqual("还没有对照过工作区", seen["watch"])
+
+    def test_the_page_is_for_admins(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        app = FastAPI()
+        app.include_router(support.web_admin.router)
+        for who, role, status in (("admin", "super_admin", 200), ("pm", "pm", 403)):
+            client = self.enterContext(TestClient(app))
+            client.cookies.set("pm_session", support.web_admin._make_session(
+                {"open_id": who, "name": who, "role": role, "exp": time.time() + 60}))
+            self.assertEqual(status, client.get("/admin/api/projects/719/activity").status_code)
+
+    def test_help_and_a_bare_yes(self):
+        import commands
+        def help_for(who, *args):
+            return asyncio.run(support.main._cmd_help(commands.Invocation(
+                command=commands.lookup("help"), text="/help", rest=" ".join(args), args=list(args), chat_id="c1",
+                chat_type="p2p", user=db.get_user(who))))
+        self.assertIn("直接跟我说就行", help_for("pm"))
+        self.assertTrue(quiet.plain(help_for("pm")))
+        self.assertIn("/todo", help_for("pm", "all"))
+        self.assertIn("/todo", help_for("pm", "todo"))
+        self.assertIn("/todo", help_for("other-pm"))
+        self.assertFalse(asyncio.run(support.main._handle_text_confirmation("c1", "可以", "pm")))     # 交给对话
 
 
 class AgainTests(BriefingCase):

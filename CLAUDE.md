@@ -134,6 +134,7 @@ pm-assist/
 ├── due_reminder.py  # 到期提醒（v1.31.0）：工作日早上每个 PM 一张卡，列逾期、今天和下一个工作日到期的待办，卡上可完成、改期、作废、撤回（不调模型）
 ├── quiet.py         # 无感支持（v1.32.0）的开关和判断：哪些项目、哪些人只收一条消息，按档案成熟度每天问几件，消息里不出现的内部用词 JARGON
 ├── briefing.py      # 定时消息（v1.32.0）：各功能用 register 交来想问的事（到期待办、未确认的新事、未归项目的会议、建档问题），排序、限量、合成一条；做完了的当场问（push_now）；按钮、撤回、对话里的提示；对话里记下的改动用平常说法画成卡（changes_card，v1.34.0）
+├── activity.py      # 后台运行记录（v1.35.0）：把读资料、每周整理、发出的消息、自动记上的、自动归的会议拼成时间表，和看效果的几个数（后台「日志」页，只给管理员）；对话工具 recent_changes 用同一批记录
 ├── tracking.py      # 事情跟到底（v1.33.0）：无感支持的项目白天每 10 分钟看一遍文件名和时间、微信里发出的文件，对上没做完的事就提「可以关了」；决定白天何时读资料
 ├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
 ├── project_profile.py # 冷启动：项目档案栏目注册表（project_profile.define）、校验写入、按消费方和可见性生成注入文本、/profile
@@ -469,7 +470,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **已有项目接入（冷启动 P5e）**：`adoption.assess` 只查库，把项目分成 A、B、C、D、E 五类（`adoption._ORDER` 依次匹配，阈值都是设置项）。项目级设置 `onboarding_existing_mode`：off（默认）什么都不做，shadow 只在后台「接入评估」显示，on 才由 `adoption.deliver` 随早报发接入卡；台账多的 B、C 类默认也读几份资料查漏，接入时资料读不了的接好后自动接着做（`results.blocked`）；改回 off 或 shadow 时 `onboarding.register_hold` 让这个项目的发卡、提问和起草都停住。现有台账只经体检卡上人逐条选的改动，写入走 `candidates.decide`，可用 `candidates.undo`（`ledger.Target.undo`）撤回。说明见 `docs/项目自动化/冷启动.md`「P5e 已完成的内容」。
 
-**无感支持的项目里怎么记**（v1.34.0）：本人在私聊主对话里亲口说的（`Ctx.from_user`），待办、事项、档案、已有人员的角色都直接写入，走 `candidates.submit_turn(direct=True)`，和点「入库」一样留记录、能撤回。这一轮调过 `material=True` 的工具（读文件、搜正文、查会议、读会议、子任务）之后提的，不算亲口说的，先发卡问（`Ctx.material`）；新的返回别人写的内容的工具要带上这个标记。人员和组织、定时任务照旧要点。对还没确认的事表态用 `answer_unconfirmed`（N 编号，只在本人说话的这一轮给，读过资料的这一轮不收），会议归属用 `file_meeting`。相近的新增会退回给模型，确实是另一件的带 `is_new: true` 再提。卡片画法是 `briefing.changes_card`（`candidates.view` 按项目自动选），别处写好的提示用 `quiet.soften` 换成平常说法。
+**无感支持的项目里怎么记**（v1.34.0）：本人在私聊主对话里亲口说的（`Ctx.from_user`），待办、事项、档案、已有人员的角色都直接写入，走 `candidates.submit_turn(direct=True)`，和点「入库」一样留记录、能撤回。这一轮调过 `material=True` 的工具（读文件、搜正文、查会议、读会议、子任务）之后提的，不算亲口说的，先发卡问（`Ctx.material`）；新的返回别人写的内容的工具要带上这个标记。人员和组织、定时任务照旧要点。对还没确认的事表态用 `answer_unconfirmed`（N 编号，只在本人说话的这一轮给，读过资料的这一轮不收），会议归属用 `file_meeting`。查最近改了什么用 `recent_changes`、撤回用 `undo_changes`（v1.35.0，同样只在本人说话的这一轮给，读过资料的这一轮不收）。相近的新增会退回给模型，确实是另一件的带 `is_new: true` 再提。卡片画法是 `briefing.changes_card`（`candidates.view` 按项目自动选），别处写好的提示用 `quiet.soften` 换成平常说法。
 
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 

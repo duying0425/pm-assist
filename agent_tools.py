@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 
 import access
+import activity
 import agent
 from agent import Ctx, ToolError, tool
 import briefing
@@ -842,6 +843,48 @@ def answer_unconfirmed(args, ctx):
                 result["status"], "之前已经处理过")})
     _trace(ctx, f"answer_unconfirmed → 处理 {len(done)} 件，退回 {len(refused)} 件")
     return {"done": done, "refused": refused, "note": "答复里用一句话说明结果，不写 N 编号；系统会另发可以撤回的卡片。"}
+
+
+@tool("recent_changes",
+      "用户问「你最近替我改了什么」「这几天记了哪些」「这条是谁改的」时，用它列出最近写进去的改动：资料里读到后自动记上的、"
+      "用户自己说的和点的。答复后系统会附一张卡片，可以逐条撤回。",
+      {"days": {"type": "integer", "description": "往回看几天，默认 7，最多 60"}, "project": _PROJECT},
+      offer=_speaking, limit=12000)
+def recent_changes(args, ctx):
+    user, name = _current_user(ctx), (args.get("project") or "").strip()
+    allowed = _unconfirmed_projects(ctx, user)
+    if name and name not in allowed:
+        raise ToolError("no_permission", f"项目「{name}」没有可查的改动记录。", "可查的项目：" + "、".join(allowed))
+    rows = activity.changes(user, [name] if name else allowed, args.get("days") or 7)
+    ctx.shown = [row["id"] for row in rows[:candidates.PAGE]]
+    _trace(ctx, f"recent_changes → {len(rows)} 条")
+    return {"total": len(rows), "items": [
+        {"id": f"N{row['id']}", "what": briefing.change_line(row), "project": row["project"],
+         "how": "资料里读到，自动记的" if row["reviewer"].startswith("system:") else
+                "用户说的" if row["batch"] else "读到以后用户同意的",
+         "source": briefing.told_source(row["payload"]), "when": activity._beijing(row["reviewed_at"])} for row in rows[:40]],
+        "note": "先说有几条、大致是哪些，自动记的说明出处；不写 N 编号。用户要撤回其中某条，用 undo_changes。"}
+
+
+@tool("undo_changes", "用户要撤回最近某几条改动时用。编号用 recent_changes 返回的 id，只撤用户明确说到的。",
+      {"ids": {"type": "array", "maxItems": 10, "items": {"type": "string"}}},
+      required=("ids",), mode="ask", parallel=False, offer=_speaking, limit=4000)
+def undo_changes(args, ctx):
+    if ctx.material:
+        raise ToolError("no_permission", "这一轮读过文件或会议，不能代用户撤回。", "请用户在卡片上点「撤回」，或者下一句再说。")
+    allowed, results = _unconfirmed_projects(ctx, _current_user(ctx)), []
+    for value in args["ids"]:
+        number = str(value).strip().lstrip("#").upper().removeprefix("N")
+        row = db.get_candidate(int(number)) if number.isdecimal() and len(number) <= 18 else None
+        if not row or row["project"] not in allowed:
+            results.append({"id": f"N{number}", "ok": False, "reason": "没有这条改动，用 recent_changes 查编号。"})
+            continue
+        result = candidates.undo(row["id"], ctx.user["open_id"])
+        results.append({"id": f"N{number}", "ok": result["ok"], "what": briefing.change_line(row),
+                        **({} if result["ok"] else {"reason": quiet.soften(result["message"])})})
+        ctx.settled += [row["id"]] if result["ok"] else []
+    _trace(ctx, f"undo_changes → {sum(item['ok'] for item in results)} 条")
+    return {"results": results}
 
 
 @tool("file_meeting",

@@ -792,6 +792,8 @@ async def _handle_text_confirmation(chat_id: str, text: str, actor: str = "") ->
         return False
     approve = normalized in _CONFIRM_SAVE_TEXTS
     queued = await asyncio.to_thread(candidates.confirm_text, chat_id, actor, approve=approve)
+    if not queued and await asyncio.to_thread(quiet.person, actor):
+        return False            # 没有等着点的卡片：这句多半是在回答助手的话，交给对话
     if not queued:
         message = ("当前没有待确认项；需要保存时请点击确认卡片，或先发具体内容。" if approve else "当前没有待确认项。")
     elif not approve:
@@ -2381,9 +2383,43 @@ async def _cmd_version(inv: commands.Invocation):
     return f"pm-assist v{_VERSION}"
 
 
+# 用无感支持的人（quiet.py）发 /help 看到的：平时说话就行，命令放在 /help all
+_TALK_HELP = """**直接跟我说就行，不用记命令**
+
+记东西、改东西：
+- 记一下，周四前给周启明发报价单
+- 那份报价发了
+- 样品改到下周五
+- 这条不用做了
+
+问事情：
+- 现在卡在哪
+- 这周有哪些到期
+- 上次周会定了什么
+- 找一下接口协议的最新版
+
+让我帮忙：
+- 看看这份纪要，有要做的记一下
+- 每周五下午五点提醒我发周报
+- 起草一段给客户的进展说明
+
+看我做了什么：
+- 你最近替我改了什么
+- 刚才那条撤回
+
+工作日早上我会发一条消息，说当天要紧的几件事。看到某件事像是做完了，会当场问你能不能关。
+
+以前的命令都还能用，发 `/help all` 查看。"""
+
+
 @commands.command("help", level=commands.PUBLIC, free_text=True, summary="查看当前账号可用的命令",
                   help=_ACCOUNT_HELP + "- `/help [命令]` 查看当前账号可用的命令，或某个命令的用法（如 `/help todo`）")
 async def _cmd_help(inv: commands.Invocation):
+    if inv.chat_type == "p2p" and await asyncio.to_thread(quiet.person, inv.open_id):
+        if not inv.args:
+            return _TALK_HELP
+        if inv.args[0].lower() in ("all", "全部"):
+            return commands.help_text(inv.user)
     if inv.args:
         return commands.help_for(inv.args[0], inv.user)
     return commands.help_text(inv.user)

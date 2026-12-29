@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 import access
 import accounts
+import activity
 import web_auth
 import adoption
 import db
@@ -818,6 +819,13 @@ def api_undo_batch_entry(name: str, data: dict, user: dict = Depends(staff_user)
         raise HTTPException(status_code=400, detail="请提供要撤回的条目编号 id。")
     text = _onboarding_call(adoption.undo, name, entry, user["open_id"])
     return {"text": text, "batches": adoption.batches(name)}
+
+
+@router.get("/api/projects/{name}/activity")
+def api_project_activity(name: str, days: int = Query(default=activity.DAYS, ge=1, le=activity.MAX_DAYS),
+                         user: dict = Depends(active_admin)):
+    """后台替这个项目做了什么，和看效果的几个数。只给管理员。"""
+    return activity.overview(_managed_project(user, name), days)
 
 
 # ── Logs ──────────────────────────────────────────────────────
