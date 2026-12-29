@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.33.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.35.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -863,7 +863,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.33.0，镜像 `pm-assist:1.33.0-b4ae343`（2026-12-29 23:08 切换，发布目录 `releases/quiet-tracking-b4ae343`，上一版 `1.32.0-e6dcc98`）**；以飞书 `/version` 为准。无感支持第 2 步（见 CHANGELOG），只换业务镜像，无迁移（`init_db` 补 `workspace_files`、`clues`、`track_state` 三张表）、无新依赖，`.env` 和挂载不变；备份 `backups/20261229T150742Z-pre-quiet-tracking-zet59bx9`，回退在发布目录执行 `python3 ship.py rollback`。上线后 719 按用户在决定卡上的选择改成自动读资料（`absorb_mode=auto`，每天最多 20 次、200 万字，其中 5 次留给看文件名判断），条件是路径里带「微信」的一律跳过（不吸收清单 `_微信聊天`、`*微信*`，后者也会跳过文件名带「微信」的通话转写），不要去掉这条；其他项目仍是 confirm。第一次自动读（2026-12-30 6:30）、第一次当场问和飞书里点按钮待验证。
+- **线上版本：v1.35.0，镜像 `pm-assist:1.35.0-c7223f4`（2026-12-30 00:00 切换，发布目录 `releases/quiet-finish-c7223f4`，上一版 `1.33.0-b4ae343`）**；以飞书 `/version` 为准。无感支持第 3、4 步，1.33.1、1.34.0 一起上线（见 CHANGELOG），只换业务镜像，无迁移、无新依赖，`.env`、挂载和设置不变；备份 `backups/20261229T155853Z-pre-quiet-finish-ihw5zgxd`，回退在发布目录执行 `python3 ship.py rollback`。会议按参会人自动归项目暂时几乎不起作用（回放 39 场归了 0 场，规则要两个不同的人）。飞书里真人对话和点按钮待验证。
+- 上一版 `1.33.0-b4ae343`（2026-12-29 23:08 切换，发布目录 `releases/quiet-tracking-b4ae343`，上一版 `1.32.0-e6dcc98`）：无感支持第 2 步（见 CHANGELOG），只换业务镜像，无迁移（`init_db` 补 `workspace_files`、`clues`、`track_state` 三张表）、无新依赖，`.env` 和挂载不变；备份 `backups/20261229T150742Z-pre-quiet-tracking-zet59bx9`，回退在发布目录执行 `python3 ship.py rollback`。上线后 719 按用户在决定卡上的选择改成自动读资料（`absorb_mode=auto`，每天最多 20 次、200 万字，其中 5 次留给看文件名判断），条件是路径里带「微信」的一律跳过（不吸收清单 `_微信聊天`、`*微信*`，后者也会跳过文件名带「微信」的通话转写），不要去掉这条；其他项目仍是 confirm。第一次自动读（2026-12-30 6:30）、第一次当场问和飞书里点按钮待验证。
 - 上一版 `1.32.0-e6dcc98`（2026-12-29 22:36 切换，发布目录 `releases/quiet-support-e6dcc98`，上一版 `1.31.0-347bd01`）：无感支持第 1 步（见 CHANGELOG），只换业务镜像，无迁移（`init_db` 补一张表 `briefings`）、无新依赖，`.env` 和挂载不变；备份 `backups/20261229T143502Z-pre-quiet-support-hm87yaom`，回退在发布目录执行 `python3 ship.py rollback`。只有 719 打开了 `quiet_support`，并把每日读取上限设为 20 次、200 万字，`_微信聊天` 目录不吸收；`absorb_mode` 仍是 confirm，改自动要先问用户。第一条定时消息（2026-12-30 9 点）和飞书里点按钮待验证。
 - 上一版 `1.31.0-347bd01`（2026-12-29 17:53 切换，发布目录 `releases/due-reminder-347bd01`，上一版 `1.30.0-81d857d`）：到期提醒（见 CHANGELOG），只换业务镜像，无迁移（`init_db` 补一张表 `due_reminders`）、无新依赖，`.env` 和挂载不变；备份 `backups/20261229T095118Z-pre-due-reminder-a3v0823g`，回退在发布目录执行 `python3 ship.py rollback`。719 和本田的 `due_reminder` 已打开，雅迪和全局值为关；第一张卡 2026-12-29 17:58 发送成功。飞书里点卡上的按钮、工作日 9 点的自动发送待验证。
 - 上一版 `1.30.0-81d857d`（2026-12-28 21:16 切换，发布目录 `releases/chat-file-write-81d857d`，上一版 `1.29.0-e704753`）：飞书私聊和网页对话里也能新建、修改、移走项目文件，一律发确认卡（见 CHANGELOG），只换业务镜像，无迁移、无新依赖，`.env` 和挂载不变；备份 `backups/20261228T131528Z-pre-chat-file-write-x3ir21gt`，回退在发布目录执行 `python3 ship.py rollback`。真实模型使用效果和群晖上真正写一次文件待验证。
