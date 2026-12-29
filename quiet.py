@@ -41,6 +41,14 @@ JUDGE_CALLS = settings.define(
                 "上限里扣。0 表示只用规则。")
 
 
+ROOMIER = 3     # 后台读资料、整理时，一次最多输出多少，放宽到平常设置的几倍
+
+
+def output_limit(project: str | None, usual: int) -> int:
+    """一次调用最多输出多少 token。模型先想再写，想的过程也算在里面：读得多时光想就用完了，答案一个字都出不来。"""
+    return usual * ROOMIER if enabled(project) else usual
+
+
 def enabled(project: str | None) -> bool:
     """这个项目用不用无感支持。"""
     return bool(project) and not access.is_unbound(project) and bool(MODE.get(project=project))

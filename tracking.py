@@ -54,6 +54,7 @@ URGENT_GAP = timedelta(minutes=20)
 URGENT_FILES = 40       # 一轮最多翻几份刚改过的资料
 HOLD_DAYS = 3           # 答过「还没完」以后，几天内不拿别的成稿再问同一件事
 PAIRS = 30              # 一次调用最多判断几对
+JUDGE_TOKENS = 10000    # 判断一次最多输出多少：答案很短，主要是想的过程，25 对时 3000 不够
 CALLS_PER_TICK = 2
 PER_MATTER = 3          # 一件事一轮最多看几份文件
 LOST_SHARE = 0.3        # 登记过的文件一次少了这么多，不当成删除
@@ -416,7 +417,7 @@ def judge_messages(clues: list[Clue], today: str) -> list[dict]:
 
 async def judge(clues: list[Clue], today: str, model_call: absorb.ModelCall) -> dict[int, str]:
     """{第几对: 结论}。模型没答到的不在里面。"""
-    content, _ = await model_call(judge_messages(clues, today), 3000)
+    content, _ = await model_call(judge_messages(clues, today), JUDGE_TOKENS)
     results = absorb.parse_json(content).get("results")
     out = {}
     for row in results if isinstance(results, list) else []:

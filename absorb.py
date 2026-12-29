@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -606,10 +606,32 @@ class Piece:
     author: str = ""      # 登记时的资料作者（open_id）；项目换过人时，以前的资料仍是原来的人写的
 
 
+_LINES = re.compile(r"^(.*?)L(\d+)-(\d+)$")
+
+
+def _joined(pieces: list[Piece]) -> list[Piece]:
+    """同一份资料里连着的短段合成一块送，出处只写一次：录音转写一句话一段，分开送时出处比正文还长。
+    只用在送模型的写法上，登记和「读过哪些」仍按原来的段。"""
+    out: list[Piece] = []
+    for piece in pieces:
+        last = out[-1] if out else None
+        starts, ends = (_LINES.match(last.locator), _LINES.match(piece.locator)) if last else (None, None)
+        if (starts and ends and (last.ref, last.date, last.author) == (piece.ref, piece.date, piece.author)
+                and int(ends[2]) <= int(starts[3]) + 1          # 中间有读过的段，不接在一起，免得看着像连着说的
+                and len(last.text) + len(piece.text) < sources.SEGMENT_CHARS):
+            label = starts[1] if starts[1] == ends[1] else ""       # 小标题在正文里都有，跨了几节时定位只写行号
+            out[-1] = replace(last, locator=f"{label}L{starts[2]}-{ends[3]}", text=f"{last.text}\n{piece.text}",
+                              chars=last.chars + piece.chars)
+        else:
+            out.append(piece)
+    return out
+
+
 def extract_messages(project: str, memory: Memory, pieces: list[Piece], today: date, *,
                      system: str = "") -> list[dict]:
     """一次提取调用的消息；档案已填的项目附上档案。system 不给时用日常提取的提示（基线建档用自己的）。"""
-    nonce = secrets.token_hex(3)
+    nonce, joined = secrets.token_hex(3), quiet.enabled(project)
+    pieces = _joined(pieces) if joined else pieces
     names = {open_id: (db.get_user(open_id) or {}).get("name") or "" for open_id in {p.author for p in pieces} if open_id}
     blocks, others = [], False
     for number, piece in enumerate(pieces, 1):
@@ -622,6 +644,9 @@ def extract_messages(project: str, memory: Memory, pieces: list[Piece], today: d
               else "未知（资料里的「我」「本人」不认定是谁，相应负责人留空）")
     if others:
         author += "；定位后面标了作者的资料，「我」「本人」指标出的那个人"
+    if joined and any(sources.SPOKEN_HEAD.search(piece.text) for piece in pieces):
+        author += ("\n小标题是「时间 人名」的是录音转写：小标题下面是这个人说的话，里面的「我」指这个人，不是资料作者。"
+                   "人名是「Speaker 1」「说话人1」这类代号的，没认出是谁，不要猜；该他负责的事负责人留空")
     import project_profile
 
     profile = project_profile.for_consumer(project, "absorb", "pm")
@@ -823,7 +848,7 @@ async def resolve_conflicts(scope, project: str, conflicts: list[dict], *, calls
         messages = [{"role": "system", "content": CONFLICT_SYSTEM}, {"role": "user", "content": "\n\n".join(lines)}]
         usage: dict = {}
         try:
-            content, usage = await model_call(messages, 2000)
+            content, usage = await model_call(messages, quiet.output_limit(project, 2000))
             results = parse_json(content).get("results") or []
         except AbsorbModelError as exc:
             usage = exc.usage or usage
@@ -985,7 +1010,7 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
     messages = extract_messages(project, memory, batch, today, system=extract_system(project, scale=scale))
     try:
         try:
-            content, usage = await model_call(messages, MAX_TOKENS.get() * scale)
+            content, usage = await model_call(messages, quiet.output_limit(project, MAX_TOKENS.get() * scale))
         except AbsorbModelError as exc:
             await asyncio.to_thread(record_call, exc.usage, chars)
             # 输出太长被截断：已经完整输出的变更照用，这一批算读过，不再花两次调用拆半重读

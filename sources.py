@@ -117,6 +117,10 @@ def markdown_segments(text: str) -> list[Segment]:
     return out
 
 
+# 录音转写：「## 00:01:24 张三」一行，下面是这个人说的话
+SPOKEN_HEAD = re.compile(r"^#{1,6} \d{1,2}:\d{2}(?::\d{2})? \S", re.M)
+
+
 def text_segments(text: str) -> list[Segment]:
     return _chunks(list(enumerate(text.splitlines(), 1)), "")
 

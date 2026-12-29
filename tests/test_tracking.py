@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from support import bind, setup_world, write
 import absorb
+import ai_client
 import briefing
 import candidates
 import db
@@ -28,10 +29,11 @@ class FakeModel:
     """按顺序答；没有准备答案时答「不相干」。"""
 
     def __init__(self, *replies):
-        self.replies, self.calls = list(replies), []
+        self.replies, self.calls, self.limits = list(replies), [], []
 
     async def __call__(self, messages, max_tokens):
         self.calls.append(messages)
+        self.limits.append(max_tokens)
         reply = self.replies.pop(0) if self.replies else {"results": []}
         if isinstance(reply, Exception):
             raise reply
@@ -261,6 +263,71 @@ class ModelUseTests(TrackingCase):
         self.file("温控接口协议.docx")
         self.assertEqual([], self.look(None, RuntimeError("网络")))
         self.assertEqual(1, len(self.look(None, verdicts("done"))))
+
+
+class RoomToAnswerTests(TrackingCase):
+    """读得多时答案写得完：输出上限放宽，零碎的段合起来送；没打开无感支持的项目一字不变。"""
+
+    TALK = "# 讨论\n" + "\n".join(f"## 00:0{n}:00 {who}\n{text}\n" for n, (who, text) in enumerate(
+        [("Speaker 1", "样件我下周三给你"), ("周启明", "我来催厂家"), ("Speaker 1", "好的"), ("周启明", "那先这样")], 1))
+
+    def read(self, *replies):
+        utc = self.now.astimezone(timezone.utc)
+        sources.scan("719")
+        run, model = absorb.request("719", queued=True, now=utc), FakeModel(*replies)
+        db.update_absorb_run(run["id"], status="running")
+        asyncio.run(absorb.execute(db.get_absorb_run(run["id"]), model_call=model, now=utc))
+        return model, model.calls[0][1]["content"].partition("## 新资料")[2]
+
+    def segments(self):
+        item, = db.list_source_items("719")
+        return len(item["segments"]), len(item["absorbed_segments"])
+
+    def test_a_transcript_goes_as_one_passage_and_is_remembered_by_sentence(self):
+        self.file("1228/讨论.md", self.TALK)
+        change = {"op": "new_todo", "title": "催厂家给样件", "owner": "周启明",
+                  "evidence": {"file": "1228/讨论.md", "locator": "L1-14", "quote": "我来催厂家"}}
+        model, told = self.read({"changes": [change]})
+        self.assertEqual(1, told.count("路径：1228/讨论.md"))
+        self.assertIn("定位：L1-", told)
+        self.assertIn("## 00:02:00 周启明\n我来催厂家", told)
+        self.assertIn("里面的「我」指这个人，不是资料作者", model.calls[0][1]["content"])
+        self.assertEqual([absorb.MAX_TOKENS.get() * quiet.ROOMIER], model.limits[:1])
+        row, = db.list_candidates(projects=["719"])
+        self.assertEqual(("周启明", "我来催厂家"), (row["payload"]["owner"], row["payload"]["evidence"]["quote"]))
+        # 登记和「读过哪些」仍按一句一段：补一句只读那一句
+        total, read = self.segments()
+        self.assertEqual(total, read)
+        self.assertGreaterEqual(total, 4)
+        self.at(WEDNESDAY)
+        self.file("1228/讨论.md", self.TALK + "## 00:09:00 周启明\n厂家说周五能到\n")
+        _, told = self.read()
+        self.assertIn("厂家说周五能到", told)
+        self.assertNotIn("我来催厂家", told)
+
+    def test_only_neighbours_of_one_document_are_joined(self):
+        piece = lambda ref, lines, text, day="2026-12-28": absorb.Piece(ref, day, f"讨论 / {text} · L{lines}", text, text, 2)
+        joined = absorb._joined([piece("a.md", "1-3", "甲"), piece("a.md", "4-6", "乙"), piece("a.md", "10-12", "丙"),
+                                 piece("b.md", "1-3", "丁"), piece("b.md", "4-6", "戊", "2026-12-29"),
+                                 piece("b.md", "7-9", "长" * sources.SEGMENT_CHARS, "2026-12-29")])
+        self.assertEqual(["甲\n乙", "丙", "丁", "戊"], [one.text for one in joined[:4]])
+        self.assertEqual(["L1-6", "讨论 / 丙 · L10-12"], [one.locator for one in joined[:2]])
+        self.assertEqual(5, len(joined))
+
+    def test_other_projects_are_asked_exactly_as_before(self):
+        settings.update("quiet_support", "0", "admin", project="719")
+        self.file("1228/讨论.md", self.TALK)
+        model, told = self.read()
+        self.assertEqual(self.segments()[0], told.count("路径：1228/讨论.md"))
+        self.assertNotIn("录音转写", model.calls[0][1]["content"])
+        self.assertEqual([absorb.MAX_TOKENS.get()], model.limits[:1])
+
+    def test_the_weekly_tidy_up_gets_the_same_room_and_time(self):
+        for on, limit, seconds in (("1", 48000, 540), ("0", 16000, 180)):
+            settings.update("quiet_support", on, "admin", project="719")
+            with patch.object(ai_client, "_ask", AsyncMock(return_value=('{"summary": "", "report": "好", "changes": []}', {}))) as ask:
+                asyncio.run(ai_client.review_project("719", "台账", counts="", max_changes=5))
+            self.assertEqual((limit, seconds), (ask.await_args.kwargs["max_tokens"], ask.await_args.kwargs["timeout"]))
 
 
 class ChatTests(TrackingCase):

@@ -192,14 +192,17 @@ async def project_status(project: str, input_text: str, *, counts: str) -> tuple
 async def review_project(project: str, input_text: str, *, counts: str, max_changes: int) -> tuple[dict, dict]:
     """洗盘：返回 ({"summary", "report", "changes"}, usage)。答复不是 JSON 时重问一次。"""
     import absorb
+    import quiet
 
+    limit = quiet.output_limit(project, _review_max_tokens())
     prompt = _REVIEW_PROMPT_TPL.format(today=_today_str(), project=project, counts=counts, input_text=input_text,
                                        max_changes=max_changes)
     retry_note = "重要：上一次没有返回可解析的 JSON。不要展开推理，直接输出那个 JSON 对象。"
     usage: dict = {}
     for attempt in range(2):
         content, usage = await _ask(prompt if attempt == 0 else prompt + "\n\n" + retry_note,
-                                    max_tokens=_review_max_tokens(), timeout=_review_timeout(), retry_note=retry_note)
+                                    max_tokens=limit, timeout=_review_timeout() * limit / _review_max_tokens(),
+                                    retry_note=retry_note)
         try:
             parsed = absorb.parse_json(content)
         except Exception as exc:
