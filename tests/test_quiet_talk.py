@@ -3,6 +3,7 @@ import asyncio
 import time
 import unittest
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import support
@@ -55,6 +56,16 @@ class TalkCase(BriefingCase):
         text = views.plain(card, 4000) + "".join(b["label"] for b in views.buttons_of(card))
         self.assertTrue(quiet.plain(text), text)
         self.assertNotRegex(text, r"#T?\d")
+
+
+class ProgressTests(TalkCase):
+    def test_other_projects_keep_the_wording_they_had(self):
+        said, call = [], agent.Call("1", "propose_ledger_changes", "{}")
+        for project in ("719", "本田"):
+            ctx = SimpleNamespace(progress=AsyncMock(), depth=0, round=1, project=project, plan=[])
+            asyncio.run(agent._progress(ctx, [call]))
+            said.append(ctx.progress.await_args.args[0].splitlines()[-1])
+        self.assertEqual(["· 整理要记的内容", "· 整理入库建议"], said)
 
 
 class SaidTests(TalkCase):

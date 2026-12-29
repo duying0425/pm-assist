@@ -310,7 +310,7 @@ _PROGRESS = {
     "list_directory": "浏览目录", "find_files": "查找文件", "read_document": "读取", "search_text": "检索正文",
     "query_todos": "查询待办", "query_facts": "查询台账", "query_unconfirmed": "查询新读到的事", "delegate": "子任务阅读", "load_skill": "加载方法",
     "find_meetings": "查找会议", "read_meeting": "读取会议", "query_people": "查询人员",
-    "propose_ledger_changes": "整理要记的内容", "answer_unconfirmed": "记下你的决定", "file_meeting": "给会议归项目",
+    "propose_ledger_changes": "整理入库建议", "answer_unconfirmed": "记下你的决定", "file_meeting": "给会议归项目",
     "recent_changes": "查最近改了什么", "undo_changes": "撤回", "preview_edit": "生成修改预览",
     "write_file": "准备写文件", "edit_file": "准备改文件", "delete_file": "准备移走文件", "list_file_changes": "查询文件改动",
     "workspace_status": "检查工作区",
@@ -359,9 +359,14 @@ async def _execute(call: Call, ctx: Ctx) -> dict:
     return {"role": "tool", "tool_call_id": call.id, "content": call.result}
 
 
+_PLAIN_PROGRESS = {"propose_ledger_changes": "整理要记的内容"}     # 无感支持的项目里换成平常的说法
+
+
 async def _progress(ctx: Ctx, calls: list[Call]):
     if not ctx.progress or ctx.depth:
         return
+    import quiet
+    labels = _PROGRESS | _PLAIN_PROGRESS if quiet.enabled(ctx.project) else _PROGRESS
     lines = [f"⏳ 第 {ctx.round} 轮"]
     for call in calls[:4]:
         try:
@@ -370,7 +375,7 @@ async def _progress(ctx: Ctx, calls: list[Call]):
             args = {}
         target = next((str(args[k]) for k in ("path", "query", "pattern", "keyword", "owner", "name", "task")
                        if isinstance(args, dict) and args.get(k)), "")
-        lines.append(f"· {_PROGRESS.get(call.name, call.name)} {target[:40]}".rstrip())
+        lines.append(f"· {labels.get(call.name, call.name)} {target[:40]}".rstrip())
     if ctx.plan:
         marks = {"done": "✓", "in_progress": "▶", "pending": "○"}
         lines.append("")
