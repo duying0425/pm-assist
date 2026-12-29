@@ -154,7 +154,7 @@ def pending_items(project: str, *, now: datetime | None = None, refs: list[str] 
     wanted = set(refs) if refs is not None else None
     folder, baseline = prefix.strip().strip("/"), db.bootstrap_baseline(project)
     out = []
-    for item in db.list_source_items(project):
+    for item in sources.arrivals(project, db.list_source_items(project)):
         if item["status"] != "active" or (wanted is not None and item["ref"] not in wanted):
             continue
         if folder and folder != "." and not (item["ref"] == folder or item["ref"].startswith(folder + "/")):
@@ -604,6 +604,7 @@ class Piece:
     sha: str
     chars: int
     author: str = ""      # 登记时的资料作者（open_id）；项目换过人时，以前的资料仍是原来的人写的
+    chat: bool = False    # 聊天记录：date 是这些消息自己的日期
 
 
 _LINES = re.compile(r"^(.*?)L(\d+)-(\d+)$")
@@ -617,7 +618,7 @@ def _joined(pieces: list[Piece]) -> list[Piece]:
         last = out[-1] if out else None
         starts, ends = (_LINES.match(last.locator), _LINES.match(piece.locator)) if last else (None, None)
         if (starts and ends and (last.ref, last.date, last.author) == (piece.ref, piece.date, piece.author)
-                and int(ends[2]) <= int(starts[3]) + 1          # 中间有读过的段，不接在一起，免得看着像连着说的
+                and (piece.chat or int(ends[2]) <= int(starts[3]) + 1)     # 中间有读过的段，不接在一起，免得看着像连着说的
                 and len(last.text) + len(piece.text) < sources.SEGMENT_CHARS):
             label = starts[1] if starts[1] == ends[1] else ""       # 小标题在正文里都有，跨了几节时定位只写行号
             out[-1] = replace(last, locator=f"{label}L{starts[2]}-{ends[3]}", text=f"{last.text}\n{piece.text}",
@@ -639,7 +640,7 @@ def extract_messages(project: str, memory: Memory, pieces: list[Piece], today: d
         marked = f" · 作者：{writer}" if writer and writer != memory.author else ""
         others = others or bool(marked)
         blocks.append(f"<<<资料{number}-{nonce} 路径：{piece.ref} · 资料日期：{piece.date or '未知'} · "
-                      f"定位：{piece.locator}{marked}>>>\n{piece.text}\n<<<资料{number}-{nonce} 结束>>>")
+                      f"定位：{piece.locator}{' · 聊天记录' if piece.chat else ''}{marked}>>>\n{piece.text}\n<<<资料{number}-{nonce} 结束>>>")
     author = (f"{memory.author}（资料里的「我」「本人」指此人）" if memory.author
               else "未知（资料里的「我」「本人」不认定是谁，相应负责人留空）")
     if others:
@@ -647,6 +648,9 @@ def extract_messages(project: str, memory: Memory, pieces: list[Piece], today: d
     if joined and any(sources.SPOKEN_HEAD.search(piece.text) for piece in pieces):
         author += ("\n小标题是「时间 人名」的是录音转写：小标题下面是这个人说的话，里面的「我」指这个人，不是资料作者。"
                    "人名是「Speaker 1」「说话人1」这类代号的，没认出是谁，不要猜；该他负责的事负责人留空")
+    if any(piece.chat for piece in pieces):
+        author += ("\n标了「聊天记录」的，每行是一条消息，开头是谁、几点说的：开头写「我」的是资料作者发的，别人消息里的「我」指说话的那个人。"
+                   "寒暄、还在商量没有定下来的不提；同一件事前后说法不同，以后说的为准")
     import project_profile
 
     profile = project_profile.for_consumer(project, "absorb", "pm")
@@ -692,32 +696,46 @@ def _same(field_name: str, old, new) -> bool:
     return ledger.normalize(old) == ledger.normalize(new)
 
 
-def _evidence(change: dict, dates: dict[str, str]) -> dict | None:
-    """The material passage a change cites; None when it cites none of this batch's files."""
+def _said_on(ref: str, locator: str, quote: str, pieces: list[Piece]) -> str:
+    """一份资料里各段日期不同（聊天）时，这句话是哪天说的：先找原话（中间省略了的，各截都要在），再看定位里写的哪天；
+    都对不上时按最早那天，免得拿旧话盖新记录。"""
+    mine = _joined([piece for piece in pieces if piece.ref == ref])     # 和模型看到的写法一样
+    parts = [ledger.normalize(part) for part in re.split(r"…+|\.{3,}", quote)]
+    said = [piece for piece in mine if any(parts) and all(part in ledger.normalize(piece.text) for part in parts)] or mine
+    named = [piece for piece in said if piece.date and piece.date in locator]
+    return min((piece.date for piece in named or said), default="")
+
+
+def _evidence(change: dict, dates: dict[str, str], pieces: list[Piece], *, loose: bool = False) -> dict | None:
+    """The material passage a change cites; None when it cites none of this batch's files.
+    loose：路径只差空格和下划线的算同一份（模型抄「微信张三 李四_1228.md」这种名字时会写错）。"""
     raw = change.get("evidence") if isinstance(change.get("evidence"), dict) else {}
     ref = str(raw.get("file") or "").strip()
     if not ref and not str(raw.get("quote") or "").strip():
         return None
     if ref not in dates:
-        matches = [known for known in dates if ref and (known.endswith(ref) or ref.endswith(known))]
+        plain = (lambda path: re.sub(r"[\s_]+", "", path)) if loose else str
+        matches = [known for known in dates if ref and (plain(known).endswith(plain(ref)) or plain(ref).endswith(plain(known)))]
         ref = matches[0] if len(matches) == 1 else (next(iter(dates)) if len(dates) == 1 else "")
     if not ref:
         return None
-    return {"ref": ref, "locator": str(raw.get("locator") or "")[:120], "quote": str(raw.get("quote") or "")[:160],
-            "date": dates[ref]}
+    locator, quote = str(raw.get("locator") or "")[:120], str(raw.get("quote") or "")[:160]
+    return {"ref": ref, "locator": locator, "quote": quote, "date": _said_on(ref, locator, quote, pieces) or dates[ref]}
 
 
-def judge(project: str, changes: list, memory: Memory, dates: dict[str, str], today: date) -> Judged:
+def judge(project: str, changes: list, memory: Memory, dates: dict[str, str], today: date,
+          pieces: list[Piece] | None = None) -> Judged:
     """Turn the model's changes into proposals for the queue, applying 「旧不盖新」 and setting conflicts apart.
 
-    `dates` maps each file of the batch to its material date (path, then text, then mtime)."""
+    `dates` maps each file of the batch to its material date (path, then text, then mtime); `pieces` tell the day of
+    each passage in a chat."""
     out = Judged()
     month_ago = (today - timedelta(days=30)).isoformat()
     for change in changes if isinstance(changes, list) else []:
         if not isinstance(change, dict):
             continue
         op = str(change.get("op") or "")
-        evidence = _evidence(change, dates)
+        evidence = _evidence(change, dates, pieces or [], loose=quiet.enabled(project))
         if evidence is None:
             out.dropped.append("没有注明出处")
             continue
@@ -888,22 +906,21 @@ class Material:
 def read_material(scope, item: dict, *, everything: bool = False) -> Material:
     """One registered file as it is now, with its unread paragraphs (everything=True: all of them).
     Raises WorkspaceError when it cannot be read."""
-    read = sources.reader_for(item["ref"])
-    if not read:
+    if not sources.reader_for(item["ref"]):
         raise workspace.WorkspaceError("没有能读这种文件的读取器。", code="unsupported")
     identity = workspace.file_identity(scope, item["ref"])
     data = workspace.read_bytes(scope, item["ref"])
     absorbed = set() if everything else {sha for sha, _ in item["absorbed_segments"]}
     segments, pieces, seen = [], [], set()
-    for segment in read(workspace.decode_text(data)):
+    for segment in sources.read_segments(scope.project["name"], item["ref"], workspace.decode_text(data), everything=everything):
         sha, chars = sources.fingerprint(segment.text)
         if not sha:
             continue
         segments.append([sha, chars])
         if sha not in absorbed and sha not in seen:
             seen.add(sha)
-            pieces.append(Piece(item["ref"], item["source_date"], segment.locator, segment.text, sha, chars,
-                                item["author"]))
+            pieces.append(Piece(item["ref"], segment.day or item["source_date"], segment.locator, segment.text, sha, chars,
+                                item["author"], bool(segment.day)))
     return Material(item, hashlib.sha256(data).hexdigest(), identity[3], identity[2] / 1e9, segments, pieces)
 
 
@@ -1032,7 +1049,7 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
     changes, over = _cap(changes, MAX_CHANGES.get() * scale)
     result.dropped += over
     dates = {piece.ref: piece.date for piece in batch}
-    judged = await asyncio.to_thread(judge, project, changes, memory, dates, today)
+    judged = await asyncio.to_thread(judge, project, changes, memory, dates, today, batch)
     floor = gates.Context(min_importance=MIN_IMPORTANCE.get(project=project))
     proposals = judged.proposals
     if floor.min_importance:

@@ -222,15 +222,13 @@ class RecordTests(TalkCase):
         self.assertNotIn("样品到了", db.get_todo(todo)["body"])
         self.assertPlain(self.shown)
 
-    def test_chat_names_are_shown_to_me_but_not_told_to_the_model(self):
+    def test_what_was_seen_in_a_chat_says_which_chat(self):
         todo = self.todo("发报价单")
         ids, _ = candidates.queue("719", "track", [{"kind": "update_todo", "id": f"T{todo}", "field": "status", "value": "done",
             "evidence": {"ref": "聊天/周启明.md#1", "date": "2026-12-28", "quote": "报价单_v3.docx", "to": "周启明", "how": "sent"}}])
         candidates.review(ids[0], "pm", approve=True)
         self.say("你最近替我改了什么", reply(calls=[("recent_changes", {})]), reply("关掉了一条。"))
-        self.assertEqual("微信收发文件的记录（12-28）", self.told()[0]["items"][0]["source"])
-        for private in ("周启明", "报价单_v3", "聊天/"):
-            self.assertNotIn(private, str(self.told()))
+        self.assertEqual("微信「周启明」里的《报价单_v3.docx》（12-28）", self.told()[0]["items"][0]["source"])
 
     def test_other_projects_are_not_listed_or_undone(self):
         ids, _ = candidates.queue("other", "absorb", [{"kind": "new_todo", "title": "别人的"}])

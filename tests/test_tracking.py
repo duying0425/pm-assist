@@ -159,17 +159,14 @@ class WorkspaceFileTests(TrackingCase):
         card, = self.ask()
         self.assertIn("12-30 你在微信「郑明」里发了《接口协议v2.docx》。这件事可以关掉吗？", self.texts(card)[0])
 
-    def test_chat_names_and_shared_file_names_stay_out_of_the_conversation_model(self):
-        """卡片上给本人看聊天名和文件名；对话工具的结果会送模型，两样都不带。"""
+    def test_the_conversation_model_knows_where_it_was_seen(self):
         number = self.todo("整理接口协议文档给郑老师")
         self.at(WEDNESDAY)
         self.file("聊天/郑明.md", chat(("我", "2026-12-30 11:30", sent("接口协议v2.docx")), ("郑明", "2026-12-30 11:31", "收到")))
         row, = self.look()
         shown = briefing.unconfirmed(row)
-        self.assertEqual("微信收发文件的记录（12-30）", shown["source"])
+        self.assertEqual("微信「郑明」里的《接口协议v2.docx》（12-30）", shown["source"])
         self.assertEqual(db.get_todo(number)["title"], shown["title"])
-        for private in ("郑明", "接口协议v2", "聊天/"):
-            self.assertNotIn(private, json.dumps(shown, ensure_ascii=False))
 
     def test_files_older_than_the_matter_or_of_no_interest_are_left_out(self):
         self.todo("编写温控接口协议说明", created="2026-12-30 08:00:00")
@@ -237,6 +234,18 @@ class ModelUseTests(TrackingCase):
         self.assertIn("温控接口协议.docx", said)
         for secret in ("机密正文", "私下说的话", "郑明"):
             self.assertNotIn(secret, said)
+
+    def test_a_batch_for_several_people_is_judged_together(self):
+        self.todo("把门锁协同文档三份发两家供应商")
+        self.at(WEDNESDAY)
+        for folder in ("01_甲公司", "02_乙公司"):
+            for name in ("门锁协同总述.docx", "对接说明.docx"):
+                self.file(f"1230/发送用/To供应商/{folder}/{name}")
+        self.file("1230/别的/无关.docx")
+        self.look(None, verdicts("draft", "no"))
+        asked = self.model.calls[0][1]["content"]
+        self.assertIn("同一天放在附近的：01_甲公司/对接说明.docx、02_乙公司/对接说明.docx、02_乙公司/门锁协同总述.docx", asked)
+        self.assertNotIn("无关", asked)
 
     def test_folders_kept_from_the_model_are_not_judged(self):
         workspace.command("admin", "/workspace model 719 on")
@@ -352,6 +361,16 @@ class ChatTests(TrackingCase):
 
     def test_one_of_the_things_in_the_title_is_not_the_whole(self):
         self.assertEqual([], self.one("补充门锁系统与温控检测工具的定位说明文档", "温控检测工具方案_修改稿.docx"))
+
+    def test_unsure_about_a_file_sent_in_a_chat_the_model_looks_at_its_name(self):
+        self.todo("补充门锁系统与温控检测工具的定位说明文档")
+        self.at(WEDNESDAY)
+        self.file("_微信聊天/周启明.md", chat(("周启明", "2026-12-29 09:00", "私下说的话"),
+                                       ("我", "2026-12-29 10:00", sent("温控检测工具方案.docx"))))
+        row, = self.look(None, verdicts("done"))
+        self.assertEqual("sent", row["payload"]["evidence"]["how"])
+        self.assertIn("微信「周启明」里项目经理发出的文件：温控检测工具方案.docx（2026-12-29 10:00）", self.model.calls[0][1]["content"])
+        self.assertNotIn("私下说的话", self.model.calls[0][1]["content"])
 
     def test_all_of_the_things_in_the_title(self):
         self.assertEqual(["sent"], self.one("编写门锁系统与温控检测工具对接说明", "门锁系统与温控检测工具对接说明_1229.docx"))
@@ -591,6 +610,95 @@ class ScheduleTests(TrackingCase):
         tracking.register("719", (walked[0], False, "超时"), WEDNESDAY)
         self.assertEqual({}, db.workspace_files("719"))
 
+
+
+class ReadsAllTests(TrackingCase):
+    """「只要放进工作区就读」：聊天按每条消息的日期读，后来放进来的不管写的是哪天的都读。"""
+
+    def pending(self):
+        with patch.object(sources, "_now", return_value=self.now.astimezone(timezone.utc)):
+            sources.scan("719")
+        return {item["ref"]: item["pending"] for item in absorb.pending_items("719", now=self.now.astimezone(timezone.utc))}
+
+    def read(self, *replies):
+        """读一次，返回模型收到的资料部分。"""
+        model, run = FakeModel(*replies), absorb.request("719", queued=True, now=self.now.astimezone(timezone.utc))
+        db.update_absorb_run(run["id"], status="running")
+        asyncio.run(absorb.execute(db.get_absorb_run(run["id"]), model_call=model, now=self.now.astimezone(timezone.utc)))
+        return model.calls[0][1]["content"].partition("## 新资料")[2], model.calls[0][1]["content"]
+
+    def messages(self, *more):
+        return chat(("系统", "2026-06-01 08:00", "加好友"), ("周启明", "2026-06-02 09:00", "半年前说的老事"),
+                    ("周启明", "2026-12-28 09:00", "报价单什么时候给我"), ("我", "2026-12-28 09:30", "周四前发你"), *more)
+
+    def test_a_chat_is_read_by_the_day_of_each_message(self):
+        self.file("_微信聊天/周启明.md", self.messages())
+        self.pending()
+        change = {"op": "new_todo", "title": "周四前给周启明发报价单",
+                  "evidence": {"file": "_微信聊天/周启明.md", "locator": "", "quote": "周四前发你"}}
+        told, whole = self.read({"changes": [change]})
+        self.assertNotIn("半年前", told)
+        self.assertNotIn("加好友", told)
+        self.assertIn("资料日期：2026-12-28 · 定位：2026-12-28", told)
+        self.assertIn("周启明 09:00：报价单什么时候给我\n我 09:30：周四前发你", told)
+        self.assertIn("别人消息里的「我」指说话的那个人", whole)
+        row, = db.list_candidates(projects=["719"])
+        self.assertEqual("2026-12-28", row["payload"]["evidence"]["date"])
+        self.assertEqual({}, self.pending())
+        # 又来了新消息：只读有新消息的那一天
+        self.at(WEDNESDAY)
+        self.file("_微信聊天/周启明.md", self.messages(("我", "2026-12-30 09:00", "报价单发你了")))
+        self.pending()
+        told, _ = self.read()
+        self.assertIn("报价单发你了", told)
+        self.assertNotIn("周四前发你", told)
+
+    def test_each_quote_is_dated_by_its_own_message(self):
+        pieces = [absorb.Piece("a.md", day, f"{day} · L1", text, day, 9, chat=True)
+                  for day, text in (("2026-12-01", "先定周三"), ("2026-12-29", "改到周五"))]
+        dated = [absorb._evidence({"evidence": {"file": "a.md", "quote": quote}}, {"a.md": "2026-12-29"}, pieces)["date"]
+                 for quote in ("改到周五", "先定周三", "找不到的话")]
+        self.assertEqual(["2026-12-29", "2026-12-01", "2026-12-01"], dated)
+
+    def test_a_long_day_goes_as_one_passage_and_keeps_its_date(self):
+        """一天的消息切成几小段，合起来送；定位对不上、引的话跨了两小段，都还能认出是哪天说的。"""
+        lines = [("2026-12-27", 3, "先定周三"), ("2026-12-28", 9, "我 09:00：改到周五"), ("2026-12-28", 30, "周启明 09:30：好的，周五给你")]
+        pieces = [absorb.Piece("a.md", day, f"{day} · L{line}-{line + 2}", text, text, 9, chat=True) for day, line, text in lines]
+        first, second = absorb._joined(pieces)
+        self.assertEqual(("2026-12-28", "2026-12-28 · L9-32", 2), (second.date, second.locator, len(second.text.split("\n"))))
+        dated = [absorb._evidence({"evidence": {"file": "a.md", "locator": where, "quote": quote}}, {"a.md": "2026-12-28"}, pieces)["date"]
+                 for where, quote in (("L9-32", "改到周五"), ("", "改到周五\n周启明 09:30：好的"), ("", "先定周三"))]
+        self.assertEqual(["2026-12-28", "2026-12-28", "2026-12-27"], dated)
+
+    def test_a_shortened_quote_or_the_day_in_the_locator_still_gives_the_date(self):
+        pieces = [absorb.Piece("a.md", day, f"{day} · L1-1", text, day, 9, chat=True)
+                  for day, text in (("2026-12-01", "样件先放一放"), ("2026-12-20", "样件下周给，运费我们出"))]
+        dated = [absorb._evidence({"evidence": {"file": "a.md", "locator": where, "quote": quote}}, {"a.md": "2026-12-20"}, pieces)["date"]
+                 for where, quote in (("", "样件下周给…我们出"), ("2026-12-20", "说好了下周给样件"), ("", "说好了下周给样件"))]
+        self.assertEqual(["2026-12-20", "2026-12-20", "2026-12-01"], dated)
+
+    def test_a_path_copied_with_an_underscore_for_a_space_is_the_same_document(self):
+        cited = {"evidence": {"file": "1228/微信某校_周启明_1228.md", "quote": "报价单"}}
+        dates = {"1228/微信某校 周启明_1228.md": "2026-12-28", "1229/微信某校 周启明_1229.md": "2026-12-29"}
+        self.assertEqual("1228/微信某校 周启明_1228.md", absorb._evidence(cited, dates, [], loose=True)["ref"])
+        self.assertIsNone(absorb._evidence(cited, dates, []))
+
+    def test_put_in_later_is_read_whatever_date_it_carries(self):
+        self.file("0301/老说明.md", "# 说明\n三月写的老说明")
+        self.assertEqual({}, self.pending())                    # 第一次看时已有的旧资料照旧不读
+        self.at(WEDNESDAY)
+        self.file("0315/老纪要.md", "# 纪要\n三月开会的纪要，今天才放进来")
+        os.makedirs(self.root / "归档")
+        os.rename(self.root / "0301/老说明.md", self.root / "归档/0301老说明.md")
+        self.assertEqual(["0315/老纪要.md"], list(self.pending()))    # 换位置的不算新放进来
+        settings.update("quiet_support", "0", "admin", project="719")
+        self.assertNotIn("0315/老纪要.md", self.pending())
+
+    def test_ordinary_documents_are_split_as_before(self):
+        text = "# 会议\n**结论** 2026-12-29 09:00\n一句话\n## 二\n内容"
+        self.assertEqual(sources.markdown_segments(text), sources.read_segments("719", "a.md", text))
+        settings.update("quiet_support", "0", "admin", project="719")
+        self.assertEqual(sources.markdown_segments(self.messages()), sources.read_segments("719", "a.md", self.messages()))
 
 if __name__ == "__main__":
     unittest.main()

@@ -862,7 +862,7 @@ def recent_changes(args, ctx):
         {"id": f"N{row['id']}", "what": briefing.change_line(row), "project": row["project"],
          "how": "资料里读到，自动记的" if row["reviewer"].startswith("system:") else
                 "用户说的" if row["batch"] else "读到以后用户同意的",
-         "source": briefing.told_source(row["payload"]), "when": activity._beijing(row["reviewed_at"])} for row in rows[:40]],
+         "source": briefing.source_text(row["payload"]), "when": activity._beijing(row["reviewed_at"])} for row in rows[:40]],
         "note": "先说有几条、大致是哪些，自动记的说明出处；不写 N 编号。用户要撤回其中某条，用 undo_changes。"}
 
 

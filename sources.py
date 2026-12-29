@@ -7,6 +7,9 @@
 
 读到哪些文件仍由 workspace 决定（路径校验、系统目录、敏感排除）；`absorb_skips` 只把资料留在吸收
 之外，对话里照样能读。扫描在线程里运行，写库按批提交。
+
+无感支持的项目（v1.36.0，「只要放进工作区就读」）：聊天导出按每条消息自己的日期切段，只登记最近 absorb_recent_days 天的；
+第一次扫描以后放进来的资料，不管写的是哪天的都读，换个位置或复制一份不算新的。
 """
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ import unicodedata
 import access
 import db
 import people
+import quiet
 import settings
 import workspace
 
@@ -54,6 +58,7 @@ _STAMP = "%Y-%m-%d %H:%M:%S"    # 与 SQLite CURRENT_TIMESTAMP 相同（UTC）
 class Segment:
     locator: str  # 标题路径和行号，2b 引用出处用
     text: str
+    day: str = ""  # 这一段自己的日期（聊天按消息的日期）；空的按整份资料的日期
 
 
 _readers: dict[str, Callable[[str], list[Segment]]] = {}
@@ -117,6 +122,27 @@ def markdown_segments(text: str) -> list[Segment]:
     return out
 
 
+# 微信导出：「**张三** 2026-12-29 09:05」一行，下面是这条消息
+CHAT_HEAD = re.compile(r"^\*\*(?P<who>[^*\n]{1,60})\*\* (?P<at>\d{4}-\d{2}-\d{2} \d{1,2}:\d{2})(?::\d{2})?\s*$", re.M)
+CHAT_SYSTEM = "系统"
+_CHAT_ASSET = re.compile(r"\]\([^)\n]*_assets/[^)\n]*\)")       # 附件链接只留名字
+
+
+def chat_segments(text: str) -> list[Segment]:
+    """聊天导出按天切段，一条消息一行「张三 09:05：……」；不是聊天导出时为空。"""
+    heads, number, last = list(CHAT_HEAD.finditer(text)), 1, 0
+    if len(heads) < 2:
+        return []
+    days: dict[str, list[tuple[int, str]]] = {}
+    for head, following in zip(heads, [*heads[1:], None]):
+        number, last = number + text.count("\n", last, head.start()), head.start()
+        body = " ".join(_CHAT_ASSET.sub("]", text[head.end():following.start() if following else len(text)]).split())
+        if body and head["who"].strip() != CHAT_SYSTEM:
+            day, clock = head["at"].split(" ")
+            days.setdefault(day, []).append((number, f"{head['who'].strip()} {clock}：{body}"))
+    return [Segment(f"{day} · {piece.locator}", piece.text, day) for day, lines in days.items() for piece in _chunks(lines, "")]
+
+
 # 录音转写：「## 00:01:24 张三」一行，下面是这个人说的话
 SPOKEN_HEAD = re.compile(r"^#{1,6} \d{1,2}:\d{2}(?::\d{2})? \S", re.M)
 
@@ -127,6 +153,15 @@ def text_segments(text: str) -> list[Segment]:
 
 register_reader((".md", ".markdown"), markdown_segments)
 register_reader((".txt",), text_segments)
+
+
+def read_segments(project: str, relative: str, text: str, *, everything: bool = False) -> list[Segment]:
+    """一份资料的段落。聊天里太早的消息不要，免得把几个月前说的当成新事（everything 时全要）。"""
+    chat = chat_segments(text) if quiet.enabled(project) and relative.casefold().endswith((".md", ".markdown", ".txt")) else []
+    if not chat:
+        return reader_for(relative)(text)
+    cutoff = (_now().astimezone(db.SHANGHAI).date() - timedelta(days=RECENT_DAYS.get())).isoformat()
+    return [piece for piece in chat if everything or piece.day >= cutoff]
 
 
 def fingerprint(text: str) -> tuple[str, int]:
@@ -179,9 +214,11 @@ def _read(scope, relative: str, info, today: date) -> dict:
         text = workspace.decode_text(data)
     except workspace.WorkspaceError as exc:
         return {**fields, "status": "error", "error": str(exc)[:200], "hash": "", "segments": []}
-    pieces = [fingerprint(piece.text) for piece in reader_for(relative)(text)]
+    found = read_segments(scope.project["name"], relative, text)
+    pieces = [fingerprint(piece.text) for piece in found]
+    latest = max((piece.day for piece in found), default="")
     return {**fields, "hash": hashlib.sha256(data).hexdigest(), "segments": [[sha, n] for sha, n in pieces if sha],
-            "source_date": material_date(relative, text, info.st_mtime, today).isoformat()}
+            "source_date": latest or material_date(relative, text, info.st_mtime, today).isoformat()}
 
 
 def scan(project_name: str, *, triggered_by: str = "schedule", walked=None) -> dict:
@@ -273,11 +310,31 @@ def pending_chars(item: dict) -> int:
     return sum(n for sha, n in item["segments"] if sha not in absorbed)
 
 
+def arrivals(project: str, items: list[dict]) -> list[dict]:
+    """标出第一次扫描以后才放进来的资料（arrived）：无感支持的项目，这些不管写的是哪天的都读。
+
+    内容一样的早就有一份，说明只是换了位置或复制，沿用那一份的日期、登记时间和读过的段落，整理目录不会引起重读。"""
+    if not quiet.enabled(project) or not items:
+        return items
+    opened, first = min(item["first_seen_at"] for item in items), {}
+    for item in sorted(items, key=lambda item: item["first_seen_at"]):
+        if item["hash"]:
+            first.setdefault(item["hash"], item)
+    out = []
+    for item in items:
+        origin = first.get(item["hash"], item)
+        out.append({**item, "absorbed_segments": item["absorbed_segments"] or origin["absorbed_segments"],
+                    "source_date": origin["source_date"], "arrived": origin["first_seen_at"] > opened})
+    return out
+
+
 def is_historic(item: dict, today: date, baseline: str = "") -> bool:
     """首次建档不自动吸收的旧资料：一段都没吸收过，且资料日期在最近 absorb_recent_days 天之前，或者在基线建档
-    （baseline，db.bootstrap_baseline）之前就登记、之后没改过（基线挑资料时没选它）。"""
+    （baseline，db.bootstrap_baseline）之前就登记、之后没改过（基线挑资料时没选它）。后来放进来的（arrivals）不看日期。"""
     if item["absorbed_segments"]:
         return False
+    if item.get("arrived"):
+        return item["changed_at"] <= baseline
     cutoff = (today - timedelta(days=RECENT_DAYS.get())).isoformat()
     return (bool(item["source_date"]) and item["source_date"] < cutoff) or item["changed_at"] <= baseline
 
@@ -293,7 +350,7 @@ def _local(stamp: str) -> str:
 
 def project_status(project: str, *, today: date | None = None, limit: int = 10) -> str:
     today = today or _now().astimezone(db.SHANGHAI).date()
-    items = db.list_source_items(project)
+    items = arrivals(project, db.list_source_items(project))
     by_status: dict[str, list[dict]] = {}
     for item in items:
         by_status.setdefault(item["status"], []).append(item)
