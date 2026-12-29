@@ -344,15 +344,25 @@ def _vague(matter: Matter, people: Iterable[str]) -> bool:
     return len(terms(title)) <= 2
 
 
+_JOINED = re.compile("以及|[与和及、]")
+
+
+def _only_part(title: str, name: str) -> bool:
+    """标题里要几样东西，文件只是其中一样：「软件甲与工具乙的说明」对上的只有「工具乙」。"""
+    parts = [words for part in _JOINED.split(title) if (words := terms(part))]
+    return len(parts) > 1 and any(not words & terms(name) for words in parts)
+
+
 def match_shared(matter: Matter, item: Shared, weights: Weights, me: str) -> Clue | None:
     """微信里发的一个文件是不是这件事的。没有模型把关，所以要两样都沾边，或者名字很像。"""
     if item.at < matter.since:
         return None
-    score, known = weights.score(matter.title, posixpath.splitext(item.name)[0]), mentions(matter, item.people)
+    name = posixpath.splitext(item.name)[0]
+    score, known = weights.score(matter.title, name), mentions(matter, item.people)
     if item.mine:
         if matter.owner and me and matter.owner != me:
             return None         # 别人负责的事，不看我发了什么
-        hit = (score >= STRONG or (known and score >= LOOSE)
+        hit = ((score >= STRONG and not _only_part(matter.title, name)) or (known and score >= LOOSE)
                or (_same_format(matter.title, item.name) and (known or score >= LOOSE / 2))
                or (known and item.private and _SEND.search(matter.title) and _vague(matter, item.people)))
         return Clue(matter, item.ref, item.at, "sent", item.name, item.title, score) if hit else None

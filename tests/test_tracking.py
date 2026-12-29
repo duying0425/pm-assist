@@ -283,6 +283,12 @@ class ChatTests(TrackingCase):
     def test_unrelated_file_to_the_same_person(self):
         self.assertEqual([], self.one("基于上一版完成设计方案修订并交周启明", "报价单.xlsx"))
 
+    def test_one_of_the_things_in_the_title_is_not_the_whole(self):
+        self.assertEqual([], self.one("补充门锁系统与温控检测工具的定位说明文档", "温控检测工具方案_修改稿.docx"))
+
+    def test_all_of_the_things_in_the_title(self):
+        self.assertEqual(["sent"], self.one("编写门锁系统与温控检测工具对接说明", "门锁系统与温控检测工具对接说明_1229.docx"))
+
     def test_sent_before_the_matter_existed(self):
         self.assertEqual([], self.one("把测试纲要交周老师", "测试纲要.docx", at="2026-12-27 10:00"))
 
