@@ -658,13 +658,16 @@ def unconfirmed(row: dict) -> dict:
     """一条还没确认的事，给对话模型看：说了什么、谁负责、什么时候、出自哪里。"""
     item = row["payload"]
     evidence, conflict = item.get("evidence") or {}, item.get("conflict") or {}
+    from_chat = evidence.get("how") in ("sent", "got")       # 微信里对上的：聊天名、聊天里的文件名不给模型（tracking.py）
     kind = "待办" if row["target_type"] == "todo" else wording.TYPE_LABELS.get(item.get("type", ""), "事项")
     about = f"对已有{kind}「{_clean(item.get('entity_title'))}」的改动" if row["op"] != "add" else f"新{kind}"
     shown = {"what": about, "title": _clean(item.get("title") or item.get("entity_title")),
              "change": _clean(wording.change_text(item), 200) if item.get("field") else "",
              "body": _clean(item.get("body"), 200), "owner": item.get("owner") or "", "due_date": item.get("due_date") or "",
-             "earlier": _clean(conflict.get("old"), 200), "source": source_text(item), "file": evidence.get("ref") or "",
-             "quote": _clean(evidence.get("quote"), 120), "project": row["project"], "read_at": row["created_at"][:10]}
+             "earlier": _clean(conflict.get("old"), 200),
+             "source": f"微信收发文件的记录（{(evidence.get('date') or '')[5:]}）" if from_chat else source_text(item),
+             "file": "" if from_chat else evidence.get("ref") or "",
+             "quote": "" if from_chat else _clean(evidence.get("quote"), 120), "project": row["project"], "read_at": row["created_at"][:10]}
     return {key: value for key, value in shown.items() if value}
 
 

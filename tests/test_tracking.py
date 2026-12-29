@@ -157,6 +157,18 @@ class WorkspaceFileTests(TrackingCase):
         card, = self.ask()
         self.assertIn("12-30 你在微信「郑明」里发了《接口协议v2.docx》。这件事可以关掉吗？", self.texts(card)[0])
 
+    def test_chat_names_and_shared_file_names_stay_out_of_the_conversation_model(self):
+        """卡片上给本人看聊天名和文件名；对话工具的结果会送模型，两样都不带。"""
+        number = self.todo("整理接口协议文档给郑老师")
+        self.at(WEDNESDAY)
+        self.file("聊天/郑明.md", chat(("我", "2026-12-30 11:30", sent("接口协议v2.docx")), ("郑明", "2026-12-30 11:31", "收到")))
+        row, = self.look()
+        shown = briefing.unconfirmed(row)
+        self.assertEqual("微信收发文件的记录（12-30）", shown["source"])
+        self.assertEqual(db.get_todo(number)["title"], shown["title"])
+        for private in ("郑明", "接口协议v2", "聊天/"):
+            self.assertNotIn(private, json.dumps(shown, ensure_ascii=False))
+
     def test_files_older_than_the_matter_or_of_no_interest_are_left_out(self):
         self.todo("编写温控接口协议说明", created="2026-12-30 08:00:00")
         self.at(WEDNESDAY)
