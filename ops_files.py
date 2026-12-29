@@ -130,7 +130,7 @@ def search(args, principal):
                           kind=args.get("kind"), limit=_limit(args, 40))
 
 
-@op("file.read", "读项目工作区里一份文本文件（md、txt、csv 等；Word、PDF、表格文件还读不了）的正文。"
+@op("file.read", "读项目工作区里一份文件的正文：md、txt、csv 等文本文件，以及 docx、xlsx、pptx、pdf 里的文字（没有图片；旧版 doc、xls、ppt 读不了）。"
                  "一次最多约 48,000 字，next_offset 不为空就用它续读。返回的 version 在修改这份文件时要带上。",
     {"path": _PATH, "offset": {"type": "integer", "description": "从第几个字符开始，默认 0"}, "project": _PROJECT},
     required=("path",), allow=_reader)
