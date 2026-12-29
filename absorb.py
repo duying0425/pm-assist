@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-import hashlib
 import json
 import logging
 import math
@@ -36,6 +35,7 @@ import db
 import gates
 import ledger
 import notify
+import office
 import quiet
 import reconcile
 import settings
@@ -160,12 +160,13 @@ def pending_items(project: str, *, now: datetime | None = None, refs: list[str] 
         if folder and folder != "." and not (item["ref"] == folder or item["ref"].startswith(folder + "/")):
             continue
         chars = sources.pending_chars(item)
-        if not chars or (sources.is_historic(item, today, baseline) and not include_history):
+        if not chars or item.get("copied") or (sources.is_historic(item, today, baseline) and not include_history):
             continue
         if settle and item["mtime"] > settled:
             continue
         out.append({**item, "pending": chars})
-    out.sort(key=lambda i: (i["source_date"], i["mtime"]), reverse=True)
+    # 额度不够时先读笔记、纪要和聊天，再读 Word 这类成稿
+    out.sort(key=lambda i: (not office.supported(i["ref"]), i["source_date"], i["mtime"]), reverse=True)
     return out
 
 
@@ -877,13 +878,14 @@ class Material:
 def read_material(scope, item: dict, *, everything: bool = False) -> Material:
     """One registered file as it is now, with its unread paragraphs (everything=True: all of them).
     Raises WorkspaceError when it cannot be read."""
-    if not sources.reader_for(item["ref"]):
+    if not sources.readable(scope.project["name"], item["ref"]):
         raise workspace.WorkspaceError("没有能读这种文件的读取器。", code="unsupported")
     identity = workspace.file_identity(scope, item["ref"])
     data = workspace.read_bytes(scope, item["ref"])
     absorbed = set() if everything else {sha for sha, _ in item["absorbed_segments"]}
+    text = workspace.extract_text(item["ref"], data)
     segments, pieces, seen = [], [], set()
-    for segment in sources.read_segments(scope.project["name"], item["ref"], workspace.decode_text(data), everything=everything):
+    for segment in sources.read_segments(scope.project["name"], item["ref"], text, everything=everything):
         sha, chars = sources.fingerprint(segment.text)
         if not sha:
             continue
@@ -892,7 +894,7 @@ def read_material(scope, item: dict, *, everything: bool = False) -> Material:
             seen.add(sha)
             pieces.append(Piece(item["ref"], segment.day or item["source_date"], segment.locator, segment.text, sha, chars,
                                 item["author"], bool(segment.day)))
-    return Material(item, hashlib.sha256(data).hexdigest(), identity[3], identity[2] / 1e9, segments, pieces)
+    return Material(item, sources.content_hash(item["ref"], data, text), identity[3], identity[2] / 1e9, segments, pieces)
 
 
 def _load(scope, run: dict, now: datetime) -> tuple[list[Material], int]:
@@ -903,7 +905,7 @@ def _load(scope, run: dict, now: datetime) -> tuple[list[Material], int]:
     materials, skipped = [], 0
     for ref in run["refs"]:
         item = registered.get(ref)
-        if not item or item["status"] != "active" or not sources.reader_for(ref):
+        if not item or item["status"] != "active" or not sources.readable(run["project"], ref):
             skipped += 1
             continue
         try:
@@ -1330,7 +1332,7 @@ def command_run(user: dict, project: str, prefix: str = "") -> dict | str:
                   settle=False)
     if not run:
         where = f"「{prefix}」下" if prefix else ""
-        return (f"{project} {where}没有待吸收的资料（新增或改过、还没读过的 md/txt）。"
+        return (f"{project} {where}没有待吸收的资料（新增或改过、还没读过的）。"
                 "刚改过的文件请先 /absorb scan 登记。")
     db.update_absorb_run(run["id"], pushed_at=_stamp(_now()))
     return card(run)

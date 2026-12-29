@@ -31,6 +31,7 @@ from functools import lru_cache
 import absorb
 import candidates
 import db
+import office
 import quiet
 import settings
 import sources
@@ -558,7 +559,8 @@ def plan_reading(scope, project: str, items: list[Matter], weights: Weights, now
              for ref in run["refs"]}            # 刚读过却没读成的，等下一次一起读
     ready, since = (now - FRESH).timestamp(), (now - timedelta(days=1)).timestamp()
     recent = [item for item in absorb.pending_items(project, now=now, settle=False)
-              if since <= item["mtime"] <= ready and item["mtime"] > tried.get(item["ref"], 0)]
+              if since <= item["mtime"] <= ready and item["mtime"] > tried.get(item["ref"], 0)
+              and not office.supported(item["ref"])]        # 「已经发了」这类话写在聊天和纪要里，成稿等定时一起读
     urgent = [item["ref"] for item in recent[:URGENT_FILES] if _tells_an_ending(scope, item, items, weights)]
     return absorb.request(project, queued=True, now=now, refs=urgent, settle=False, requested_by=ORIGIN) if urgent else None
 
@@ -583,7 +585,7 @@ def _survey(project: str, now: datetime):
     files, changed, first = register(project, walked, now)
     db.save_track_state(project, checked_at=_local(now), files=len(files),
                         seconds=round((datetime.now(timezone.utc) - started).total_seconds(), 1))
-    if not first and any(sources.reader_for(path) for path in changed):
+    if not first and any(sources.readable(project, path) for path in changed):
         sources.scan(project, triggered_by=ORIGIN, walked=walked)
     items = matters(project)
     files = [file for file in files if _worth_a_look(file, scope.absorb_skips)]

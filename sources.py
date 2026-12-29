@@ -9,7 +9,8 @@
 之外，对话里照样能读。扫描在线程里运行，写库按批提交。
 
 无感支持的项目（v1.36.0，「只要放进工作区就读」）：聊天导出按每条消息自己的日期切段，只登记最近 absorb_recent_days 天的；
-第一次扫描以后放进来的资料，不管写的是哪天的都读，换个位置或复制一份不算新的。
+第一次扫描以后放进来的资料，不管写的是哪天的都读，换个位置或复制一份不算新的。Word、Excel、PowerPoint、PDF（office.py，
+v1.37.0）第一次登记时已有的只记下段落、不补读，以后新放进来的和改过的段落才读；同目录有同名 Markdown 的不登记，那是同一份。
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ import unicodedata
 
 import access
 import db
+import office
 import people
 import quiet
 import settings
@@ -72,6 +74,11 @@ def register_reader(suffixes: tuple[str, ...], read: Callable[[str], list[Segmen
 
 def reader_for(relative: str) -> Callable[[str], list[Segment]] | None:
     return _readers.get(PurePosixPath(relative).suffix.casefold())
+
+
+def readable(project: str, relative: str) -> bool:
+    """这个项目读不读这种文件：Word 这类只有无感支持的项目读。"""
+    return reader_for(relative) is not None and (not office.supported(relative) or quiet.enabled(project))
 
 
 def _chunks(lines: list[tuple[int, str]], label: str) -> list[Segment]:
@@ -149,6 +156,7 @@ def text_segments(text: str) -> list[Segment]:
 
 register_reader((".md", ".markdown"), markdown_segments)
 register_reader((".txt",), text_segments)
+register_reader(office.SUFFIXES, markdown_segments)
 
 
 def read_segments(project: str, relative: str, text: str, *, everything: bool = False) -> list[Segment]:
@@ -207,14 +215,19 @@ def _read(scope, relative: str, info, today: date) -> dict:
     fields = {"size": info.st_size, "mtime": info.st_mtime, "error": "", "status": "active"}
     try:
         data = workspace.read_bytes(scope, relative)
-        text = workspace.decode_text(data)
+        text = workspace.extract_text(relative, data)
     except workspace.WorkspaceError as exc:
         return {**fields, "status": "error", "error": str(exc)[:200], "hash": "", "segments": []}
     found = read_segments(scope.project["name"], relative, text)
     pieces = [fingerprint(piece.text) for piece in found]
     latest = max((piece.day for piece in found), default="")
-    return {**fields, "hash": hashlib.sha256(data).hexdigest(), "segments": [[sha, n] for sha, n in pieces if sha],
+    return {**fields, "hash": content_hash(relative, data, text), "segments": [[sha, n] for sha, n in pieces if sha],
             "source_date": latest or material_date(relative, text, info.st_mtime, today).isoformat()}
+
+
+def content_hash(relative: str, data: bytes, text: str) -> str:
+    """同样的内容同一个值。Word 这类每导出一次字节都不同，按里面的文字算。"""
+    return hashlib.sha256(text.encode() if office.supported(relative) and text else data).hexdigest()
 
 
 def scan(project_name: str, *, triggered_by: str = "schedule", walked=None) -> dict:
@@ -231,6 +244,10 @@ def scan(project_name: str, *, triggered_by: str = "schedule", walked=None) -> d
     counts = {"seen": 0, "added": 0, "changed": 0, "removed": 0, "changed_chars": 0}
     seen: set[str] = set()
     pending: list[tuple[str, dict]] = []
+    paths = {relative for relative, _ in files}
+    # 第一次登记 Word 这类：上次扫描以前就在的只记下段落，不补读（PDF 连段落也不取，太慢；以后换了新版再读）
+    last = db.last_source_scan(project_name) if not any(office.supported(ref) for ref in known) else None
+    opened = datetime.strptime(last["started_at"], _STAMP).replace(tzinfo=timezone.utc).timestamp() if last else 0
 
     def flush():
         with db.transaction(write=True) as conn:
@@ -239,7 +256,8 @@ def scan(project_name: str, *, triggered_by: str = "schedule", walked=None) -> d
         pending.clear()
 
     for relative, info in files:
-        if not reader_for(relative):
+        if not readable(project_name, relative) or (
+                office.supported(relative) and posixpath.splitext(relative)[0] + ".md" in paths):
             continue
         seen.add(relative)
         counts["seen"] += 1
@@ -251,13 +269,20 @@ def scan(project_name: str, *, triggered_by: str = "schedule", walked=None) -> d
                 info.st_size, info.st_mtime):
             continue  # 大小和修改时间都没变：不读
         else:
-            fields = _read(scope, relative, info, today)
+            old = not item and office.supported(relative) and (not known or max(info.st_mtime, info.st_ctime) < opened)
+            if old and relative.casefold().endswith(".pdf"):
+                fields = {"size": info.st_size, "mtime": info.st_mtime, "error": "", "status": "active", "segments": [],
+                          "source_date": material_date(relative, "", info.st_mtime, today).isoformat()}
+            else:
+                fields = _read(scope, relative, info, today)
             fields.update(scanned_at=stamp, author=owner)
             before = {sha for sha, _ in item["segments"]} if item and item["status"] == "active" else set()
             delta = sum(n for sha, n in fields["segments"] if sha not in before)
             if not item:
                 counts["added"] += 1
                 fields["first_seen_at"] = stamp
+                if old:
+                    fields["absorbed_segments"] = fields["segments"]
             elif delta or item["status"] != fields["status"]:
                 counts["changed"] += 1
             if not item or delta or item["status"] != fields["status"]:
@@ -320,7 +345,8 @@ def arrivals(project: str, items: list[dict]) -> list[dict]:
     for item in items:
         origin = first.get(item["hash"], item)
         out.append({**item, "absorbed_segments": item["absorbed_segments"] or origin["absorbed_segments"],
-                    "source_date": origin["source_date"], "arrived": origin["first_seen_at"] > opened})
+                    "source_date": origin["source_date"], "arrived": origin["first_seen_at"] > opened,
+                    "copied": origin is not item and origin["status"] == "active"})     # 原来那份还在：读那一份就够
     return out
 
 
@@ -362,7 +388,7 @@ def project_status(project: str, *, today: date | None = None, limit: int = 10) 
     head += (f" · 上次扫描 {_local(last['finished_at'])}" + ("" if last["complete"] else f"（未扫完：{last['note']}）")
              if last else " · 还没有扫描过")
     new = sum(1 for i, _ in recent if not i["absorbed_segments"])
-    lines = [head, f"登记 {len(items)} 份 md/txt；待吸收 {len(recent)} 份，约 {_wan(sum(n for _, n in recent))}"
+    lines = [head, f"登记 {len(items)} 份资料；待吸收 {len(recent)} 份，约 {_wan(sum(n for _, n in recent))}"
                    f"（新增 {new}、改过 {len(recent) - new}）"]
     if old:
         lines.append(f"另有 {len(old)} 份资料日期在 {RECENT_DAYS.get()} 天前{'或基线建档前' if baseline else ''}"
@@ -396,7 +422,7 @@ def project_owner(project: str) -> str:
 
 HELP = (
     "**资料吸收（温故知新）**\n\n"
-    "- `/absorb` 查看本人项目工作区里待吸收的资料（新增或改过的 md/txt）、今日 AI 用量余量和台账缺口\n"
+    "- `/absorb` 查看本人项目工作区里待吸收的资料（新增或改过的）、今日 AI 用量余量和台账缺口\n"
     "- `/absorb scan [项目]` 立即扫描一次（每天 06:30 自动扫描）\n"
     "- `/absorb run 项目 [目录或文件]` 发确认卡，点「开始吸收」后让 AI 读改动的资料、对照台账提出待审建议；"
     "点名目录时连历史资料一起读\n"
@@ -459,6 +485,6 @@ def _scan_command(user: dict, project: str) -> str:
         return "只能扫描你负责的项目：/absorb scan 项目名"
     result = scan(project, triggered_by=user.get("open_id", ""))
     note = "" if result["complete"] else f"\n本次未扫完（{result['reason']}），未发现的文件暂不认定为删除，下次继续。"
-    return (f"✓ {project} 扫描完成：共 {result['seen']} 份 md/txt，新增 {result['added']}、改过 {result['changed']}、"
+    return (f"✓ {project} 扫描完成：共 {result['seen']} 份资料，新增 {result['added']}、改过 {result['changed']}、"
             f"删除 {result['removed']}，新增或改动约 {_wan(result['changed_chars'])}。{note}\n\n"
             + project_status(project))
