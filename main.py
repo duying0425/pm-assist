@@ -28,6 +28,7 @@ import candidates
 import chat
 import commands
 import db
+import due_reminder
 import feishu
 import file_changes
 import views
@@ -304,6 +305,7 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(candidates.collect_and_push, "interval", minutes=10, id="candidates",
                        max_instances=1, coalesce=True)
     _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
+    _scheduler.add_job(due_reminder.push, "interval", minutes=5, id="due_reminders", max_instances=1, coalesce=True)
     _scheduler.add_job(ai_client.summarize_sessions, "interval", minutes=30, id="session_summaries",
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_scan_sources, "cron", hour=6, minute=30, id="source_scan")

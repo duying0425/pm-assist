@@ -335,6 +335,13 @@ def init_db(conn=None):
                 finished_at TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_file_changes_project ON file_changes(project, id);
+            CREATE TABLE IF NOT EXISTS due_reminders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, open_id TEXT NOT NULL, day TEXT NOT NULL,
+                items TEXT NOT NULL DEFAULT '[]', older INTEGER NOT NULL DEFAULT 0,
+                changes TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                UNIQUE(open_id, day)
+            );
             CREATE TABLE IF NOT EXISTS agent_continuations (
                 id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_type TEXT NOT NULL,
                 open_id TEXT NOT NULL, project TEXT, messages TEXT NOT NULL, context TEXT NOT NULL,
@@ -2428,6 +2435,44 @@ def prune_reports(keep_days: int) -> int:
     with closing(get_conn()) as conn, conn:
         return conn.execute("DELETE FROM project_reports WHERE created_at < datetime('now','localtime',?)",
                             (f"-{int(keep_days)} days",)).rowcount
+
+
+# ── 到期提醒（due_reminder.py）────────────────────────────────────
+
+def due_reminded(day: str) -> set[str]:
+    """day 那天已经处理过到期提醒的人（发了，或查过没有要提的）。"""
+    with closing(get_conn()) as conn:
+        return {row["open_id"] for row in conn.execute("SELECT open_id FROM due_reminders WHERE day=?", (day,))}
+
+
+def add_due_reminder(open_id: str, day: str, items: list[dict], older: int) -> int | None:
+    """记下这个人这一天的提醒；已经有了返回 None。"""
+    with closing(get_conn()) as conn, conn:
+        added = conn.execute("INSERT OR IGNORE INTO due_reminders(open_id, day, items, older) VALUES(?,?,?,?)",
+                             (open_id, day, _json.dumps(items), older))
+        return added.lastrowid if added.rowcount else None
+
+
+def get_due_reminder(reminder_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM due_reminders WHERE id=?", (reminder_id,)).fetchone()
+    return {**dict(row), "items": _json.loads(row["items"]), "changes": _json.loads(row["changes"])} if row else None
+
+
+def delete_due_reminder(reminder_id: int) -> None:
+    with closing(get_conn()) as conn, conn:
+        conn.execute("DELETE FROM due_reminders WHERE id=?", (reminder_id,))
+
+
+def note_due_change(reminder_id: int, todo_id: int, change: dict | None) -> None:
+    """记下在提醒卡上改了哪条待办的什么（撤回用）；change 为 None 时去掉这条记录。"""
+    path = f'$."{int(todo_id)}"'
+    with closing(get_conn()) as conn, conn:
+        if change is None:
+            conn.execute("UPDATE due_reminders SET changes=json_remove(changes, ?) WHERE id=?", (path, reminder_id))
+        else:
+            conn.execute("UPDATE due_reminders SET changes=json_set(changes, ?, json(?)) WHERE id=?",
+                         (path, _json.dumps(change), reminder_id))
 
 
 # ── 发件箱（notify.py）──────────────────────────────────────────

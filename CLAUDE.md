@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.30.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.31.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -131,6 +131,7 @@ pm-assist/
 ├── workspace_write.py # 往 NAS 写文件的唯一一处：可写挂载核对、原子替换、移到回收目录
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
+├── due_reminder.py  # 到期提醒（v1.31.0）：工作日早上每个 PM 一张卡，列逾期、今天和下一个工作日到期的待办，卡上可完成、改期、作废、撤回（不调模型）
 ├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
 ├── project_profile.py # 冷启动：项目档案栏目注册表（project_profile.define）、校验写入、按消费方和可见性生成注入文本、/profile
 ├── stakeholders.py  # 冷启动：项目干系人（project_people），角色清单可配置，影响力只给 PM 视角
@@ -321,6 +322,8 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 **op_log**：`id / op / via(command|agent|web|card|mcp) / actor / project / target / args / created_at`，操作层每次写入一行（v1.14.0），只增不删。
 
 **agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
+
+**due_reminders**（v1.31.0）：`id / open_id / day / items（JSON：[{id, due, mine}]，发卡时列了哪些和当时的截止日期）/ older（逾期太久只报条数的）/ changes（JSON：{待办编号: {field, old, new}}，卡上改过什么，撤回用）/ created_at`，每人每天一行（`UNIQUE(open_id, day)`），当天没有要提的也记一行（items 为空），之后不再查。
 
 **file_changes**（v1.28.0）：`id（W12）/ project / directory / path / action(create|write|delete|restore) / status(pending|applying|applied|rejected|expired|failed) / before_version / after_version / before_data（改前内容，zlib，默认留 90 天）/ after_data（待写内容，写完清掉）/ diff / reason / restores / requested_by / via / mode / decided_by / error / created_at / finished_at`，AI（MCP 和对话）改项目文件的每一次。
 
@@ -746,6 +749,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 23 | 起草与基线（冷启动 P5c） | `build_form_card(...)`，内容由 `bootstrap_cards.build(run, viewer)` 生成 | 选资料、档案草稿、补挑资料、基线清单、结果和出错共用；表单提交，超过飞书单卡上限时自动缩短出处说明 |
 | 24 | 交接、试用期、信任建议（冷启动 P5d） | 复用 `build_onboarding_card` | 交接确认卡、交接简报、交接通知、试用期小结、信任建议 |
 | 25 | 已有项目接入、台账体检（冷启动 P5e） | `build_form_card(...)`，内容由 `adoption_cards.build(run, viewer)` / `checkup_card` 生成 | `onboarding_existing_mode=on` 的项目随早报各发一次，或 `/onboarding adopt 项目` |
+| 26 | 到期提醒（v1.31.0） | `due_reminder.card(row, page=, opened=)`（视图，飞书和网页共用） | 打开了 `due_reminder` 的项目，工作日 `due_reminder_hour` 点（默认 9）起每人一张，多个项目合并；没有要提的不发。每 5 分钟检查一次，服务晚起来当天照样补发 |
 
 **卡片交互 action 汇总**：
 
@@ -778,6 +782,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `adopt_go` / `adopt_decline` | 接入卡，`value` 带 `run`，内容在 `form_value`。限该项目的 PM 和管理员；开关不是 on 时不生效；有一处不合格就什么都不写 |
 | `adopt_checkup` / `adopt_check` / `adopt_check_stop` | 台账体检卡：打开、提交、先到这里；提交只处理这张卡上列出的条目（`shown`），`rest` 是其余没单独选的怎么处理 |
 | `bootstrap_degrade` | 停滞卡上的「先开始吸收资料」，`value` 带 `project` |
+| `due_done` / `due_open` / `due_move` / `due_drop` / `due_undo` / `due_page` | 到期提醒卡：完成、展开改期、改到某天（带 `day`）、作废、撤回、翻页或收起；`value` 带 `r`（提醒编号）、`id`（待办编号）、`page`。只有收到卡的人能点，改之前再核对项目权限，走 `todo.update`（`via=card`）；别处已改过的不覆盖 |
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2、20 分组**（`feishu._SUGGESTION_SECTIONS`，kind/type 决定所在分组，无内容的组不显示）：
@@ -802,6 +807,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 收件箱 | `/inbox`，列出本人可审的全部待审建议 | `candidates.command` / `inbox_card` |
 | 待办 | 已入库的台账待办，带 #T 编号，`/todo list` 查看 | `todos` 表 |
 | 行动项 | 会议纪要里的一条分工。先作为待审建议送审，入库后成为待办，并回填 `meeting_items.todo_id` | `meeting_items(kind=action)` |
+| 到期提醒 | 工作日早上按截止日期列出待办的那张卡；和用户自己建的「定时任务」是两回事 | `due_reminder.py`，卡片26 |
 | 洗盘报告 | 每天或手动对一个项目的台账体检报告；提出的改动是普通的待审建议 | `project_reports`，`reports.py` |
 | 启动清单 | 新项目要补齐的几项（档案、干系人、工作区等）和完成比例「就绪度」；用户自己的叫「上手清单」 | `onboarding.step`，卡片22 |
 | 建档问题 / 待答问题 | 助手为补清单缺口提的问题，带 Q 编号 | `assistant_questions` |

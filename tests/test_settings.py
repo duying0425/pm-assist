@@ -30,6 +30,7 @@ EXPECTED = {
     "review_max_tokens", "review_timeout", "session_idle_hours", "todo_open_limit", "todo_done_limit",
     "todo_done_days", "pending_ttl",
     "candidate_push_gap_hours", "candidate_quiet_hours", "candidate_ttl_days", "candidate_chat_direct",
+    "due_reminder", "due_reminder_hour", "due_reminder_late_days",
     "intake_receipt", "meeting_suggest", "people_honorifics", "routing_people_mode", "routing_people_min_score",
     "routing_people_margin", "routing_people_min_people", "routing_people_lookback_days",
     "workspace_model_read_default", "file_change_keep_days", "source_scan_seconds", "source_scan_entries",
