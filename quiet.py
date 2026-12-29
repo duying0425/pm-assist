@@ -31,6 +31,12 @@ ITEMS = {
         maximum=20, unit="件", per_project=True, description="完成比例 80% 及以上的项目，只有早上一条，只问要紧的事。"),
 }
 
+JUDGE_CALLS = settings.define(
+    "track_daily_calls", group=GROUP, label="判断做没做完的调用次数", kind="int", default=5, minimum=0, maximum=100,
+    unit="次", per_project=True,
+    description="每个项目每天留几次模型调用，判断工作区里新出现的文件是不是某件事的成果（tracking.py），从资料吸收的每日调用"
+                "上限里扣。0 表示只用规则。")
+
 
 def enabled(project: str | None) -> bool:
     """这个项目用不用无感支持。"""

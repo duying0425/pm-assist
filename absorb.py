@@ -36,6 +36,7 @@ import db
 import gates
 import ledger
 import notify
+import quiet
 import reconcile
 import settings
 import sources
@@ -117,6 +118,7 @@ REQUEST_DAYS = 3          # 没人回应的确认卡几天后过期（第二天�
 _CONFLICT_HITS = 6        # 冲突回源：每条最多带几处检索结果
 _CONFLICT_ITEMS = 10      # 一次吸收最多回源核对几条冲突
 _STALE_DAYS = 30          # 自省：多久没更新算久未更新
+BIG_BATCH = 100000        # 无感支持的项目积压多时，一次最多读多少字
 
 STATUS_TEXT = {"pending": "待确认", "queued": "排队中", "running": "进行中", "done": "已完成",
                "declined": "今天不吸收", "expired": "已过期", "failed": "失败"}
@@ -168,18 +170,22 @@ def pending_items(project: str, *, now: datetime | None = None, refs: list[str] 
 
 
 def usage_left(project: str, now: datetime | None = None) -> dict:
-    used = db.absorb_usage(project, _today(now).isoformat())
-    return {"calls": max(DAILY_CALLS.get(project=project) - used["calls"], 0),
+    """今天还能读多少。无感支持的项目从调用次数里留出判断「做没做完」（tracking.py）的那几次。"""
+    used, limit = db.absorb_usage(project, _today(now).isoformat()), DAILY_CALLS.get(project=project)
+    if quiet.enabled(project):
+        limit = max(limit - quiet.JUDGE_CALLS.get(project=project), min(limit, 1))
+    return {"calls": max(limit - used["calls"], 0),
             "chars": max(DAILY_CHARS.get(project=project) - used["chars"], 0),
             "used_calls": used["calls"], "used_chars": used["chars"]}
 
 
 def request(project: str, *, requested_by: str = "", prefix: str = "", include_history: bool = False,
-            settle: bool = True, queued: bool = False, now: datetime | None = None) -> dict | None:
-    """Plan a run of the project's pending materials. None when there is nothing to read.
+            settle: bool = True, queued: bool = False, now: datetime | None = None,
+            refs: list[str] | None = None) -> dict | None:
+    """Plan a run of the project's pending materials (only `refs`, when given). None when there is nothing to read.
 
     One open request per project: a newer plan replaces one nobody answered."""
-    items = pending_items(project, now=now, prefix=prefix, include_history=include_history, settle=settle)
+    items = pending_items(project, now=now, refs=refs, prefix=prefix, include_history=include_history, settle=settle)
     if not items:
         return None
     with db.transaction(write=True) as conn:
@@ -219,6 +225,11 @@ def unreadable(project: str) -> str:
     return ""
 
 
+def blocked(project: str) -> str:
+    """为什么现在不能自动读这个项目的资料；能读时为空。"""
+    return unreadable(project) or next(filter(None, (guard(project) for guard in _GUARDS)), "")
+
+
 def plan_all(now: datetime | None = None) -> list[dict]:
     """After the daily scan: one request per project with settled changes (absorb_mode decides what next)."""
     runs = []
@@ -229,7 +240,7 @@ def plan_all(now: datetime | None = None) -> list[dict]:
         mode = MODE.get(project=name)
         if mode == "off":
             continue
-        reason = unreadable(name) or next(filter(None, (guard(name) for guard in _GUARDS)), "")
+        reason = blocked(name)
         if reason:  # 解绑、关掉模型读取或目录暂不可读（以前登记的资料不出计划），或登记的条件还没满足
             log.info("absorb plan skipped project=%s reason=%s", name, reason)
             continue
@@ -462,7 +473,7 @@ async def call_model(messages: list[dict], max_tokens: int) -> tuple[str, dict]:
     from openai import AsyncOpenAI
 
     async with AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROUTER_API_KEY,
-                           timeout=TIMEOUT.get(), max_retries=1) as client:
+                           timeout=TIMEOUT.get() * max(1, max_tokens / MAX_TOKENS.get()), max_retries=1) as client:
         response = await client.chat.completions.create(
             model=ai_client.MODEL.get(), messages=messages, temperature=0, max_tokens=max_tokens)
     usage = {"prompt": getattr(response.usage, "prompt_tokens", 0) or 0,
@@ -563,13 +574,23 @@ IMPORTANCE_RULE = ("每条（confirm 除外）带 \"importance\"：5 影响交�
                    "2 知道就行；1 可有可无。只提 {floor} 分以上的。")
 
 
-def extract_system(project: str | None = None) -> str:
-    """提取的系统提示：范围清单、条数上限和重要性下限来自后台「资料吸收」设置，格式和安全规则固定在这里。"""
+# 无感支持的项目：做完了、解除了的要认出来（当场问人），对方在催的要标出来（排进早上那条消息）
+ENDING_RULE = """
+另外特别留意已有条目有没有结果：
+- 资料说明某条待办已经做完（已发出、已提交、已交付、已确认、已验收），或某个风险、问题、依赖已经解除的，用 update 写 status：待办 done，事项 resolved；quote 照抄说明它已经完成的那句。只是计划做、正在做、快做完的不算，用 note。
+- 资料里对方在追问、催促某条还没做完的待办的，用 note 并加 "chasing":true，value 写谁在什么时候催什么。"""
+
+
+def extract_system(project: str | None = None, *, scale: int = 1) -> str:
+    """提取的系统提示：范围清单、条数上限和重要性下限来自后台「资料吸收」设置，格式和安全规则固定在这里。
+    scale：这一批比平常大几倍，条数上限跟着放宽。"""
     text = _EXTRACT_TEMPLATE.format(include="\n".join(f"- {line}" for line in EXTRACT_INCLUDE.get(project=project)),
                                     exclude="\n".join(f"- {line}" for line in EXTRACT_EXCLUDE.get(project=project)),
-                                    max_changes=MAX_CHANGES.get())
+                                    max_changes=MAX_CHANGES.get() * scale)
     floor = MIN_IMPORTANCE.get(project=project)
-    return text + ("\n9. " + IMPORTANCE_RULE.format(floor=floor) if floor else "")
+    return (text + ("\n9. " + IMPORTANCE_RULE.format(floor=floor) if floor else "")
+            + (ENDING_RULE if quiet.enabled(project) else ""))
+
 
 _WEEKDAYS = "一二三四五六日"
 
@@ -716,6 +737,8 @@ def judge(project: str, changes: list, memory: Memory, dates: dict[str, str], to
             continue
         field_name = "note" if op == "note" else str(change.get("field") or "")
         known = max(_day(record.get("updated_at")), _day(record.get("last_verified_at")))
+        if op == "update" and candidates.closing(change) and quiet.enabled(project):
+            known = _day(record.get("created_at"))      # 做没做完看的是建立以后有没有结果，中间改过日期不影响
         material = evidence["date"]
         if op == "update" and field_name in _FIELDS and _same(field_name, record.get(field_name), change.get("value")):
             out.verified[table].append(number)  # 说法与记忆一致：印证
@@ -731,7 +754,8 @@ def judge(project: str, changes: list, memory: Memory, dates: dict[str, str], to
                                                      if record.get("body") else "")
         else:
             proposal = {**base, "kind": f"update_{kind}", "id": number, "field": field_name,
-                        "value": change.get("value")}
+                        "value": change.get("value"),
+                        **({"chasing": True} if op == "note" and change.get("chasing") is True else {})}
             old = (f"{'#T' if prefix == 'T' else '#'}{number}「{record['title']}」"
                    + (f" {_FIELDS.get(field_name, field_name)}：{record.get(field_name) or '—'}"
                       if field_name in _FIELDS else ""))
@@ -908,6 +932,15 @@ def _pack(materials: list[Material], *, batch_chars: int, chars_left: int,
     return batches, left_out
 
 
+def batch_size(project: str, materials: list[Material], calls: int) -> int:
+    """一次读多少字。平常按设置；无感支持的项目积压多时加大，让今天的次数尽量读完，留三分之一的次数给白天的新资料。"""
+    base = BATCH_CHARS.get()
+    if not quiet.enabled(project):
+        return base
+    total = sum(piece.chars for material in materials for piece in material.pieces)
+    return max(base, min(math.ceil(total / max(calls * 2 // 3, 1)), BIG_BATCH))
+
+
 def save_absorbed(project: str, material: Material, now: datetime) -> None:
     """Record the paragraphs read so far; the file counts as absorbed once every current paragraph is read.
     Saves the version read (size, mtime, hash, paragraphs) so the next scan does not count it as new."""
@@ -947,11 +980,12 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
     material_text = "\n".join(piece.text for piece in batch)
     memory = await asyncio.to_thread(memory_context, project, material_text, today=today)
     memory.author = author
-    messages = extract_messages(project, memory, batch, today)
     chars = sum(piece.chars for piece in batch)
+    scale = 2 if chars > 1.5 * BATCH_CHARS.get() else 1
+    messages = extract_messages(project, memory, batch, today, system=extract_system(project, scale=scale))
     try:
         try:
-            content, usage = await model_call(messages, MAX_TOKENS.get())
+            content, usage = await model_call(messages, MAX_TOKENS.get() * scale)
         except AbsorbModelError as exc:
             await asyncio.to_thread(record_call, exc.usage, chars)
             # 输出太长被截断：已经完整输出的变更照用，这一批算读过，不再花两次调用拆半重读
@@ -970,7 +1004,7 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
         await asyncio.to_thread(record_call, {}, chars)
         return BatchResult(error=f"模型调用失败（{type(exc).__name__}）")
     result = BatchResult()
-    changes, over = _cap(changes, MAX_CHANGES.get())
+    changes, over = _cap(changes, MAX_CHANGES.get() * scale)
     result.dropped += over
     dates = {piece.ref: piece.date for piece in batch}
     judged = await asyncio.to_thread(judge, project, changes, memory, dates, today)
@@ -1027,7 +1061,7 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
     scope = await asyncio.to_thread(workspace.service_scope, project)
     left = await asyncio.to_thread(usage_left, project, now)
     materials, skipped = await asyncio.to_thread(_load, scope, run, now)
-    batches, left_out = _pack(materials, batch_chars=BATCH_CHARS.get(), chars_left=left["chars"],
+    batches, left_out = _pack(materials, batch_chars=batch_size(project, materials, left["calls"]), chars_left=left["chars"],
                               calls_left=left["calls"])
     owner = await asyncio.to_thread(sources.project_owner, project)
     author = ((await asyncio.to_thread(db.get_user, owner)) or {}).get("name", "") if owner else ""

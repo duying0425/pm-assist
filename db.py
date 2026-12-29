@@ -465,6 +465,38 @@ def init_db(conn=None):
                 triggered_by  TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_source_scans_project ON source_scans(project, started_at);
+            -- 事情跟到底（tracking.py）：工作区里所有类型文件的登记（只有路径、大小、时间，没有内容）。
+            -- seen_at 是这个版本第一次被看到的时间（北京时间），首次登记时已有的文件留空，按修改时间算。
+            CREATE TABLE IF NOT EXISTS workspace_files (
+                project TEXT NOT NULL,
+                path    TEXT NOT NULL,
+                size    INTEGER NOT NULL DEFAULT 0,
+                mtime   REAL NOT NULL DEFAULT 0,
+                seen_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (project, path)
+            ) WITHOUT ROWID;
+            -- 对上某件事的线索：一件事和一份文件（或一次发出的文件）只判断一次。verdict 见 tracking.py。
+            CREATE TABLE IF NOT EXISTS clues (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                project      TEXT NOT NULL,
+                target_type  TEXT NOT NULL,
+                target_id    INTEGER NOT NULL,
+                ref          TEXT NOT NULL,
+                at           TEXT NOT NULL DEFAULT '',
+                detail       TEXT NOT NULL DEFAULT '{}',
+                verdict      TEXT NOT NULL DEFAULT '',
+                candidate_id INTEGER,
+                created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                UNIQUE (project, target_type, target_id, ref)
+            );
+            CREATE TABLE IF NOT EXISTS track_state (
+                project    TEXT PRIMARY KEY,
+                checked_at TEXT NOT NULL DEFAULT '',
+                seconds    REAL NOT NULL DEFAULT 0,
+                files      INTEGER NOT NULL DEFAULT 0,
+                day        TEXT NOT NULL DEFAULT '',
+                calls      INTEGER NOT NULL DEFAULT 0
+            );
             -- 温故知新 2b：一次资料吸收（读资料提取变更）。先有确认卡（pending），点确认后排队（queued）再执行；
             -- calls / chars 计入当天（day，北京时间）的用量上限。时间列 UTC。
             CREATE TABLE IF NOT EXISTS absorb_runs (
@@ -3889,6 +3921,61 @@ def last_source_scan(project: str) -> dict | None:
     with closing(get_conn()) as conn:
         row = conn.execute("SELECT * FROM source_scans WHERE project=? ORDER BY id DESC LIMIT 1", (project,)).fetchone()
     return dict(row) if row else None
+
+
+# ── 事情跟到底（tracking.py）：文件登记、线索、每个项目的检查情况 ─────────────────
+
+def workspace_files(project: str) -> dict[str, tuple[int, float, str]]:
+    """{路径: (大小, 修改时间, 第一次看到这个版本的时间)}。"""
+    with closing(get_conn()) as conn:
+        return {row["path"]: (row["size"], row["mtime"], row["seen_at"]) for row in conn.execute(
+            "SELECT path, size, mtime, seen_at FROM workspace_files WHERE project=?", (project,))}
+
+
+def save_workspace_files(project: str, changed: list[tuple[str, int, float, str]], removed: list[str]) -> None:
+    if not changed and not removed:
+        return
+    with transaction(write=True) as conn:
+        conn.executemany("INSERT OR REPLACE INTO workspace_files(project, path, size, mtime, seen_at) VALUES(?,?,?,?,?)",
+                         [(project, *row) for row in changed])
+        conn.executemany("DELETE FROM workspace_files WHERE project=? AND path=?", [(project, path) for path in removed])
+
+
+def _clue_row(row) -> dict:
+    return {**dict(row), "detail": _json.loads(row["detail"] or "{}")}
+
+
+def list_clues(project: str, *, verdict: str | None = None) -> list[dict]:
+    with closing(get_conn()) as conn:
+        return [_clue_row(row) for row in conn.execute(
+            "SELECT * FROM clues WHERE project=?" + (" AND verdict=?" if verdict is not None else "") + " ORDER BY id",
+            (project,) if verdict is None else (project, verdict))]
+
+
+def save_clue(project: str, target_type: str, target_id: int, ref: str, *, at: str, detail: dict, verdict: str,
+              candidate_id: int | None = None) -> None:
+    with closing(get_conn()) as conn, conn:
+        conn.execute(
+            "INSERT INTO clues(project, target_type, target_id, ref, at, detail, verdict, candidate_id)"
+            " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(project, target_type, target_id, ref) DO UPDATE SET"
+            " at=excluded.at, detail=excluded.detail, verdict=excluded.verdict, candidate_id=excluded.candidate_id",
+            (project, target_type, target_id, ref, at, _json.dumps(detail, ensure_ascii=False), verdict, candidate_id))
+
+
+def track_state(project: str) -> dict:
+    with closing(get_conn()) as conn:
+        row = conn.execute("SELECT * FROM track_state WHERE project=?", (project,)).fetchone()
+    return dict(row) if row else {"project": project, "checked_at": "", "seconds": 0, "files": 0, "day": "", "calls": 0}
+
+
+def save_track_state(project: str, **fields) -> None:
+    unknown = set(fields) - {"checked_at", "seconds", "files", "day", "calls"}
+    if unknown:
+        raise ValueError(f"track_state 没有字段：{'、'.join(sorted(unknown))}")
+    with closing(get_conn()) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO track_state(project) VALUES(?)", (project,))
+        conn.execute(f"UPDATE track_state SET {', '.join(f'{key}=?' for key in fields)} WHERE project=?",
+                     (*fields.values(), project))
 
 
 # ── 温故知新 2b：资料吸收 ─────────────────────────────────────────

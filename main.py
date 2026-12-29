@@ -51,6 +51,7 @@ import quiet
 import reports
 import sessions
 import sources
+import tracking
 import user_keys
 import workspace
 from intake_handlers import meetings
@@ -324,6 +325,9 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
     _scheduler.add_job(due_reminder.push, "interval", minutes=5, id="due_reminders", max_instances=1, coalesce=True)
     _scheduler.add_job(briefing.push, "interval", minutes=5, id="briefings", max_instances=1, coalesce=True)
+    # 无感支持：对照工作区找做完了的事，当场问能不能关
+    _scheduler.add_job(tracking.tick, "interval", minutes=5, id="tracking", max_instances=1, coalesce=True)
+    _scheduler.add_job(briefing.push_now, "interval", minutes=5, id="briefings_now", max_instances=1, coalesce=True)
     _scheduler.add_job(ai_client.summarize_sessions, "interval", minutes=30, id="session_summaries",
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_scan_sources, "cron", hour=6, minute=30, id="source_scan")

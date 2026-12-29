@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import PurePosixPath
 from typing import Callable
 
 import access
@@ -113,7 +115,9 @@ def _display(item: dict) -> dict:
     evidence = item.get("evidence")
     if isinstance(evidence, dict) and evidence.get("ref"):
         extra["evidence"] = {key: _shown(evidence.get(key), 120 if key == "quote" else 200)
-                             for key in ("ref", "locator", "date", "quote") if evidence.get(key)}
+                             for key in ("ref", "locator", "date", "quote", "how", "to") if evidence.get(key)}
+    if item.get("chasing"):         # 对方在催（briefing.py 排进定时消息）
+        extra["chasing"] = True
     conflict = item.get("conflict")
     if isinstance(conflict, dict):
         extra["conflict"] = {key: _shown(conflict.get(key)) for key in ("old", "basis", "note") if conflict.get(key)}
@@ -121,6 +125,23 @@ def _display(item: dict) -> dict:
 
 
 UNDECIDED = reconcile.UNDECIDED   # 没有人做过决定的：重新起草时可以再提
+_CLOSED = ("done", "cancelled", "resolved", "archived")
+
+
+def closing(payload: dict) -> bool:
+    """这条建议是不是「这件事可以关了」。"""
+    return payload.get("field") == "status" and payload.get("value") in _CLOSED
+
+
+def _waiting_or_new(conn, project: str, change: ledger.Change, item: dict, fingerprint: str) -> tuple[dict | None, str]:
+    """无感支持的项目里「可以关了」怎么算问过：同一件事一次只问一条；答过「还没完」以后，看到新的依据可以再问，
+    同一处依据不再问。返回 (正在等回答的那条, 带上依据的指纹)。"""
+    evidence = item.get("evidence") or {}
+    waiting = next((row for row in db.list_candidates(projects=[project], background=True, conn=conn)
+                    if row["target_type"] == change.target_type and row["target_id"] == change.payload["id"]
+                    and closing(row["payload"])), None)
+    seen = ledger.digest(item.get("origin_ref") or evidence["ref"], evidence.get("quote", ""))
+    return waiting, f"{fingerprint}@{seen}"
 
 
 def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = "", batch: str = "",
@@ -132,6 +153,9 @@ def _insert(conn, project: str, origin: str, item: dict, *, requested_by: str = 
     # A chat card may repeat a change someone ignored before (the person is asking again); a background
     # source may not. Either way a change already waiting for review is not queued twice.
     existing = db.find_candidate(conn, project, fingerprint, statuses=("pending",) if batch else ())
+    if not batch and closing(change.payload) and (item.get("evidence") or {}).get("ref") and quiet.enabled(project):
+        waiting, fingerprint = _waiting_or_new(conn, project, change, item, fingerprint)
+        existing = waiting or db.find_candidate(conn, project, fingerprint)
     if existing and not (revive and existing["status"] in UNDECIDED):
         return None, existing
     payload = {**change.payload, **_display(item)}
@@ -206,8 +230,11 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
     New todos and facts are reconciled first (reconcile.screen): one that repeats a live entry only refreshes its
     check time, one that repeats a recently closed entry or an earlier suggestion is not queued."""
     screened = reconcile.screen(project, proposals, revive=revive)
-    ids, dropped = [], screened.repeats()
+    ids, dropped, silent = [], screened.repeats(), quiet.enabled(project)
     for item in screened.proposals:
+        noted = silent and item.get("field") == "note" and (item.get("evidence") or {}).get("ref")
+        if noted:
+            item = {**item, "value": f"{str(item.get('value') or '')[:240].rstrip('。')}（{evidence_name(item['evidence'])}）"}
         try:
             with db.transaction(write=True) as conn:
                 candidate_id, _ = _insert(conn, project, origin, item, revive=revive, origin_ref=origin_ref)
@@ -216,7 +243,21 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
             continue
         if candidate_id:
             ids.append(candidate_id)
+            if noted:       # 新进展只往正文后面加一行，注明出处，不用人点
+                auto_approve([candidate_id], "system:quiet")
     return ids, dropped
+
+
+def evidence_name(evidence: dict) -> str:
+    """依据的说法，给人看：会议名或文件名，加日期。"""
+    ref = str(evidence.get("ref") or "")
+    if re.fullmatch(r"M\d+", ref):
+        meeting = db.get_meeting(int(ref[1:])) or {}
+        name, day = f"会议《{_shown(meeting.get('title') or '未命名会议', 30)}》", meeting.get("day") or ""
+    else:
+        name, day = f"《{_shown(PurePosixPath(ref).stem, 40)}》", ""
+    day = evidence.get("date") or day
+    return f"{name}{day[5:10]}" if day else name
 
 
 def collect() -> int:

@@ -180,12 +180,12 @@ def _read(scope, relative: str, info, today: date) -> dict:
             "source_date": material_date(relative, text, info.st_mtime, today).isoformat()}
 
 
-def scan(project_name: str, *, triggered_by: str = "schedule") -> dict:
+def scan(project_name: str, *, triggered_by: str = "schedule", walked=None) -> dict:
     """Register the project's materials; returns this scan's counts. Raises WorkspaceError when the project
-    has no readable workspace or the model may not read it."""
+    has no readable workspace or the model may not read it. `walked` is a walk_files result the caller already has."""
     started = _now()
     scope = workspace.service_scope(project_name)
-    files, complete, reason = workspace.walk_files(
+    files, complete, reason = walked or workspace.walk_files(
         scope, seconds=SCAN_SECONDS.get(), entries=SCAN_ENTRIES.get())
     known = {item["ref"]: item for item in db.list_source_items(project_name)}
     owner = scope.owner or _default_owner(project_name)
