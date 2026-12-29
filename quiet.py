@@ -1,5 +1,7 @@
 """无感支持：哪些项目、哪些人用「只和一个助手打交道」的方式，以及每天最多问几件。
 
+本人在私聊里亲口说的直接记下、可以撤回（candidates.direct_changes）；会议按参会人直接归项目（routing.people_mode）。
+
 打开 ``quiet_support`` 的项目，后台功能（洗盘、待审建议、建档问题、会议分拣、到期提醒……）不再各自给 PM 发消息，
 都交到定时消息（briefing.py）这一个出口，由它挑选、合并、限量。没打开的项目一切照旧。
 
@@ -15,7 +17,8 @@ GROUP = "无感支持"
 MODE = settings.define(
     "quiet_support", group=GROUP, label="无感支持", kind="bool", default=False, per_project=True,
     description="打开后，这个项目不再单独发早报、待审建议、建档问题、到期提醒和会议登记回执，改为工作日早上（和下午）"
-                "发一条定时消息，只列要紧的事，直接点按钮或回一句就行。后台照常整理，读到的新事先记着，关键时才问。")
+                "发一条定时消息，只列要紧的事，直接点按钮或回一句就行。后台照常整理，读到的新事先记着，关键时才问；"
+                "PM 私聊里亲口说的直接记下，可以撤回；会议按参会人直接归项目，拿不准的在定时消息里问。")
 AFTERNOON_HOUR = settings.define(
     "quiet_afternoon_hour", group=GROUP, label="下午那条几点起发", kind="int", default=15, minimum=10, maximum=20,
     unit="点", description="项目档案还不齐时下午再发一条；早上那条的时间用「待办提醒」里的设置。没有要说的不发。")
@@ -69,3 +72,14 @@ JARGON = ("洗盘", "待审建议", "入库", "收件箱", "吸收", "分拣", "
 def plain(text: str) -> bool:
     """这句话可以原样给 PM 看。"""
     return not any(word in (text or "") for word in JARGON)
+
+
+_SAID = (("待审建议卡", "卡片"), ("待审建议", "等你确认的事"), ("收件箱", "等你确认的事"), ("已入库", "记下了"), ("未入库", "没记成"),
+         ("点「入库」", "点「记下来」"), ("入库", "记下来"), ("台账", "清单"), ("洗盘", "整理"), ("分拣", "归类"), ("吸收", "读"))
+
+
+def soften(text: str) -> str:
+    """别处写好的一句话（结果提示、出错原因）换成平常的说法，再给 PM 看。"""
+    for word, said in _SAID:
+        text = text.replace(word, said)
+    return text

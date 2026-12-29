@@ -21,6 +21,7 @@ import db
 import marks
 import memory
 import onboarding
+import quiet
 import views
 
 log = logging.getLogger(__name__)
@@ -104,12 +105,20 @@ _EXECUTION_CLAIM_RE = re.compile(
     r"|已(写入|录入|存入)(台账|系统|数据库)|我会记住|已稳定记录|系统中已|已在系统)")
 
 
-def sanitize_execution_claims(text: str, will_send_card: bool = False) -> str:
-    """模型说「已记录」但其实没写库时，在答复前面说清楚台账没改。"""
-    has_claim = bool(_EXECUTION_CLAIM_RE.search(text))
+# 无感支持的项目里，答复开头就说「记下了」「关掉了」（agent._SAID_RULE 教的说法），也得是真的写了
+_SAID_CLAIM_RE = re.compile(r"^\W*(好的?|行|嗯|收到|没问题)?\W*(这\S{0,6})?(都|已经?|也)*(帮你|给你|为你)?"
+                            r"(记下|记上|记录|记好|关掉|改好|改成|加上|加好)(了|来了|到)")
+
+
+def sanitize_execution_claims(text: str, will_send_card: bool = False, *, plain: bool = False) -> str:
+    """模型说「已记录」但其实没写库时，在答复前面说清楚台账没改。plain：用平常的说法（无感支持的项目）。"""
+    has_claim = bool(_EXECUTION_CLAIM_RE.search(text) or plain and _SAID_CLAIM_RE.search(text))
     has_command = any(line.strip().startswith(("/todo", "/risk", "/admin")) for line in text.splitlines())
     if not has_claim or has_command:
         return text
+    if plain:
+        return ("**提示：** 下面说到的还没有记，点一下卡片才会记下来。\n\n" if will_send_card else
+                "**提示：** 这次什么都没有改。要记的话，直接跟我说「记一下……」。\n\n") + text
     if will_send_card:
         return "**提示：** 下面提到的内容还没入库，已作为待审建议发卡片，点「入库」后才会写进台账。\n\n" + text
     return ("**提示：** AI 提及了可记录的信息，但本次没有生成待审建议，台账未改动。"
@@ -205,12 +214,17 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
         suggestion_project = (result.proposal_project if result and result.proposals else None) or project
         submitted = await asyncio.to_thread(
             candidates.submit_turn, chat_id, suggestion_project or "", user.get("open_id", ""), suggestions,
-            direct=bool(result and result.from_user) and chat_type == "p2p")
+            direct=bool(result and result.from_user and not result.material) and chat_type == "p2p")
         log.info("queued suggestions chat_id=%s raw=%d card=%s stored=%d", chat_id, len(suggestions),
                  bool(submitted.view), submitted.stored)
+    settled = result.settled if result else []
+    if settled:      # 这一轮里对「还没确认的事」表了态的，和新记下的画在同一张卡上
+        submitted.view = await asyncio.to_thread(lambda: candidates.view(db.get_candidates([*settled, *submitted.ids])))
     # 全部直接入库时答复说"已加入"是真的；还有待审的才提醒没入库
-    reply_text = clean if submitted.stored and not submitted.pending else sanitize_execution_claims(
-        clean, will_send_card=bool(submitted.pending))
+    plain = chat_type == "p2p" and quiet.enabled(project)
+    wrote = submitted.stored or settled or plain and result and (result.answered or result.memory_notes)
+    reply_text = clean if wrote and not submitted.pending else sanitize_execution_claims(
+        clean, will_send_card=bool(submitted.pending), plain=plain)
     turn = Turn(reply=reply_text, private=bool(result and result.used_files), ok=bool(result))
 
     if result and result.continuation:

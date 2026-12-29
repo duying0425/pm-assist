@@ -2,7 +2,8 @@
 说法难免重复，由这里统一判断。
 
 比对对象：本项目在用的待办和事项；``reconcile_closed_days`` 天内完成、作废、归档的（更早的不比，周期性的事可以再提）；
-近 90 天提过、还没入库的建议（待审、已忽略、已过期……）。分三档，阈值可在后台改：
+近 90 天提过、还没入库的建议（待审、已忽略、已过期……）。无感支持的项目里，还没确认的事在别的日子、别的资料里
+又被提到，会记一笔（note_again），由定时消息去问。分三档，阈值可在后台改：
 
 - 基本一样（≥ ``reconcile_same``）：在用的算印证，只刷新核对时间；近期关闭的、之前提过或被忽略的不再提。
   字母数字对不上（A 样 / B 样、719 / 720）或负责人、日期和在用条目不同的不算一样，按「像」处理。
@@ -27,11 +28,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import db
 import ledger
+import quiet
 import settings
 import similarity
 
@@ -73,6 +76,7 @@ class Result:
     dropped: list[str] = field(default_factory=list)
     calls: int = 0                                                            # 用掉的模型调用次数
     links: list[tuple[dict, int]] = field(default_factory=list)              # 会议行动项 → 已有待办，settle 时关联
+    again: list[tuple[int, dict]] = field(default_factory=list)              # 又被提到的、还没确认的那条建议和这次的说法
 
     def repeats(self) -> list[str]:
         """没再提的原因，含印证了已有条目、关联了已有待办的（洗盘、吸收的统计用）。"""
@@ -135,7 +139,8 @@ def _known(project: str, now: datetime, *, revive: bool = False) -> list[Known]:
         if (payload.get("kind") in _ADDS and item["status"] != "approved" and item["created_at"] >= since
                 and not (revive and item["status"] in UNDECIDED)):
             found.append(Known(f"建议{item['id']}", payload.get("title", ""), payload.get("owner", ""),
-                               payload.get("due_date", ""), _SUGGESTED.get(item["status"], item["status"])))
+                               payload.get("due_date", ""), _SUGGESTED.get(item["status"], item["status"]),
+                               number=item["id"]))
     return found
 
 
@@ -219,6 +224,7 @@ def _settle_same(out: Result, verdict: Verdict) -> None:
         out.dropped.append(f"「{title}」和{match.state}的 {match.ref} 是同一件")
     else:
         out.dropped.append(f"「{title}」之前提过（{match.state}）")
+        out.again.append((match.number, verdict.proposal))
 
 
 def _link(verdict: Verdict, project: str, revive: bool) -> dict | None:
@@ -266,12 +272,52 @@ async def run(project: str, proposals: list[dict], *,
 
 
 def settle(result: Result, project: str, now: datetime | None = None, *, conn=None) -> None:
-    """记结论：和在用条目是同一件的，只刷新它的核对时间；会议行动项关联到它说的那条待办。"""
+    """记结论：和在用条目是同一件的，只刷新它的核对时间；会议行动项关联到它说的那条待办；还没确认的又被提到，记一笔。"""
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for table, ids in result.verified.items():
         if ids:
             db.mark_verified(table, sorted(set(ids)), stamp, conn=conn)
     link_actions(project, result.links, conn=conn)
+    note_again(project, result.again, stamp, conn=conn)
+
+
+def _mentioned(item: dict, conn=None) -> tuple[str, str]:
+    """(在哪提到的, 哪天)：资料看出处，会议行动项看会议。说不清时为空。"""
+    evidence, action = item.get("evidence") or {}, item.get("meeting_action") or {}
+    if evidence.get("ref"):
+        return str(evidence["ref"]), str(evidence.get("date") or "")[:10]
+    if action.get("meeting_id"):
+        meeting = db.get_meeting(int(action["meeting_id"]), conn=conn) or {}
+        return f"M{action['meeting_id']}", str(meeting.get("day") or "")[:10]
+    return "", ""
+
+
+def note_again(project: str, again: list[tuple[int, dict]], stamp: str, *, conn=None) -> int:
+    """还没确认的事，换了一天、换了一处又被提到：记在那条建议上（payload.again），有效期从现在重新算，briefing.py 会去问。
+    已经自动收起（过期）的重新放回来；用户说过不用的不动。只对无感支持的项目。返回记了几条。"""
+    if not again or not quiet.enabled(project):
+        return 0
+    noted = 0
+    with nullcontext(conn) if conn is not None else db.transaction(write=True) as conn:
+        for number, proposal in again:
+            row, (ref, day) = db.get_candidate(number, conn=conn), _mentioned(proposal, conn)
+            if not row or row["status"] not in ("pending", "expired") or not ref or not day:
+                continue
+            payload = row["payload"]
+            earlier = payload.get("again") or []
+            known = [_mentioned(payload, conn), *((item["ref"], item["date"]) for item in earlier)]
+            if len(earlier) >= 20 or any(ref == where or day == when for where, when in known):
+                continue
+            if row["status"] == "expired" and day <= max(when for _, when in known):
+                continue
+            payload = {**payload, "again": [*earlier, {"ref": ref, "date": day}], "seen_at": stamp}
+            if row["status"] == "expired":
+                db.revive_candidate(conn, number, origin=row["origin"], origin_ref=row["origin_ref"], payload=payload,
+                                    reason=row["reason"])
+            else:
+                db.amend_candidate(conn, number, payload)
+            noted += 1
+    return noted
 
 
 def link_actions(project: str, links: list[tuple[dict, int]], *, conn=None) -> int:

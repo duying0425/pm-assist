@@ -1027,6 +1027,8 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
     if checked.links:   # 会议行动项就是已有待办：关联过去；关联的是在用待办的，已算进印证
         await asyncio.to_thread(reconcile.link_actions, project, checked.links)
         result.dropped += sum(todo_id not in checked.verified["todos"] for _, todo_id in checked.links)
+    if checked.again:   # 还没确认的事又被提到
+        await asyncio.to_thread(reconcile.note_again, project, checked.again, _stamp(now))
     if rejected:
         log.info("absorb proposals rejected project=%s: %s", project, rejected[:5])
     for table, ids_verified in judged.verified.items():

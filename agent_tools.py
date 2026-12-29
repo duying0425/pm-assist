@@ -23,6 +23,7 @@ import ops
 import people
 import quiet
 import reconcile
+import routing
 import workspace
 
 FACT_TYPES = ledger.FACT_TYPES
@@ -235,7 +236,7 @@ def find_files(args, ctx):
       "用同一 path 和 offset=next_offset 读后续部分。路径用 find_files 或 list_directory 返回的项目相对路径。",
       {"path": {"type": "string"}, "offset": {"type": "integer", "description": "从第几个字符开始，默认 0"},
        "project": _PROJECT},
-      required=("path",), offer=_files, limit=60000)
+      required=("path",), offer=_files, limit=60000, material=True)
 def read_document(args, ctx):
     project, page = _file_op("file.read", args, ctx)
     path, offset, following, chars = page["path"], page["offset"], page["next_offset"], len(page["text"])
@@ -257,7 +258,7 @@ def read_document(args, ctx):
        "regex": {"type": "boolean"}, "limit": {"type": "integer", "description": "默认 40，最多 100"},
        "project": _PROJECT},
       required=("pattern",), offer=_files, limit=20000, cost="high",
-      avoid=_RECORD_ONLY + "按路径或日期就能找到文件时先用 find_files。")
+      avoid=_RECORD_ONLY + "按路径或日期就能找到文件时先用 find_files。", material=True)
 def search_text(args, ctx):
     project, result = _file_op("file.search", args, ctx)
     paths = list(dict.fromkeys(h["path"] for h in result["hits"]))
@@ -503,7 +504,7 @@ def query_unconfirmed(args, ctx):
        "owner": {"type": "string", "description": "行动项负责人姓名或别名"}, "category": {"type": "string"},
        "project": {"type": "string", "description": "项目名，留空查全部可见会议"},
        "limit": {"type": "integer", "description": "默认 10，最多 30"}},
-      offer=_meeting_offer, limit=meetings.FIND_CHARS)
+      offer=_meeting_offer, limit=meetings.FIND_CHARS, material=True)
 def find_meetings(args, ctx):
     user = _current_user(ctx)
     if args.get("project", "").strip():
@@ -534,7 +535,7 @@ def find_meetings(args, ctx):
        "to_time": {"type": "string", "description": "HH:MM:SS"},
        "source_id": {"type": "integer", "description": "可选的来源编号"},
        "offset": {"type": "integer", "description": "续读的 next_offset，默认 0"}},
-      required=("id",), offer=_meeting_offer, limit=meetings.READ_CHARS)
+      required=("id",), offer=_meeting_offer, limit=meetings.READ_CHARS, material=True)
 def read_meeting(args, ctx):
     options = dict(args)
     meeting_id = options.pop("id")
@@ -663,9 +664,11 @@ _LEDGER_KINDS = ("new_fact", "new_todo", "update_fact", "update_todo", "merge_to
 _NOUNS = {"todos": "待办", "facts": "事项"}
 
 
-def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[dict]) -> tuple[list, list]:
+def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[dict],
+                 is_new: frozenset = frozenset()) -> tuple[list, list]:
     """新增的待办、事项和已有的比一遍（reconcile.check，不调模型）：基本一样的退回并指明是哪条，
-    像的照收，但把相近的条目告诉模型，让它在答复里说清楚或改用更新、合并。"""
+    像的照收，但把相近的条目告诉模型，让它在答复里说清楚或改用更新、合并。is_new：模型说明确实是另一件的那几项，
+    和已关闭的一样也照收。"""
     adds = [(index, clean) for index, clean in accepted if clean["kind"] in ("new_todo", "new_fact")]
     if not adds:
         return accepted, []
@@ -686,15 +689,23 @@ def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[
             reason = (f"和已有的{_NOUNS[match.table]} {match.ref}「{match.title[:30]}」是同一件，不要再新增。要补充进展或改"
                       f"负责人、日期，用 update_{'todo' if match.table == 'todos' else 'fact'}（field note|owner|due_date）。")
         elif verdict.kind == "same" and match.table:
-            reason = (f"和{match.state}的 {match.ref}「{match.title[:30]}」是同一件。用户确实要再做一次的，在标题里写明这次的"
-                      "不同（日期、批次、对象）后再提。")
+            if index in is_new:
+                continue
+            reason = (f"和{match.state}的 {match.ref}「{match.title[:30]}」是同一件。用户确实要再做一次的，"
+                      + ("这一项带上 is_new: true 再提一次。" if quiet.enabled(project) else
+                         "在标题里写明这次的不同（日期、批次、对象）后再提。"))
+        elif verdict.kind == "same" and match.state != "待审" and quiet.enabled(project):
+            continue        # 以前没记、撤回过或自动收起的：现在用户又要记，照记
         elif verdict.kind == "same":
+            waiting = ("已经读到过、还没跟用户确认。用户要记的，用 answer_unconfirmed 交 "
+                       f"N{match.number} yes，不要另提。" if quiet.enabled(project) else "请提示用户在卡片上确认或发 /inbox 查看。")
             reason = (f"之前提过，在{match.state}的建议里（{match.ref}「{match.title[:30]}」）。"
-                      + ("请提示用户在卡片上确认或发 /inbox 查看。" if match.state == "待审"
-                         else "用户确实要提的，在标题里写明和之前的区别。"))
+                      + (waiting if match.state == "待审" else "用户确实要提的，在标题里写明和之前的区别。"))
         else:
             if verdict.kind == "near":
-                similar.append({"index": index, "similar_to": [f"{item.ref}（{item.state}）{item.title[:30]}"
+                waiting = quiet.enabled(project)
+                similar.append({"index": index, "similar_to": [f"{f'N{item.number}' if waiting and not item.table else item.ref}"
+                                                               f"（{item.state}）{item.title[:30]}"
                                                                for item in verdict.near]}
                                | ({"hint": f"如果这条行动项说的就是 {todo.ref}，撤回新增，改用 {link}"} if link else {}))
             continue
@@ -753,7 +764,18 @@ def propose_ledger_changes(args, ctx):
             accepted.append((index, clean))
         except (ValueError, workspace.WorkspaceError) as exc:
             rejected.append({"index": index, "reason": str(exc)})
-    screened, similar = _screen_adds(project, accepted, rejected)
+    is_new = frozenset(index for index, _ in accepted if quiet.enabled(project) and args["items"][index].get("is_new") is True)
+    screened, similar = _screen_adds(project, accepted, rejected, is_new)
+    allowed = (candidates.direct_changes(project) if ctx.chat_type == "p2p" and ctx.from_user() and not ctx.material
+               else frozenset())
+    if allowed and quiet.enabled(project):       # 直接写入的没有卡片可以拦：相近的先退回，确认是另一件再收
+        unsure = {row["index"]: row for row in similar if row["index"] not in is_new}
+        rejected += [{"index": index, "existing": "、".join(row["similar_to"]),
+                      "reason": f"和已有的很像：{'、'.join(row['similar_to'])}。是同一件的，用 update_todo / update_fact 补充，"
+                                "N 开头的用 answer_unconfirmed；确实是另一件，这一项带上 is_new: true 再提一次。"}
+                     for index, row in unsure.items()]
+        screened = [(index, clean) for index, clean in screened if index not in unsure]
+        similar = [row for row in similar if row["index"] not in unsure]
     accepted = [clean for _, clean in screened]
     room = 10 - len(ctx.proposals)
     ctx.proposals.extend(accepted[:room])
@@ -761,7 +783,15 @@ def propose_ledger_changes(args, ctx):
         ctx.proposal_project = project
     _trace(ctx, f"propose_ledger_changes → 待确认 {len(accepted[:room])} 项，退回 {len(rejected)} 项")
     result = {"accepted": len(accepted[:room]), "rejected": rejected}
-    if accepted[:room]:
+    direct = [ledger.target_of(clean["kind"]) in allowed for clean in accepted[:room]]
+    if direct and quiet.enabled(project):
+        asked = ("卡片会在你的答复之后发出，用户点了才会记。答复里说要记的话点一下卡片，不要说已经记了。")
+        result["note"] = ("你的答复发出时这些就写进去了。用一句话说明记下了什么、改了什么，并说点错可以在卡片上撤回。" if all(direct) else
+                          asked if not any(direct) else
+                          f"有 {sum(direct)} 项会直接写入，可以撤回；其余的要用户点一下，" + asked)
+    elif direct and all(direct):
+        result["note"] = "你的答复发出时这些就直接入库了，答复里说「已加入待办」，并提示可以在卡片上撤回。"
+    elif direct:
         result["note"] = ("待审建议卡会在你的答复之后发送，用户点「入库」前不会写入。答复里称它们为待审建议"
                           "（例如「新增待办的建议」），提示用户在卡片上确认，不要说已新增待办。")
     if similar:
@@ -771,6 +801,74 @@ def propose_ledger_changes(args, ctx):
     if any("todo" not in item and "existing" not in item for item in rejected):
         result["next"] = "按 reason 修正需要修改的条目后，可再次调用。"
     return result
+
+
+def _speaking(ctx: Ctx) -> bool:
+    """本人在私聊里亲口说的这一轮，而且负责的项目里有打开无感支持的。"""
+    return ctx.depth == 0 and ctx.chat_type == "p2p" and ctx.from_user() and bool(_unconfirmed_projects(ctx, ctx.user))
+
+
+@tool("answer_unconfirmed",
+      "用户对某件还没确认的事表了态时，用它记下用户的决定：yes 是照它说的记下来、改过去或关掉，no 是不用、还没完。"
+      "编号是 N 开头的，见系统提示里最近一条消息的清单，或 query_unconfirmed 的 id。只交用户这次明确说到的，"
+      "没说到的、你自己的判断都不要交。用户同时说了别的时间或负责人时，先交 yes，再用 propose_ledger_changes 改。",
+      {"items": {"type": "array", "maxItems": 10, "items": {"type": "object"},
+                 "description": '每项 {"id": "N12", "decision": "yes" 或 "no"}'}},
+      required=("items",), mode="ask", parallel=False, offer=_speaking, limit=4000)
+def answer_unconfirmed(args, ctx):
+    if ctx.material:
+        raise ToolError("no_permission", "这一轮读过文件或会议，不能代用户做决定。",
+                        "把你的看法告诉用户，请用户看完说一句要不要记，下一轮再交。")
+    user, done, refused = _current_user(ctx), [], []
+    allowed = _unconfirmed_projects(ctx, user)
+    for item in args["items"]:
+        number = str((item if isinstance(item, dict) else {}).get("id") or "").strip().lstrip("#").upper().removeprefix("N")
+        decision = str((item if isinstance(item, dict) else {}).get("decision") or "").strip().lower()
+        row = db.get_candidate(int(number)) if number.isdecimal() and len(number) <= 18 else None
+        if not row or row["project"] not in allowed or row["batch"]:
+            refused.append({"id": f"N{number}", "reason": "没有这件还没确认的事，用 query_unconfirmed 查编号。"})
+            continue
+        if decision not in ("yes", "no"):
+            refused.append({"id": f"N{number}", "reason": "decision 只能是 yes 或 no。"})
+            continue
+        result = candidates.review(row["id"], ctx.user["open_id"], approve=decision == "yes")
+        title = str(row["payload"].get("title") or row["payload"].get("entity_title") or "")[:60]
+        if not result["ok"]:
+            refused.append({"id": f"N{number}", "title": title, "reason": quiet.soften(result["message"])})
+            continue
+        ctx.settled.append(row["id"])
+        done.append({"id": f"N{number}", "title": title, "result": {
+            "approved": "已经关掉" if candidates.closing(row["payload"]) else "记下了", "ignored": "没有动"}.get(
+                result["status"], "之前已经处理过")})
+    _trace(ctx, f"answer_unconfirmed → 处理 {len(done)} 件，退回 {len(refused)} 件")
+    return {"done": done, "refused": refused, "note": "答复里用一句话说明结果，不写 N 编号；系统会另发可以撤回的卡片。"}
+
+
+@tool("file_meeting",
+      "用户说某场会议是哪个项目的、归错了要改，或说不用管这场会时，用它改会议的归属。会议编号见系统提示或 find_meetings。",
+      {"meeting": {"type": "string", "description": "会议编号，如 M12"},
+       "project": {"type": "string", "description": "项目名；用户说是私人的会填「私人」，说不用管填「忽略」"}},
+      required=("meeting", "project"), mode="ask", parallel=False, offer=_speaking, limit=2000)
+def file_meeting(args, ctx):
+    user, target = _current_user(ctx), args["project"].strip()
+    number = args["meeting"].strip().upper().removeprefix("M")
+    item = meetings.card(int(number), visible_to=user) if number.isdecimal() and len(number) <= 18 else None
+    if not item:
+        raise ToolError("not_found", f"找不到会议 {args['meeting']}。", "用 find_meetings 查会议编号。")
+    if target == "忽略" and not routing.is_pending(item):
+        raise ToolError("invalid_argument", "这场会已经归到项目了，不能忽略。", "问用户要改到哪个项目。")
+    if routing.is_pending(item) and target != meetings.PERSONAL_TARGET:
+        toast = routing.handle_assign({"kind": "meeting", "id": item["id"], "target": target}, ctx.user["open_id"])["toast"]
+        if toast["type"] == "error":
+            raise ToolError("invalid_argument", quiet.soften(toast["content"]))
+    else:
+        try:
+            meetings.move(user, item["id"], target, how="对话")
+        except meetings.MoveError as exc:
+            raise ToolError("invalid_argument", str(exc)) from None
+    _trace(ctx, f"file_meeting(M{number} → {target})")
+    return {"meeting": item.get("title") or "未命名会议", "project": target,
+            "note": "不用管了" if target == "忽略" else f"已经归到「{target}」，之后从这场会里读到的事都算这个项目的。"}
 
 
 @tool("schedule_task",
@@ -878,7 +976,7 @@ def load_skill(args, ctx):
        "paths": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "已知的相关文件路径"},
        "project": _PROJECT},
       required=("task",), offer=_main_files, limit=8000, cost="high",
-      avoid="两三份短文件，直接用 read_document 更快。")
+      avoid="两三份短文件，直接用 read_document 更快。", material=True)
 async def delegate(args, ctx):
     user = _current_user(ctx)
     project = resolve_project(ctx, args.get("project"), files=True, user=user)

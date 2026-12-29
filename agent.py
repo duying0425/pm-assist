@@ -140,6 +140,8 @@ class Ctx:
     cache: dict = field(default_factory=dict)
     scope_project: str | None = None        # in: task project a command started the job for; after init: identity project
     answered: list = field(default_factory=list)   # 本轮用 answer_question 记下的启动问题 [{"q": 编号}]
+    settled: list = field(default_factory=list)    # 本轮用 answer_unconfirmed 处理的、还没确认的事（candidates 编号）
+    material: bool = False                         # 本轮读过文件、会议的内容：之后提的改动不算本人亲口说的
     question_id: int | None = None          # 本轮用户消息在会话里的编号；个人记忆的来源
     user_text: str = ""                     # 本轮用户消息（定时任务以〔定时任务〕开头）
     continued: bool = False                 # 续跑（“继续查”）
@@ -177,6 +179,7 @@ class Tool:
     offer: Callable[[Ctx], bool] = lambda ctx: True
     limit: int = 20000                   # chars of the serialized result handed to the model
     parallel: bool = True
+    material: bool = False               # 返回别人写的文件、会议内容（Ctx.material）
     cost: str = "low"                    # high：耗时或扫很多文件；系统提示会单独列出，提醒先想清楚再用
     avoid: str = ""                      # 不该用时（写进工具说明，也列在系统提示里）
 
@@ -191,10 +194,10 @@ REGISTRY: dict[str, Tool] = {}
 
 
 def tool(name, description, params=None, *, required=(), mode="read", offer=None, limit=20000, parallel=True,
-         cost="low", avoid=""):
+         cost="low", avoid="", material=False):
     def register(handler):
         REGISTRY[name] = Tool(name, description, params or {}, handler, tuple(required), mode,
-                              offer or (lambda ctx: True), limit, parallel, cost, avoid)
+                              offer or (lambda ctx: True), limit, parallel, material, cost, avoid)
         return handler
     return register
 
@@ -306,7 +309,7 @@ _PROGRESS = {
     "list_directory": "浏览目录", "find_files": "查找文件", "read_document": "读取", "search_text": "检索正文",
     "query_todos": "查询待办", "query_facts": "查询台账", "query_unconfirmed": "查询新读到的事", "delegate": "子任务阅读", "load_skill": "加载方法",
     "find_meetings": "查找会议", "read_meeting": "读取会议", "query_people": "查询人员",
-    "propose_ledger_changes": "整理入库建议", "preview_edit": "生成修改预览",
+    "propose_ledger_changes": "整理入库建议", "answer_unconfirmed": "记下你的决定", "file_meeting": "给会议归项目", "preview_edit": "生成修改预览",
     "write_file": "准备写文件", "edit_file": "准备改文件", "delete_file": "准备移走文件", "list_file_changes": "查询文件改动",
     "workspace_status": "检查工作区",
     "start_background_task": "提交后台任务", "update_plan": "更新计划", "ask_user": "准备澄清问题",
@@ -328,6 +331,7 @@ async def _execute(call: Call, ctx: Ctx) -> dict:
         else:
             # File walks and SQLite queries must not block the event loop that serves Feishu callbacks.
             outcome = await asyncio.to_thread(handler, call.args, ctx)
+        ctx.material = ctx.material or call.tool.material
         call.result = outcome if isinstance(outcome, (dict, str)) else {"ok": True, "value": outcome}
         if isinstance(call.result, dict):
             call.result = {"ok": True, **call.result}
@@ -644,9 +648,20 @@ LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 - 更新已有记录前先用 query_todos / query_facts 确认 ID；ID 必须来自工具结果。"""
 
 
+# 无感支持的项目（quiet.py）：本人亲口说的直接记；从资料里整理的先问一句
+_ASK_RULE = ("- 写待办和事项只能通过 propose_ledger_changes，提了以后系统发卡片问用户要不要记；没记下之前不要说「已记录」「已保存」。")
+_SAID_RULE = ("- 写待办和事项只能通过 propose_ledger_changes。用户本人在这里亲口说的（要记的事、谁负责、什么时候、做完了），提了就直接写入，"
+              "不用再问要不要记：答复里用一句话说记下了什么、改了什么，卡片上可以撤回。用户说某件事做完了，把那条待办的 status 改成 done。\n"
+              "- 本轮读过文件或会议以后、从里面整理出来的，以及人员和组织、定时任务，会先发卡片问用户，答复里说「要记的话点一下卡片」，"
+              "不要说已经记了。返回里的 note 会说明是哪一种。")
+
+
 def write_rule(ctx: Ctx) -> str:
     """写入规则按项目设置说：允许直接入库的改动，答复里不能再说"待审"。"""
     import candidates
+    import quiet
+    if ctx.chat_type == "p2p" and quiet.enabled(ctx.project):
+        return _SAID_RULE if ctx.from_user() else _ASK_RULE
     direct = candidates.direct_changes(ctx.project or "") if ctx.chat_type == "p2p" and ctx.from_user() else ()
     if ("todo", "add") not in direct:
         return _WRITE_RULE
@@ -875,6 +890,8 @@ class Reply:
     answered: list = field(default_factory=list)
     memory_notes: list = field(default_factory=list)
     from_user: bool = False   # 本人在主对话里亲口说的（不是定时任务、续跑或子任务）
+    material: bool = False    # 本轮读过文件、会议的内容
+    settled: list = field(default_factory=list)   # 本轮处理的还没确认的事（candidates 编号）
 
 
 _MEETING_REF = r"(?<![A-Za-z0-9_])M\d+(?![A-Za-z0-9_])"
@@ -1085,7 +1102,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         except Exception:
             log.exception("agent continuation save failed turn=%s", ctx.turn_id)
     return Reply(text, used_files, tag, trace_text(ctx), ctx.proposals, ctx.proposal_project, ctx.clarify,
-                 ctx.turn_id, card, ctx.answered, ctx.memory_notes, ctx.from_user())
+                 ctx.turn_id, card, ctx.answered, ctx.memory_notes, ctx.from_user(), ctx.material, ctx.settled)
 
 
 async def run_task(*, user: dict, project: str, task: str, create, model: str, max_tokens: int,

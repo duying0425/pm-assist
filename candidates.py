@@ -22,7 +22,7 @@ import logging
 import re
 import uuid
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from typing import Callable
@@ -62,15 +62,20 @@ DIRECT = settings.define(
              ("new_todo", "PM 私聊里亲口要加的新待办直接入库，卡片上可撤回")),
     per_project=True,
     description="只对项目 PM 本人在私聊里明确说的改动生效；会议、资料等后台来源和其他类型的改动仍要在卡片上点「入库」。"
-                "可在项目页按项目设置。")
+                "可在项目页按项目设置。打开了无感支持的项目不看这一项：本人亲口说的都直接记下。")
 # 每个选项允许直接入库的改动：(目标类型, 操作)
 _DIRECT_CHANGES = {"off": frozenset(), "new_todo": frozenset({("todo", "add")})}
+# 无感支持的项目：本人亲口说的都直接记，能撤回。人员和组织归管理员定，定时任务仍要点一下确认
+_SAID_CHANGES = frozenset({(kind, op) for kind in ("todo", "fact") for op in ("add", "update", "merge", "supersede", "link")}
+                          | {("profile", "set"), ("project_person", "link")})
 
 
 def direct_changes(project: str) -> frozenset:
     """这个项目里哪些改动在对话中可以不经卡片直接入库。"""
     if not project or access.is_unbound(project):
         return frozenset()
+    if quiet.enabled(project):
+        return _SAID_CHANGES
     return _DIRECT_CHANGES.get(DIRECT.get(project=project), frozenset())
 
 
@@ -99,7 +104,8 @@ def _ttl() -> timedelta:
 
 
 def _stale(candidate: dict, now: datetime | None = None) -> bool:
-    return candidate["status"] == "pending" and (now or _now()) - _parse(candidate["created_at"]) > _ttl()
+    seen = candidate["payload"].get("seen_at") or candidate["created_at"]      # 又被提到过的从那时重新算（reconcile.note_again）
+    return candidate["status"] == "pending" and (now or _now()) - _parse(seen) > _ttl()
 
 
 # ── 入队 ─────────────────────────────────────────────────────
@@ -180,6 +186,7 @@ class Submitted:
     view: dict | None
     stored: int = 0    # 直接入库的条数
     pending: int = 0   # 还等人点「入库」的条数
+    ids: list[int] = field(default_factory=list)
 
 
 def submit(chat_id: str, project: str, requested_by: str, proposals: list[dict], *, origin: str = CHAT) -> dict | None:
@@ -216,7 +223,7 @@ def submit_turn(chat_id: str, project: str, requested_by: str, proposals: list[d
                 review(candidate["id"], requested_by, approve=True)
     rows = db.get_candidates(ids)
     return Submitted(view(rows), stored=sum(c["status"] == "approved" for c in rows),
-                     pending=sum(c["status"] == "pending" for c in rows))
+                     pending=sum(c["status"] == "pending" for c in rows), ids=ids)
 
 
 def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = False,
@@ -365,7 +372,7 @@ def decide(project: str, origin: str, item: dict, actor: str) -> dict:
     it under their name, so it is checked, recorded and undoable like any other. Returns what `review` returns."""
     with db.transaction(write=True) as conn:
         candidate_id, existing = _insert(conn, project, origin, item, requested_by=actor, batch=uuid.uuid4().hex[:12])
-    return review(candidate_id or existing["id"], actor, approve=True)
+    return {**review(candidate_id or existing["id"], actor, approve=True), "candidate_id": candidate_id or existing["id"]}
 
 
 def undo(candidate_id: int, actor: str) -> dict:
@@ -411,8 +418,15 @@ def withdraw_from(origin: str, origin_ref: str, *, keep_project: str = "", conn=
 
 def handle_card(value: dict, actor: str) -> dict:
     """Feishu callback for the review card. The card carries candidate ids only; state comes from the DB."""
-    action = value.get("action", "")
     ids = [int(i) for i in value.get("ids") or [] if str(i).isdecimal()][:PAGE]
+    result = _handle_card(value, actor, ids)
+    if _plain(db.get_candidates(ids or [int(value.get("id", 0))])):
+        result["toast"]["content"] = quiet.soften(result["toast"]["content"])
+    return result
+
+
+def _handle_card(value: dict, actor: str, ids: list[int]) -> dict:
+    action = value.get("action", "")
     if action == "candidate_undo":
         result = undo(int(value.get("id", 0)), actor)
         toast = {"type": "success" if result["ok"] else "error", "content": result["message"][:60]}
@@ -621,7 +635,7 @@ def command(user: dict, text: str) -> dict | str:
                       if c.get("target_id") and not c["payload"].get("done_label") else "")
             lines.append(f"- {c['project']} {title[:30]}：{_done_text(c)}{target}")
         return "\n".join(lines)
-    return inbox_card(user) or "没有待审建议。"
+    return inbox_card(user) or ("现在没有等你确认的事。" if all(map(quiet.enabled, projects)) else "没有待审建议。")
 
 
 # ── 待审建议卡（视图）──────────────────────────────────────────
@@ -632,11 +646,19 @@ def _undoable(candidate: dict) -> bool:
             and bool(candidate.get("reviewer")) and candidate.get("reviewer") == candidate.get("requested_by"))
 
 
+def _plain(items: list[dict]) -> bool:
+    """这些改动都属于无感支持的项目：卡片用平常的说法，不出现内部用词和编号。"""
+    return bool(items) and all(quiet.enabled(c.get("project")) for c in items)
+
+
 def view(items: list[dict], *, remaining: int | None = None) -> dict:
     """待审建议卡（温故知新统一审核卡），所有来源共用，渠道无关（views.py）。按钮只带内部编号，状态每次从库里读出后重画。
 
     remaining 不是 None 的是收件箱式的卡（私聊推送、/inbox、吸收后发给点开始的人）：按钮带上 inbox，
     点完后重画时重新数收件箱里还有多少，「下一批」一直在；对话里的卡不带，群里也不显示收件箱数量。"""
+    if _plain(items):
+        import briefing   # briefing 引用本模块
+        return briefing.changes_card(items, remaining=remaining)
     base = {"ids": [c["id"] for c in items], **({"inbox": 1} if remaining is not None else {})}
     mixed = len({c.get("project") or "" for c in items}) > 1
     groups: dict[str, list[dict]] = {key: [] for key, _ in wording.SUGGESTION_SECTIONS}

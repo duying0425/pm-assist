@@ -722,10 +722,20 @@ class UndoTests(AdoptionCase):
         self.assertTrue(candidates.undo(number, "pm")["ok"])
         self.assertFalse(db.list_project_people("719"))
 
-    def test_notes_and_strangers_are_refused(self):
+    def test_a_note_takes_back_only_its_own_line(self):
+        todo = db.add_todo("有进展的", "原来的说明", project="719")
+        first = self.decide({"kind": "update_todo", "id": todo, "field": "note", "value": "到货了"})
+        self.decide({"kind": "update_todo", "id": todo, "field": "note", "value": "到货了一半"})
+        self.assertTrue(candidates.undo(first, "pm")["ok"])
+        body = db.get_todo(todo)["body"]
+        self.assertTrue(body.startswith("原来的说明\n["))
+        self.assertTrue(body.endswith("进展] 到货了一半"))
+        gone = self.decide({"kind": "update_todo", "id": todo, "field": "note", "value": "又到了"})
+        db.update_todo(todo, body="重写过")
+        self.assertIn("又改过", candidates.undo(gone, "pm")["message"])
+
+    def test_strangers_are_refused(self):
         todo = db.add_todo("有进展的", project="719")
-        number = self.decide({"kind": "update_todo", "id": todo, "field": "note", "value": "到货了"})
-        self.assertIn("不能自动撤回", candidates.undo(number, "pm")["message"])
         number = self.decide({"kind": "update_todo", "id": todo, "field": "status", "value": "done"})
         self.assertIn("无权限", candidates.undo(number, "other-pm")["message"])
         self.assertEqual("done", db.get_todo(todo)["status"])
