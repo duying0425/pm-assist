@@ -25,7 +25,7 @@
 - 镜像：`pm-assist:<版本>-<提交>`，每版 `FROM` 上一版镜像，只复制变化的文件；离线构建（`--network=none`），新增 Python 依赖用固定哈希的 wheel 放进发布目录
 - 公网：`https://pm.tmhcorps.cn` → Cloudflare → NAS 反向代理 → `127.0.0.1:18080` gateway
 - 飞书 Webhook：`https://pm.tmhcorps.cn/webhook/feishu`；统一收件：`https://pm.tmhcorps.cn/api/ingest`
-- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），更早的模板仍断言单独的 719 挂载，不要再用。`releases/admin-scope-93ed8ce/ship.py` 起切换后等网关就绪最长 240 秒（原 55 秒，NAS 磁盘慢时冷启动要 1–2 分钟，见「已知坑」），`releases/schema-check-65ec44c/ship.py` 起迁移演练另比对表结构（`db.check_schema`，见「已知坑」），`releases/coldstart-ux-8465979/ship.py` 两者都有，并逐个比对镜像和发布包里的文件、在库副本上演练已打开「接入」的项目的接入卡；`releases/mcp-keys-f51a939/ship.py` 在此之上按 `manifest.json` 核对全部运行文件、离线装固定哈希的 wheel、演练数据迁移和回滚（`migrate.py down` 后旧镜像启动），切换失败自动撤回迁移再切回，另有 `python3 ship.py rollback`。带数据迁移的版本以 `releases/chat-projects-06696a6/ship.py` 为模板（在 mcp-keys 的基础上把库副本演练放在全量测试之前，`python3 ship.py dry` 只重跑演练；同目录 `chain.sh` 在 NAS 上等检查通过后按 Hub、业务、chatlog-mcp 的顺序一步步切换，前一步失败就停，不依赖操作人的电脑在线）；不带迁移的以 `releases/quiet-reads-all-242412b/ship.py` 为模板（核对 manifest、在库副本上演练、旧镜像回退演练，只换镜像；`compare` 用 `probe.py` 在新旧镜像上逐项比对没打开无感支持的项目；库副本演练假定三张跟踪表都是空的、只有 719 打开了无感支持，还写死了 2026-12-30 这一天，下次发版都要改；按项目改设置写成单独的脚本（如 `read_all.py`，带 `undo`），先在库副本上演练，切换后再执行同一份；切换后要求挂载与之前完全一致；并断言只有 719 有 `/workspace-write` 可写挂载，给别的项目加时要相应改）；要改 `.env` 的参考 `releases/auth-simplify-7c18013/ship.py`（按备份撤回），同目录的 `hubstep.py` 是 Hub、chatlogger、chatlog-mcp 的发布步骤，各带备份和失败回退
+- 项目资料：每个 PM 开放一次自己的资料总目录，项目在 Web 后台选择其下子目录绑定。可绑定根目录清单在 `workspaces/roots.json`（只读挂载为 `/etc/pm-assist-workspaces`，2026-12-08 前在 `releases/file-read-b436e66/config`，留作回退）。当前开放 `/volume2/homes/duyingfang/work`，只读挂载到同路径（719、本田等都在其下）。新 PM 加入时，在 `roots.json` 和 compose 的 business volumes 各加一行其 work 目录（如 `/volume2/homes/tonghp/work`），再重建 business。发版用的 `ship.py` 自 `releases/wording-31b479c/ship.py` 起已按 work 根目录检查挂载（从 `roots.json` 读出各根目录，要求只读挂载到同路径，测试沙箱带同样的只读挂载），更早的模板仍断言单独的 719 挂载，不要再用。`releases/admin-scope-93ed8ce/ship.py` 起切换后等网关就绪最长 240 秒（原 55 秒，NAS 磁盘慢时冷启动要 1–2 分钟，见「已知坑」），`releases/schema-check-65ec44c/ship.py` 起迁移演练另比对表结构（`db.check_schema`，见「已知坑」），`releases/coldstart-ux-8465979/ship.py` 两者都有，并逐个比对镜像和发布包里的文件、在库副本上演练已打开「接入」的项目的接入卡；`releases/mcp-keys-f51a939/ship.py` 在此之上按 `manifest.json` 核对全部运行文件、离线装固定哈希的 wheel、演练数据迁移和回滚（`migrate.py down` 后旧镜像启动），切换失败自动撤回迁移再切回，另有 `python3 ship.py rollback`。带数据迁移的版本以 `releases/chat-projects-06696a6/ship.py` 为模板（在 mcp-keys 的基础上把库副本演练放在全量测试之前，`python3 ship.py dry` 只重跑演练；同目录 `chain.sh` 在 NAS 上等检查通过后按 Hub、业务、chatlog-mcp 的顺序一步步切换，前一步失败就停，不依赖操作人的电脑在线）；不带迁移的以 `releases/read-office-810f6f7/ship.py` 为模板（带一个固定哈希的 wheel；`python3 ship.py verify` 只重跑演练和测试，不重新构建）（核对 manifest、在库副本上演练、旧镜像回退演练，只换镜像；`compare` 用 `probe.py` 在新旧镜像上逐项比对没打开无感支持的项目；库副本演练假定三张跟踪表都是空的、只有 719 打开了无感支持，还写死了 2026-12-30 这一天，下次发版都要改；按项目改设置写成单独的脚本（如 `read_all.py`，带 `undo`），先在库副本上演练，切换后再执行同一份；切换后要求挂载与之前完全一致；并断言只有 719 有 `/workspace-write` 可写挂载，给别的项目加时要相应改）；要改 `.env` 的参考 `releases/auth-simplify-7c18013/ship.py`（按备份撤回），同目录的 `hubstep.py` 是 Hub、chatlogger、chatlog-mcp 的发布步骤，各带备份和失败回退
 
 ## AI 调用规范
 **必须用 OpenRouter 兼容接口，不得使用 anthropic 包。**
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.36.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.37.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -137,7 +137,7 @@ pm-assist/
 ├── office.py        # Word、Excel、PowerPoint、PDF 里的文字（v1.37.0）：资料吸收和对话读文件共用，经 `workspace.extract_text`
 ├── activity.py      # 后台运行记录（v1.35.0）：把读资料、每周整理、发出的消息、自动记上的、自动归的会议拼成时间表，和看效果的几个数（后台「日志」页，只给管理员）；对话工具 recent_changes 用同一批记录
 ├── tracking.py      # 事情跟到底（v1.33.0）：无感支持的项目白天每 10 分钟看一遍文件名和时间、微信里发出的文件，对上没做完的事就提「可以关了」；决定白天何时读资料。聊天导出的格式认法在 `sources.CHAT_HEAD`，内容由资料吸收按消息日期读（v1.36.0）
-├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
+├── sources.py       # 温故知新资料登记：读取器注册表（md/txt，无感支持的项目另有 Word、Excel、PowerPoint、PDF）、按章节指纹、每日扫描、/absorb（不调模型）
 ├── project_profile.py # 冷启动：项目档案栏目注册表（project_profile.define）、校验写入、按消费方和可见性生成注入文本、/profile
 ├── stakeholders.py  # 冷启动：项目干系人（project_people），角色清单可配置，影响力只给 PM 视角
 ├── projects.py      # 新建项目唯一入口 projects.create（四个入口共用）和 on_created 钩子；加入、退出项目 join / leave
@@ -611,7 +611,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /inbox all         另列最近 7 天已处理的
 
 # 资料吸收（私聊，温故知新 2a：只登记和统计，不调模型）
-/absorb                          本人项目待吸收的资料（新增或改过的 md/txt）、30 天前的历史资料、最近 7 天改动量
+/absorb                          本人项目待吸收的资料（新增或改过的）、30 天前的历史资料、最近 7 天改动量
 /absorb scan [项目]               立即扫描（默认当前项目；每天 06:30 自动扫描）
 /absorb skip|unskip 项目 [模式]   不吸收清单（只写项目名时查看）；管理员或该项目的 PM
 /absorb owner 项目 姓名|-         管理员设置资料作者（- 恢复默认）
@@ -864,7 +864,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态
-- **线上版本：v1.36.0，镜像 `pm-assist:1.36.0-242412b`（2026-12-30 00:28 切换，发布目录 `releases/quiet-reads-all-242412b`，上一版 `1.35.0-c7223f4`）**；以飞书 `/version` 为准。无感支持的项目（目前只有 719）放进工作区的资料都读，微信聊天和通话转写也算，1.35.1 一起上线（见 CHANGELOG），只换业务镜像，无迁移、无新依赖，`.env` 和挂载不变；719 不吸收清单里的 `_微信聊天`、`*微信*` 已按用户 2026-12-29 的话去掉，敏感排除（两个受控资料库）保留。备份 `backups/20261229T162738Z-pre-quiet-reads-all-j0yg_0fq`；回退先把两条跳过加回去（发布目录里 `docker exec -i pm-assist-business-1 python - undo < read_all.py`），再执行 `python3 ship.py rollback`。第一次自动读（2026-12-30 6:30）待验证。
+- **线上版本：v1.37.0，镜像 `pm-assist:1.37.0-810f6f7`（2026-12-30 02:52 切换，发布目录 `releases/read-office-810f6f7`，上一版 `1.36.0-242412b`）**；以飞书 `/version` 为准。读 Word、Excel、PowerPoint、PDF 的正文（见 CHANGELOG）：对话里所有项目都能读，后台自动读只有打开无感支持的项目（目前只有 719）。只换业务镜像，新依赖只有 pypdf 7.4.2，无迁移，`.env`、挂载和设置不变；备份 `backups/20261229T185104Z-pre-read-office-me0o_e89`，回退在发布目录执行 `python3 ship.py rollback`，退回本身没有影响，但退回后再升上来会把原有的 PDF 当成新资料整份读一遍（副本上演练：38 份、约 47 万字，另有 4 份打开后读不了），所以再升上来之前要先处理好这件事，不要直接切。
+- 上一版 `1.36.0-242412b`（2026-12-30 00:28 切换，发布目录 `releases/quiet-reads-all-242412b`，上一版 `1.35.0-c7223f4`）：无感支持的项目（目前只有 719）放进工作区的资料都读，微信聊天和通话转写也算，1.35.1 一起上线（见 CHANGELOG），只换业务镜像，无迁移、无新依赖，`.env` 和挂载不变；719 不吸收清单里的 `_微信聊天`、`*微信*` 已按用户 2026-12-29 的话去掉，敏感排除（两个受控资料库）保留。备份 `backups/20261229T162738Z-pre-quiet-reads-all-j0yg_0fq`；回退先把两条跳过加回去（发布目录里 `docker exec -i pm-assist-business-1 python - undo < read_all.py`），再执行 `python3 ship.py rollback`。第一次自动读（2026-12-30 6:30）待验证。
 - 上一版 `1.35.0-c7223f4`（2026-12-30 00:00 切换，发布目录 `releases/quiet-finish-c7223f4`，上一版 `1.33.0-b4ae343`）：无感支持第 3、4 步，1.33.1、1.34.0 一起上线（见 CHANGELOG），只换业务镜像，无迁移、无新依赖，`.env`、挂载和设置不变；备份 `backups/20261229T155853Z-pre-quiet-finish-ihw5zgxd`，回退在发布目录执行 `python3 ship.py rollback`。会议按参会人自动归项目暂时几乎不起作用（回放 39 场归了 0 场，规则要两个不同的人）。飞书里真人对话和点按钮待验证。
 - 上一版 `1.33.0-b4ae343`（2026-12-29 23:08 切换，发布目录 `releases/quiet-tracking-b4ae343`，上一版 `1.32.0-e6dcc98`）：无感支持第 2 步（见 CHANGELOG），只换业务镜像，无迁移（`init_db` 补 `workspace_files`、`clues`、`track_state` 三张表）、无新依赖，`.env` 和挂载不变；备份 `backups/20261229T150742Z-pre-quiet-tracking-zet59bx9`，回退在发布目录执行 `python3 ship.py rollback`。上线后 719 按用户在决定卡上的选择改成自动读资料（`absorb_mode=auto`，每天最多 20 次、200 万字，其中 5 次留给看文件名判断），当时路径里带「微信」的一律跳过，1.36.0 起改为都读；其他项目仍是 confirm。第一次自动读（2026-12-30 6:30）、第一次当场问和飞书里点按钮待验证。
 - 上一版 `1.32.0-e6dcc98`（2026-12-29 22:36 切换，发布目录 `releases/quiet-support-e6dcc98`，上一版 `1.31.0-347bd01`）：无感支持第 1 步（见 CHANGELOG），只换业务镜像，无迁移（`init_db` 补一张表 `briefings`）、无新依赖，`.env` 和挂载不变；备份 `backups/20261229T143502Z-pre-quiet-support-hm87yaom`，回退在发布目录执行 `python3 ship.py rollback`。只有 719 打开了 `quiet_support`，并把每日读取上限设为 20 次、200 万字，`_微信聊天` 目录不吸收；`absorb_mode` 仍是 confirm，改自动要先问用户。第一条定时消息（2026-12-30 9 点）和飞书里点按钮待验证。
