@@ -129,7 +129,7 @@ def calls_left(project: str, now: datetime) -> int:
 def readable(project: str) -> list[dict]:
     """登记过、现在能读的资料。"""
     return [item for item in db.list_source_items(project)
-            if item["status"] == "active" and sources.reader_for(item["ref"]) and item["segments"]]
+            if item["status"] == "active" and sources.readable(project, item["ref"]) and item["segments"]]
 
 
 def start(project: str, actor: str = "", *, now: datetime | None = None) -> dict:

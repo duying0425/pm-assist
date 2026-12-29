@@ -10,3 +10,5 @@ PyJWT[crypto]>=2.8
 mcp>=2.3,<3
 # 网页登录表单（web_auth.py 的 Form）
 python-multipart>=0.0.9
+# PDF 里的文字（office.py）；没装时只是不读 PDF
+pypdf>=5,<8

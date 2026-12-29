@@ -28,6 +28,7 @@ import time
 
 import access
 import db
+import office
 import settings
 
 
@@ -618,7 +619,7 @@ def _text_encoding(sample):
             except UnicodeError:
                 continue
     raise WorkspaceError("文件可访问，当前无法提取这种格式的文本正文。", code="unsupported_format",
-                         hint="目前只能读取文本类文件（md、txt、csv 等），PDF、Word 和音频尚不支持。")
+                         hint="能读 md、txt、csv 等文本文件，以及 docx、xlsx、pptx、pdf；旧版 doc、xls、ppt 和音频读不了。")
 
 
 @contextmanager
@@ -700,22 +701,36 @@ def has_control(text):
     return bool(_CONTROL.search(text))
 
 
+def extract_text(relative, data):
+    """一份文件的文字：文本文件解码，Word、Excel、PowerPoint、PDF 取出文字（office.py）。"""
+    if not office.supported(relative):
+        return _decode(data)
+    try:
+        return office.extract(relative, data)
+    except office.OfficeError as exc:
+        raise WorkspaceError(str(exc), code="unsupported_format") from exc
+
+
 def check_text_kind(relative):
+    """能当文本改写的文件；Word 这类只能读（extract_text），不能改。"""
     kind = _kind(relative)
     if kind not in TEXT_KINDS and kind != "other":
         raise WorkspaceError(f"{relative} 是 {kind} 文件，当前无法提取这种格式的文本正文。", code="unsupported_format",
-                             hint="目前只能读取文本类文件（md、txt、csv 等）；可找同名的 Markdown 纪要或逐字稿。")
+                             hint="能改的只有 md、txt、csv 等文本文件；docx、xlsx、pptx、pdf 只能读，旧版 doc、xls、ppt 和音频读不了。")
 
 
 def read_text(scope, relative, offset=0, size=MODEL_CHARS):
     relative = check_relative(scope, relative)
-    check_text_kind(relative)
+    if not office.supported(relative):
+        check_text_kind(relative)
     with open_checked(scope.root, relative) as (fd, info):
         try:
             data = _read_all(fd, TEXT_BYTES)
         except OSError as exc:
             raise WorkspaceError("读取文件失败。", code="unavailable") from exc
-    text = _decode(data)
+    text = extract_text(relative, data)
+    if not text and office.supported(relative):
+        raise WorkspaceError("这份文件里没有能取出的文字，多半是扫描件或只有图片。", code="unsupported_format")
     if offset < 0 or (offset and offset >= len(text)):
         raise WorkspaceError(f"offset 超出正文范围（共 {len(text)} 字）。", code="invalid_argument",
                              hint="offset 使用上次返回的 next_offset。")

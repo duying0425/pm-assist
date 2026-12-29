@@ -78,6 +78,7 @@ pm-assist/
 ├── agent_tools.py      # Agent 工具：项目文件查找/读取/检索、台账查询、建议卡、定时任务等
 ├── agent_work.py       # 后台任务队列与推送、多文件对照复核、定时任务
 ├── workspace.py        # NAS 项目工作区配置、路径边界与敏感排除
+├── office.py           # 取出 Word、Excel、PowerPoint、PDF 里的文字
 ├── activity.py         # 后台运行记录：后台替项目做了什么、问得准不准（「日志」页，对话里问最近改了什么）
 ├── ai_client.py        # 模型入口、智能洗盘(Nightly Review)、状态汇报与风险分解逻辑
 ├── skills/             # Agent 按需加载的工作方法（Markdown）

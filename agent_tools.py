@@ -233,7 +233,7 @@ def find_files(args, ctx):
 
 
 @tool("read_document",
-      "读取项目内一份文本文件（md、txt、csv 等）的正文。每次最多返回约 48,000 字；next_offset 不为空时，"
+      "读取项目内一份文件的正文：md、txt、csv 等文本文件，以及 docx、xlsx、pptx、pdf 里的文字（没有图片）。每次最多返回约 48,000 字；next_offset 不为空时，"
       "用同一 path 和 offset=next_offset 读后续部分。路径用 find_files 或 list_directory 返回的项目相对路径。",
       {"path": {"type": "string"}, "offset": {"type": "integer", "description": "从第几个字符开始，默认 0"},
        "project": _PROJECT},
