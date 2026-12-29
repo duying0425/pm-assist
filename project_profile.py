@@ -249,7 +249,7 @@ define("deliverables", label="关键交付物", kind="lines", limit=8, draft=Tru
 define("scope_out", label="明确不做的", kind="lines", limit=8, draft=True, ask="有没有合同或对外承诺之外、明确不做的？")
 define("focus", label="PM 关注点", kind="lines", limit=5, ask="你最想让我盯住哪几类事？",
        description="写 3～5 条；资料吸收和早报排序以它为主要依据。", visible=("pm",))
-define("ignore", label="不用管的内容和目录", kind="lines", limit=8, ask="哪些资料或内容不用进台账？",
+define("ignore", label="不用管的内容和目录", kind="lines", limit=8, ask="哪些资料或内容不用管？",
        visible=("pm",), inject=("agent", "absorb", "routing"))
 define("glossary", label="术语与简称", kind="lines", limit=20, line_chars=80, check=_glossary, draft=True,
        ask="这个项目常用哪些代号、简称？", placeholder="每行一条：简称=全称")

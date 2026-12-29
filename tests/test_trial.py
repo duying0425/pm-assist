@@ -57,6 +57,14 @@ class TrialTests(TrialCase):
         self.assertIsNone(self.mark("甲"))
         self.assertIsNone(self.mark("other"))                      # 没走启动流程
 
+    def test_quiet_support_gets_no_summary_card(self):
+        self.review(approved=12, ignored=8)
+        settings.update("quiet_support", "1", "admin", project="719")
+        self.assertEqual([], self.cards(noon(20)))
+        self.assertEqual("on", self.mark()["state"])               # 没记成问过，关掉以后照常出小结
+        settings.update("quiet_support", "0", "admin", project="719")
+        self.assertEqual(1, len(self.cards(noon(20))))
+
     def test_ends_by_samples_not_by_calendar(self):
         self.review(approved=12, ignored=7)
         self.assertEqual([], self.cards(noon(20)))                 # 天数早够了，还差一条

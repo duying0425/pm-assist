@@ -34,6 +34,7 @@ import access
 import candidates
 import db
 import projects
+import quiet
 import settings
 import templates
 import workspace
@@ -517,13 +518,27 @@ def questions_for(kind: str, subject: str, limit: int, *, now: datetime | None =
     return sorted(chosen, key=lambda row: row["kind"] != "choice")
 
 
+def _which(project: str, ready: bool, now: datetime) -> tuple[str, ...]:
+    """现在问哪几类清单项的题：基本齐了只复核，必填的没答完先问必填，之后都可以问（空）。"""
+    return ("review",) if ready else ("review", "essential") if essential_open(project, now) else ()
+
+
+def worth_asking(project: str, limit: int, *, now: datetime | None = None) -> list[dict]:
+    """定时消息（briefing.py）里可以问的建档问题，最该问的在前，问过没答的也在里面。挂起、已结束的项目不问。"""
+    now = _now(now)
+    view = overview(project, now=now)
+    if limit <= 0 or held(project) or view["suspended_until"] or view["closed"]:
+        return []
+    return questions_for("project", project, limit, now=now, only=_which(project, view["ready"], now))
+
+
 def open_questions(user: dict) -> list[dict]:
-    """本人现在可答的问题：关于本人的，和本人负责、正在启动的项目的。缺口已补上的不算。只读。"""
+    """本人现在可答的问题：关于本人的，和本人负责、正在启动或用无感支持的项目的。缺口已补上的不算。只读。"""
     if not access.is_active_user(user):
         return []
     subjects = [("user", user["open_id"])] + [
         ("project", name) for name in access.projects_of(user)
-        if access.can_manage_project(user, name) and enrolled(name)]
+        if access.can_manage_project(user, name) and (enrolled(name) or quiet.enabled(name))]
     found = []
     for kind, subject in subjects:
         if rows := db.list_questions(kind, subject, statuses=OPEN):
@@ -773,7 +788,11 @@ def leads(project: str) -> list[str]:
 
 
 def _plan_project(project: str, now: datetime) -> list[Delivery]:
-    """启动卡、首张问答卡、每日问题、停滞卡。收件人是项目的 PM 和管理员，没有时发给建项目的管理员。"""
+    """启动卡、首张问答卡、每日问题、停滞卡。收件人是项目的 PM 和管理员，没有时发给建项目的管理员。
+
+    用无感支持的项目不发这些卡：建档问题由定时消息挑着问（worth_asking）。"""
+    if quiet.enabled(project):
+        return []
     marks = {row["step"]: row for row in db.list_onboarding_marks("project", project)}
     if "~enrolled" not in marks:   # 在后台手动打开的已有项目：从现在起算，不按以前的推进判停滞
         db.set_onboarding_mark("project", project, "~enrolled", at=_stamp(now))
@@ -797,7 +816,7 @@ def _plan_project(project: str, now: datetime) -> list[Delivery]:
     plan = []
     started = "~daily" in marks                     # 首张问答卡发过了
     asked_today = started and marks["~daily"]["note"] == _day(now).isoformat()
-    only = ("review",) if view["ready"] else ("review", "essential") if essential_open(project, now) else ()
+    only = _which(project, view["ready"], now)
     newcomers = [open_id for open_id in recipients if f"~start:{open_id}" not in marks]
     if newcomers and view["stage"] == _STAGES[0][0]:   # 后加入的 PM 只在还处于第一阶段时补发
         plan.append(Delivery("start", newcomers, start_card(view),
@@ -886,6 +905,8 @@ def _plan_user(open_id: str, now: datetime) -> list[Delivery]:
     if "~work_root" not in marks and is_open("work_root"):
         plan.append(Delivery("work_root", [admin["open_id"] for admin in access.admins()], work_root_card(user),
                              lambda: note("~work_root")))
+    if quiet.person(open_id):         # 首次使用提示和周小结不发，要紧的事在定时消息里说
+        return plan
     if "~nudge" not in marks and is_open("first_value") and _working(now) \
             and workdays_between(_day(activated), _day(now)) >= NUDGE_WORKDAYS:
         plan.append(Delivery("nudge", [open_id], nudge_card(user, rows["first_value"]), lambda: note("~nudge")))

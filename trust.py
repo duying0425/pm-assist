@@ -25,6 +25,7 @@ import access
 import bootstrap
 import db
 import onboarding
+import quiet
 import routing
 import settings
 import wording
@@ -212,7 +213,7 @@ def _trial_plan(project: str, now: datetime) -> list[onboarding.Delivery]:
     if mark["state"] != "on" or not trial_running(project):
         return []
     current = trial_state(project, now)
-    if not current.enough and not current.overdue:
+    if not current.enough and not current.overdue or quiet.enabled(project):    # 无感支持的项目不拿小结打扰，要看发命令
         return []
     return [onboarding.Delivery("trial", onboarding.leads(project), trial_card(current), lambda: db.set_onboarding_mark(
         "project", project, TRIAL_STEP, "asked", note=mark["note"], count=mark["count"], actor=mark["actor"],
@@ -411,14 +412,17 @@ def _advice(item: Capability, project: str, now: datetime) -> Advice | None:
 
 def _plan(project: str, now: datetime) -> list[onboarding.Delivery]:
     """project 为空时看全局的能力。"""
-    if project and onboarding.suspended(project, now=now):
+    if project and (quiet.enabled(project) or onboarding.suspended(project, now=now)):
         return []
     plans = []
     for item in _CAPABILITIES.values():
         if item.per_project != bool(project):
             continue
         if advice := _advice(item, project, now):
-            people = onboarding.leads(project) if project else [user["open_id"] for user in access.admins()]
+            people = onboarding.leads(project) if project else [
+                user["open_id"] for user in access.admins() if not quiet.person(user["open_id"])]
+            if not people:       # 只剩用无感支持的管理员：先不问，记成问过会漏掉这条建议
+                continue
             plans.append(onboarding.Delivery("trust", people, card(item, project, advice),
                                              lambda item=item, advice=advice: _mark(item, project, "asked", advice.value, now)))
     return plans

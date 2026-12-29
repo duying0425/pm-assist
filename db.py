@@ -342,6 +342,13 @@ def init_db(conn=None):
                 created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                 UNIQUE(open_id, day)
             );
+            CREATE TABLE IF NOT EXISTS briefings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, open_id TEXT NOT NULL, day TEXT NOT NULL,
+                slot TEXT NOT NULL, items TEXT NOT NULL DEFAULT '[]', more INTEGER NOT NULL DEFAULT 0,
+                changes TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                UNIQUE(open_id, day, slot)
+            );
             CREATE TABLE IF NOT EXISTS agent_continuations (
                 id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, chat_type TEXT NOT NULL,
                 open_id TEXT NOT NULL, project TEXT, messages TEXT NOT NULL, context TEXT NOT NULL,
@@ -2475,6 +2482,49 @@ def note_due_change(reminder_id: int, todo_id: int, change: dict | None) -> None
                          (path, _json.dumps(change), reminder_id))
 
 
+# ── 定时消息（briefing.py）──────────────────────────────────────
+
+def _briefing_row(row) -> dict | None:
+    return {**dict(row), "items": _json.loads(row["items"]), "changes": _json.loads(row["changes"])} if row else None
+
+
+def add_briefing(open_id: str, day: str, slot: str, items: list[dict], more: int, created_at: str) -> int | None:
+    """记下这个人这一天这个时段问了哪几件（没有要问的也记，items 为空）；已经有了返回 None。"""
+    with closing(get_conn()) as conn, conn:
+        added = conn.execute("INSERT OR IGNORE INTO briefings(open_id, day, slot, items, more, created_at)"
+                             " VALUES(?,?,?,?,?,?)",
+                             (open_id, day, slot, _json.dumps(items, ensure_ascii=False), more, created_at))
+        return added.lastrowid if added.rowcount else None
+
+
+def get_briefing(briefing_id: int) -> dict | None:
+    with closing(get_conn()) as conn:
+        return _briefing_row(conn.execute("SELECT * FROM briefings WHERE id=?", (briefing_id,)).fetchone())
+
+
+def list_briefings(open_id: str, since: str) -> list[dict]:
+    """这个人 since 那天（含）以后的定时消息，旧的在前。"""
+    with closing(get_conn()) as conn:
+        return [_briefing_row(row) for row in conn.execute(
+            "SELECT * FROM briefings WHERE open_id=? AND day>=? ORDER BY id", (open_id, since))]
+
+
+def delete_briefing(briefing_id: int) -> None:
+    with closing(get_conn()) as conn, conn:
+        conn.execute("DELETE FROM briefings WHERE id=?", (briefing_id,))
+
+
+def note_briefing_change(briefing_id: int, index: int, change: dict | None) -> None:
+    """记下在消息上对第 index 条做了什么（撤回用）；change 为 None 时去掉这条记录。"""
+    path = f'$."{int(index)}"'
+    with closing(get_conn()) as conn, conn:
+        if change is None:
+            conn.execute("UPDATE briefings SET changes=json_remove(changes, ?) WHERE id=?", (path, briefing_id))
+        else:
+            conn.execute("UPDATE briefings SET changes=json_set(changes, ?, json(?)) WHERE id=?",
+                         (path, _json.dumps(change, ensure_ascii=False), briefing_id))
+
+
 # ── 发件箱（notify.py）──────────────────────────────────────────
 
 _OUTBOX_FIELDS = ("status", "attempts", "next_at", "error", "ref", "sent_at", "read_at", "channel")
@@ -3382,6 +3432,14 @@ def meetings_awaiting_sorting_notice(since: str, *, limit: int = 50) -> list[int
         return [row[0] for row in conn.execute(
             "SELECT id FROM meetings WHERE status='unassigned' AND visibility!='personal'"
             " AND sorting_notified_at='' AND created_at>=? ORDER BY id LIMIT ?", (since, limit))]
+
+
+def unsorted_meetings(uploader: str, since: str, *, limit: int = 20) -> list[int]:
+    """这个人上传的、还没归到项目的会议（since 之后建的），新的在前。"""
+    with closing(get_conn()) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT id FROM meetings WHERE status='unassigned' AND visibility!='personal'"
+            " AND uploader=? AND created_at>=? ORDER BY id DESC LIMIT ?", (uploader, since, limit))]
 
 
 def claim_meeting_for_suggestions() -> dict | None:

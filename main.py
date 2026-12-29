@@ -24,6 +24,7 @@ import actions
 import adoption
 import agent_work
 import bootstrap
+import briefing
 import candidates
 import chat
 import commands
@@ -46,6 +47,7 @@ import ops
 import people
 import project_profile
 import projects
+import quiet
 import reports
 import sessions
 import sources
@@ -102,6 +104,7 @@ async def _morning_review_and_report():
     """每天09:00：按项目逐一洗盘和状态汇报（reports，同一份输入），每个项目一张早报卡，
     发给负责该项目的人（_lead_ids）和 NOTIFY_OPEN_IDS；管理员不因为是管理员而收到。
     仅报告模式下洗盘提的台账改动随后发给各项目的审核人（待审建议卡）。
+    用无感支持的项目不发早报、不写状态汇报，只在后台每周整理一次（reports.tidy），要紧的事由定时消息说。
     """
     from config import NOTIFY_OPEN_IDS
     try:
@@ -111,12 +114,23 @@ async def _morning_review_and_report():
         results: list[reports.Result | None] = []
         for proj in projects:
             name = proj["name"]
+            if quiet.enabled(name):
+                try:
+                    await reports.tidy(name)
+                except Exception:
+                    log.exception("weekly tidy failed for project %s", name)
+                await adoption.deliver(name)
+                continue
             try:
                 status_text, review_text = await _run_reports(name, run_mode, results)
             except Exception:
                 log.exception("morning reports failed for project %s", name)
                 status_text = review_text = None
             recipients = NOTIFY_OPEN_IDS | _lead_ids(name)
+            if not status_text and not review_text:      # 用无感支持的人不收别的项目的空早报
+                recipients = {open_id for open_id in recipients if not quiet.person(open_id)}
+                if not recipients:
+                    continue
             if not recipients:
                 log.warning("morning report for project %s has no recipients", name)
                 continue
@@ -267,7 +281,8 @@ async def _run_due_schedules():
 
 
 async def _notify_service_status(message: str) -> None:
-    """服务上线、下线通知：经发件箱发给所有在用账号（并发，失败的由发件箱重试）。"""
+    """服务上线、下线通知：经发件箱发给所有在用账号（并发，失败的由发件箱重试）。
+    用无感支持的人不推送，只留在网页通知里。"""
     try:
         users = await asyncio.to_thread(db.list_users, status="active")
         recipients = [user["open_id"] for user in users if user["open_id"]]
@@ -275,7 +290,9 @@ async def _notify_service_status(message: str) -> None:
             return
         # 在并发发送前预取 token，避免缓存过期时重复申请。
         await feishu.get_tenant_token(FEISHU_APP_ID, FEISHU_APP_SECRET)
-        ids = await notify.push_many(recipients, message, kind="service")
+        silent = {open_id for open_id in recipients if await asyncio.to_thread(quiet.person, open_id)}
+        ids = await notify.push_many([o for o in recipients if o not in silent], message, kind="service")
+        ids += await notify.push_many(silent, message, kind="service", channel="web")
         log.info("Service status notice %s queued for %d users", message, len(ids))
     except Exception:
         log.exception("Could not send service status notice: %s", message)
@@ -306,6 +323,7 @@ async def lifespan(app: FastAPI):
                        max_instances=1, coalesce=True)
     _scheduler.add_job(candidates.expire, "cron", hour=3, minute=10, id="candidates_expire")
     _scheduler.add_job(due_reminder.push, "interval", minutes=5, id="due_reminders", max_instances=1, coalesce=True)
+    _scheduler.add_job(briefing.push, "interval", minutes=5, id="briefings", max_instances=1, coalesce=True)
     _scheduler.add_job(ai_client.summarize_sessions, "interval", minutes=30, id="session_summaries",
                        max_instances=1, coalesce=True)
     _scheduler.add_job(_scan_sources, "cron", hour=6, minute=30, id="source_scan")
@@ -639,6 +657,9 @@ async def _handle_bot_menu(event: dict):
         if event_key == "view_morning_report":
             if user_role not in ("pm", "super_admin"):
                 await send("此功能仅限项目经理PM和管理员使用。")
+                return
+            if quiet.enabled(project):
+                await send(briefing.latest_card(open_id) or "最近没有要紧的事。想了解进展，直接问我就行。")
                 return
             today = datetime.now().strftime("%m月%d日")
             query_project = project

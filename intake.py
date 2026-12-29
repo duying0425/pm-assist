@@ -33,6 +33,7 @@ import yaml
 import access
 import background
 import notify
+import quiet
 import settings
 import user_keys
 
@@ -311,10 +312,13 @@ async def finish_sorting(kind: str, item_id: int, *, receipt: int | None = None)
         projects, recipients = routing.sorting_scope(item)
         # Clues only among the uploader's own projects; admins deciding for a departed uploader get names only.
         scope = [p["name"] for p in projects] if item.get("uploader") in recipients else []
-        view = await asyncio.to_thread(routing.people_view, handler.routing_input(item), scope, item.get("uploader", ""))
-        card = routing.sorting_view(item, kind, projects, item["routing"].get("reason", ""),
-                                    people=view.people, total=view.total, clues=view.clues())
-        delivered = len(await notify.push_many(recipients, card, kind="intake"))
+        if scope and quiet.person(item["uploader"]):       # 不单独发卡，在定时消息里问一句（briefing.py）
+            delivered = 1
+        else:
+            view = await asyncio.to_thread(routing.people_view, handler.routing_input(item), scope, item.get("uploader", ""))
+            card = routing.sorting_view(item, kind, projects, item["routing"].get("reason", ""),
+                                        people=view.people, total=view.total, clues=view.clues())
+            delivered = len(await notify.push_many(recipients, card, kind="intake"))
     if item and hasattr(handler, "sorting_notified"):
         await asyncio.to_thread(handler.sorting_notified, item_id)
     if receipt and item:
@@ -331,7 +335,7 @@ async def after_receive(report: IntakeReport) -> None:
         return
     sorting = needs_sorting(report)
     receipt = None
-    if receipt_enabled():
+    if receipt_enabled() and not quiet.person(report.uploader):
         view = routing.receipt_view(report.card, report.kind, report.routing,
                                     SORTING_IN_PROGRESS if sorting else _correction_hint(report.card))
         receipt = await notify.push(report.uploader, view, kind="intake", project=report.card.get("project") or "")
@@ -355,7 +359,7 @@ async def resume_sorting() -> int:
                 log.exception("resume sorting failed kind=%s item=%s", handler.kind, item_id)
                 continue
             item = handler.card(item_id)
-            if item and receipt_enabled():
+            if item and receipt_enabled() and not quiet.person(item["uploader"]):
                 # 原回执停在「分拣中」（编号没存下来，改不了），结果另发一张。
                 await notify.push(item["uploader"], routing.receipt_view(
                     item, handler.kind, item["routing"], _correction_hint(item)), kind="intake",

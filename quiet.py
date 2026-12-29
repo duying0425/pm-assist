@@ -1,0 +1,65 @@
+"""无感支持：哪些项目、哪些人用「只和一个助手打交道」的方式，以及每天最多问几件。
+
+打开 ``quiet_support`` 的项目，后台功能（洗盘、待审建议、建档问题、会议分拣、到期提醒……）不再各自给 PM 发消息，
+都交到定时消息（briefing.py）这一个出口，由它挑选、合并、限量。没打开的项目一切照旧。
+
+这里只有开关和判断，不依赖发消息的模块，谁都可以引用。
+"""
+from __future__ import annotations
+
+import access
+import db
+import settings
+
+GROUP = "无感支持"
+MODE = settings.define(
+    "quiet_support", group=GROUP, label="无感支持", kind="bool", default=False, per_project=True,
+    description="打开后，这个项目不再单独发早报、待审建议、建档问题、到期提醒和会议登记回执，改为工作日早上（和下午）"
+                "发一条定时消息，只列要紧的事，直接点按钮或回一句就行。后台照常整理，读到的新事先记着，关键时才问。")
+AFTERNOON_HOUR = settings.define(
+    "quiet_afternoon_hour", group=GROUP, label="下午那条几点起发", kind="int", default=15, minimum=10, maximum=20,
+    unit="点", description="项目档案还不齐时下午再发一条；早上那条的时间用「待办提醒」里的设置。没有要说的不发。")
+ITEMS = {
+    "building": settings.define(
+        "quiet_items_building", group=GROUP, label="每天最多问几件（档案不到一半）", kind="int", default=8, minimum=1,
+        maximum=20, unit="件", per_project=True, description="启动清单完成比例低于 50% 的项目，早上、下午两条合计，以补档案为主。"),
+    "filling": settings.define(
+        "quiet_items_filling", group=GROUP, label="每天最多问几件（档案过半）", kind="int", default=6, minimum=1,
+        maximum=20, unit="件", per_project=True, description="完成比例 50% 到 79% 的项目，早上、下午两条合计。"),
+    "steady": settings.define(
+        "quiet_items_steady", group=GROUP, label="每天最多问几件（档案齐了）", kind="int", default=4, minimum=1,
+        maximum=20, unit="件", per_project=True, description="完成比例 80% 及以上的项目，只有早上一条，只问要紧的事。"),
+}
+
+
+def enabled(project: str | None) -> bool:
+    """这个项目用不用无感支持。"""
+    return bool(project) and not access.is_unbound(project) and bool(MODE.get(project=project))
+
+
+def projects_of(user: dict | None) -> list[str]:
+    """这个人负责的、打开了无感支持的项目。"""
+    return [name for name in access.projects_of(user) if enabled(name)] if access.is_active_staff(user) else []
+
+
+def person(open_id: str) -> bool:
+    """这个人的消息走不走定时消息这一个出口：负责的项目里有一个打开了就算，免得同一个人收到两套。"""
+    return bool(projects_of(db.get_user(open_id) if open_id else None))
+
+
+def stage(percent: int) -> str:
+    """项目档案的成熟度分三档，决定一天发几条、问几件。percent 是启动清单完成比例。"""
+    return "building" if percent < 50 else "filling" if percent < 80 else "steady"
+
+
+def daily_items(project: str, percent: int) -> int:
+    return ITEMS[stage(percent)].get(project=project)
+
+
+# 只有做这个系统的人才懂的词，不出现在给 PM 的消息里（别的模块写好的句子带了这些词时，那句不用）
+JARGON = ("洗盘", "待审建议", "入库", "收件箱", "吸收", "分拣", "台账", "试用期", "采纳率", "就绪度", "基线", "启动清单")
+
+
+def plain(text: str) -> bool:
+    """这句话可以原样给 PM 看。"""
+    return not any(word in (text or "") for word in JARGON)

@@ -12,6 +12,8 @@ import time
 import access
 import agent
 from agent import Ctx, ToolError, tool
+import briefing
+import candidates
 import db
 import file_changes
 import ledger
@@ -19,13 +21,14 @@ import meetings
 import onboarding
 import ops
 import people
+import quiet
 import reconcile
 import workspace
 
 FACT_TYPES = ledger.FACT_TYPES
 DIMENSIONS = ["risk", "schedule", "decision", "resource", "stakeholder", "scope"]
 READ_ONLY_TOOLS = ("list_directory", "find_files", "read_document", "search_text", "query_todos",
-                   "query_facts", "find_meetings", "read_meeting", "query_people", "update_plan")
+                   "query_facts", "query_unconfirmed", "find_meetings", "read_meeting", "query_people", "update_plan")
 _PROJECT = {"type": "string", "description": "项目名。留空表示当前会话的默认项目。"}
 _DATE = {"type": "string", "description": "YYYY-MM-DD"}
 _RECORD_ONLY = "用户只是让你记一条待办或事项时（人名、文件名是要记的内容，不用核实）。"
@@ -454,6 +457,34 @@ def query_facts(args, ctx):
     return _ledger_query("fact.query", args, ctx, (
         "id", "type", "dimension", "title", "status", "priority", "owner", "due_date", "project",
         "source", "created_at", "updated_at"), (4000, 500), "#")
+
+
+def _unconfirmed_projects(ctx: Ctx, user: dict) -> list[str]:
+    """可以查未确认内容的项目：PM 视角下，本人打开了无感支持的项目。"""
+    return quiet.projects_of(user) if _ledger_pm(ctx) else []
+
+
+@tool("query_unconfirmed",
+      "查询会议和资料里读到、用户还没确认的事（新待办、风险、里程碑、决定，以及对已有条目的改动建议）。它们不在 "
+      "query_todos、query_facts 的结果里。回答待办、风险、进展、分工这类问题时一并查；引用时写明出处（source），"
+      "并说明还没有跟用户确认过，不要当成已定的事。",
+      {"keyword": {"type": "string", "description": "标题、负责人或原文里的关键词，空格分隔为同时满足；不填列最近的"},
+       "limit": {"type": "integer", "description": "默认 20，最多 60"}, "project": _PROJECT},
+      offer=lambda ctx: bool(_unconfirmed_projects(ctx, ctx.user)), limit=16000)
+def query_unconfirmed(args, ctx):
+    allowed, name = _unconfirmed_projects(ctx, _current_user(ctx)), (args.get("project") or "").strip()
+    if name and name not in allowed:
+        raise ToolError("no_permission", f"项目「{name}」没有可查的未确认内容。", "可查的项目：" + "、".join(allowed))
+    projects = [name] if name else [ctx.project] if ctx.project in allowed else allowed
+    words = str(args.get("keyword") or "").casefold().split()
+    rows = [row for row in reversed(db.list_candidates(projects=projects, background=True))
+            if row["target_type"] in ("todo", "fact") and not candidates._stale(row)]
+    found = [briefing.unconfirmed(row) for row in rows]
+    found = [item for item in found if all(word in " ".join(map(str, item.values())).casefold() for word in words)]
+    limit = max(1, min(60, args.get("limit") or 20))
+    ctx.projects_used.update(projects)
+    _trace(ctx, f"query_unconfirmed({' '.join(words)}) → {len(found)} 条")
+    return {"project": "、".join(projects), "total": len(found), "returned": min(len(found), limit), "items": found[:limit]}
 
 
 @tool("find_meetings",

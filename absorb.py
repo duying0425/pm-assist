@@ -64,10 +64,12 @@ BATCH_CHARS = settings.define(
     description="每次模型调用最多送多少字资料（只算新增或改动的段落）；调用次数大致等于改动字数 ÷ 这个数。")
 DAILY_CALLS = settings.define(
     "absorb_daily_calls", group=GROUP, label="每日调用上限", kind="int", default=10, minimum=0, maximum=1000,
-    unit="次", description="每个项目每天最多调用模型几次（含冲突核对）；超出的资料顺延到第二天。0 表示暂停吸收。")
+    unit="次", per_project=True,
+    description="每个项目每天最多调用模型几次（含冲突核对）；超出的资料顺延到第二天。0 表示暂停吸收。")
 DAILY_CHARS = settings.define(
     "absorb_daily_chars", group=GROUP, label="每日字数上限", kind="int", default=200000, minimum=0,
-    maximum=10000000, unit="字", description="每个项目每天最多送去提取的资料字数；超出的顺延到第二天。")
+    maximum=10000000, unit="字", per_project=True,
+    description="每个项目每天最多送去提取的资料字数；超出的顺延到第二天。")
 MEMORY_CHARS = settings.define(
     "absorb_memory_chars", group=GROUP, label="每次附带的记忆字数", kind="int", default=12000, minimum=2000,
     maximum=100000, unit="字",
@@ -167,7 +169,8 @@ def pending_items(project: str, *, now: datetime | None = None, refs: list[str] 
 
 def usage_left(project: str, now: datetime | None = None) -> dict:
     used = db.absorb_usage(project, _today(now).isoformat())
-    return {"calls": max(DAILY_CALLS.get() - used["calls"], 0), "chars": max(DAILY_CHARS.get() - used["chars"], 0),
+    return {"calls": max(DAILY_CALLS.get(project=project) - used["calls"], 0),
+            "chars": max(DAILY_CHARS.get(project=project) - used["chars"], 0),
             "used_calls": used["calls"], "used_chars": used["chars"]}
 
 
@@ -1185,7 +1188,7 @@ def card(run: dict, *, now: datetime | None = None) -> dict:
         calls = math.ceil(run["planned_chars"] / BATCH_CHARS.get()) if run["planned_chars"] else 0
         lines.append(f"有 **{run['planned_files']} 份**资料新增或改过，待读约 **{_wan(run['planned_chars'])}**"
                      f"（只读改动的段落），预计调用模型 **{calls} 次**。")
-        lines.append(f"今日余量：{left['calls']}/{DAILY_CALLS.get()} 次，{_wan(left['chars'])}；超出的顺延到明天。")
+        lines.append(f"今日余量：{left['calls']}/{DAILY_CALLS.get(project=project)} 次，{_wan(left['chars'])}；超出的顺延到明天。")
         gaps = gap_summary(project, _today(now))
         if gaps:
             lines.append(gaps + "。资料里有对应信息时一并提出补全建议。")
@@ -1288,7 +1291,7 @@ def status_lines(project: str, now: datetime | None = None) -> list[str]:
     """/absorb 里每个项目多出的几行：吸收方式、今日余量、最近一次吸收、台账缺口。"""
     left = usage_left(project, now)
     mode = MODE.label_of(MODE.get(project=project))
-    lines = [f"吸收方式：{mode.split('（')[0]}；今日余量 {left['calls']}/{DAILY_CALLS.get()} 次、{_wan(left['chars'])}"]
+    lines = [f"吸收方式：{mode.split('（')[0]}；今日余量 {left['calls']}/{DAILY_CALLS.get(project=project)} 次、{_wan(left['chars'])}"]
     last = next(iter(db.list_absorb_runs(project=project, limit=1)), None)
     if last:
         when = datetime.strptime((last["finished_at"] or last["created_at"])[:19], _STAMP).replace(

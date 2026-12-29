@@ -36,6 +36,7 @@ KINDS = {
     "onboarding": "项目启动",
     "schedule": "定时任务",
     "due": "到期提醒",
+    "briefing": "今天的事",
     "files": "项目文件改动",
     "service": "服务通知",
     "card_update": "卡片改写",            # notify.replace：改已发的卡片，不列在通知里
@@ -159,13 +160,14 @@ async def push(open_id: str, content: str | dict, *, kind: str, project: str = "
     return outbox_id
 
 
-async def push_many(open_ids, content: str | dict, *, kind: str, project: str = "") -> list[int]:
+async def push_many(open_ids, content: str | dict, *, kind: str, project: str = "",
+                    channel: str | None = None) -> list[int]:
     """同一内容发给多人（去重，最多 PARALLEL 个并发）。"""
     slots = asyncio.Semaphore(PARALLEL)
 
     async def one(open_id):
         async with slots:
-            return await push(open_id, content, kind=kind, project=project)
+            return await push(open_id, content, kind=kind, project=project, channel=channel)
 
     targets = list(dict.fromkeys(filter(None, open_ids)))
     return [i for i in await asyncio.gather(*(one(o) for o in targets)) if i]

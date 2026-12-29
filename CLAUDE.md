@@ -132,6 +132,8 @@ pm-assist/
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
 ├── due_reminder.py  # 到期提醒（v1.31.0）：工作日早上每个 PM 一张卡，列逾期、今天和下一个工作日到期的待办，卡上可完成、改期、作废、撤回（不调模型）
+├── quiet.py         # 无感支持（v1.32.0）的开关和判断：哪些项目、哪些人只收一条消息，按档案成熟度每天问几件，消息里不出现的内部用词 JARGON
+├── briefing.py      # 定时消息（v1.32.0）：各功能用 register 交来想问的事（到期待办、未确认的新事、未归项目的会议、建档问题），排序、限量、合成一条；按钮、撤回、对话里的提示
 ├── sources.py       # 温故知新资料登记：读取器注册表（md/txt）、按章节指纹、每日扫描、/absorb（不调模型）
 ├── project_profile.py # 冷启动：项目档案栏目注册表（project_profile.define）、校验写入、按消费方和可见性生成注入文本、/profile
 ├── stakeholders.py  # 冷启动：项目干系人（project_people），角色清单可配置，影响力只给 PM 视角
@@ -324,6 +326,8 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 **agent_schedules**：`chat_id / open_id / project / prompt / rule / next_run / status / last_run / runs`，确认后的定时任务。
 
 **due_reminders**（v1.31.0）：`id / open_id / day / items（JSON：[{id, due, mine}]，发卡时列了哪些和当时的截止日期）/ older（逾期太久只报条数的）/ changes（JSON：{待办编号: {field, old, new}}，卡上改过什么，撤回用）/ created_at`，每人每天一行（`UNIQUE(open_id, day)`），当天没有要提的也记一行（items 为空），之后不再查。
+
+**briefings**（v1.32.0）：`id / open_id / day / slot(am|pm) / items（JSON：[{kind, id, key, …}]，key 相同算同一件事）/ more（没列出来的到期待办件数）/ changes（JSON：{第几件: {field, old, new}}，撤回用）/ created_at（北京时间）`，每人每天每个时段一行（`UNIQUE(open_id, day, slot)`），没有要说的也记一行。问过几次、早上问过没有都从这里往回看 60 天。
 
 **file_changes**（v1.28.0）：`id（W12）/ project / directory / path / action(create|write|delete|restore) / status(pending|applying|applied|rejected|expired|failed) / before_version / after_version / before_data（改前内容，zlib，默认留 90 天）/ after_data（待写内容，写完清掉）/ diff / reason / restores / requested_by / via / mode / decided_by / error / created_at / finished_at`，AI（MCP 和对话）改项目文件的每一次。
 
@@ -750,6 +754,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 24 | 交接、试用期、信任建议（冷启动 P5d） | 复用 `build_onboarding_card` | 交接确认卡、交接简报、交接通知、试用期小结、信任建议 |
 | 25 | 已有项目接入、台账体检（冷启动 P5e） | `build_form_card(...)`，内容由 `adoption_cards.build(run, viewer)` / `checkup_card` 生成 | `onboarding_existing_mode=on` 的项目随早报各发一次，或 `/onboarding adopt 项目` |
 | 26 | 到期提醒（v1.31.0） | `due_reminder.card(row, page=, opened=)`（视图，飞书和网页共用） | 打开了 `due_reminder` 的项目，工作日 `due_reminder_hour` 点（默认 9）起每人一张，多个项目合并；没有要提的不发。每 5 分钟检查一次，服务晚起来当天照样补发 |
+| 27 | 定时消息（v1.32.0） | `briefing.card(row, opened=)`（视图，飞书和网页共用） | 打开了 `quiet_support` 的项目，工作日 `due_reminder_hour` 点起每人一条，档案不齐（就绪度低于 80%）时 `quiet_afternoon_hour` 点再一条；没有要紧的不发。替代卡片 15、17、18、20（后台来源）、22（问答卡、停滞卡、周小结）、24（试用期小结、信任建议）和 26 |
 
 **卡片交互 action 汇总**：
 
@@ -783,6 +788,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `adopt_checkup` / `adopt_check` / `adopt_check_stop` | 台账体检卡：打开、提交、先到这里；提交只处理这张卡上列出的条目（`shown`），`rest` 是其余没单独选的怎么处理 |
 | `bootstrap_degrade` | 停滞卡上的「先开始吸收资料」，`value` 带 `project` |
 | `due_done` / `due_open` / `due_move` / `due_drop` / `due_undo` / `due_page` | 到期提醒卡：完成、展开改期、改到某天（带 `day`）、作废、撤回、翻页或收起；`value` 带 `r`（提醒编号）、`id`（待办编号）、`page`。只有收到卡的人能点，改之前再核对项目权限，走 `todo.update`（`via=card`）；别处已改过的不覆盖 |
+| `brief_done` / `brief_open` / `brief_close` / `brief_move` / `brief_drop` / `brief_undo` / `brief_yes` / `brief_no` / `brief_sort` / `brief_answer` / `brief_skip` | 定时消息：`value` 带 `b`（消息编号）、`i`（第几件），另有 `day`、`target`、`answer`。只有收到的人能点，改动走各自的写入口（`due_reminder.change_todo`、`candidates.review/undo`、`routing.handle_assign`、`onboarding.answer/skip/undo`），权限在那里再查一遍 |
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2、20 分组**（`feishu._SUGGESTION_SECTIONS`，kind/type 决定所在分组，无内容的组不显示）：
@@ -808,6 +814,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 待办 | 已入库的台账待办，带 #T 编号，`/todo list` 查看 | `todos` 表 |
 | 行动项 | 会议纪要里的一条分工。先作为待审建议送审，入库后成为待办，并回填 `meeting_items.todo_id` | `meeting_items(kind=action)` |
 | 到期提醒 | 工作日早上按截止日期列出待办的那张卡；和用户自己建的「定时任务」是两回事 | `due_reminder.py`，卡片26 |
+| 今天的事 | 用无感支持的人收到的那条定时消息。里面只说事情本身，不出现这张表里的其他叫法和编号（`quiet.JARGON`） | `briefing.py`，卡片27 |
 | 洗盘报告 | 每天或手动对一个项目的台账体检报告；提出的改动是普通的待审建议 | `project_reports`，`reports.py` |
 | 启动清单 | 新项目要补齐的几项（档案、干系人、工作区等）和完成比例「就绪度」；用户自己的叫「上手清单」 | `onboarding.step`，卡片22 |
 | 建档问题 / 待答问题 | 助手为补清单缺口提的问题，带 Q 编号 | `assistant_questions` |
@@ -816,6 +823,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 查漏 / 可能缺的 | 台账已经在用的项目，读几份当前资料，补台账里没有的，已有的事有新进展就追加一句；「可能缺的」是查库得来的线索，不一定真缺 | `coverage.py`、`bootstrap.filling`，卡片23、25 |
 | 资料吸收 | 让 AI 读工作区里新增或改过的资料，提出待审建议。读之前先发确认卡，点「开始吸收」才调模型 | `absorb.py`、`absorb_runs`，卡片21 |
 
+- **打开了无感支持的项目是例外**：给 PM 的消息和对话答复不用上表的内部叫法（洗盘、待审建议、入库、收件箱、吸收、分拣、台账……），按钮写「做完了 / 换个日子 / 不用做了 / 记下来 / 不用 / 关掉 / 还没完」。新功能要找这些 PM 时，不要自己发卡，用 `briefing.register` 交一类想问的事。
 - 待审建议里的新待办叫「新增待办」或「新增待办的建议」，不单独叫「待办」；「候选」只在代码和设计文档里用，界面上不出现。
 - 待审建议卡的动作统一为「入库」「忽略」；入库后行尾写「已入库：待办 #T12」「已入库：事项 #12」「已入库：定时任务 3」。
 - `待审批` 是另一回事：账号注册和加入项目的申请。

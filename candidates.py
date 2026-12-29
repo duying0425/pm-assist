@@ -29,6 +29,7 @@ import access
 import db
 import ledger
 import notify
+import quiet
 import reconcile
 import settings
 import views
@@ -451,6 +452,7 @@ async def push(now: datetime | None = None) -> int:
 
     A project gets at most one push per `candidate_push_gap_hours` (default 4), none in quiet hours
     (`candidate_quiet_hours`, default 21-8 Beijing time); what arrives meanwhile goes into the next card.
+    Projects on quiet support get no such cards: their changes stay unconfirmed and briefing.py asks when it matters.
     """
     now = now or _now()
     if quiet_now(now):
@@ -458,6 +460,8 @@ async def push(now: datetime | None = None) -> int:
     gap = timedelta(hours=PUSH_GAP.get())
     due: dict[str, list[dict]] = {}
     for project in db.projects_with_unpushed_candidates():
+        if quiet.enabled(project):
+            continue
         last = db.last_candidate_push(project)
         if last and now - _parse(last) < gap:
             continue
@@ -474,7 +478,7 @@ async def deliver(ids: list[int]) -> int:
     now = _now()
     by_project: dict[str, list[dict]] = {}
     for candidate in await asyncio.to_thread(db.get_candidates, ids):
-        if candidate["status"] == "pending" and not _stale(candidate, now):
+        if candidate["status"] == "pending" and not _stale(candidate, now) and not quiet.enabled(candidate["project"]):
             by_project.setdefault(candidate["project"], []).append(candidate)
     return await _send_to_reviewers(by_project, now)
 

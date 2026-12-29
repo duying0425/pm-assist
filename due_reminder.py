@@ -20,6 +20,7 @@ import db
 import notify
 import ops
 import people
+import quiet
 import settings
 import views
 import wording
@@ -54,7 +55,7 @@ def next_workday(day: date) -> date:
     return day
 
 
-def _day(text) -> date | None:
+def parse_day(text) -> date | None:
     try:
         return date.fromisoformat(str(text or ""))
     except ValueError:
@@ -64,7 +65,7 @@ def _day(text) -> date | None:
 def _section(item: dict, day: date) -> str:
     if not item["mine"]:
         return OTHERS
-    due = _day(item["due"])
+    due = parse_day(item["due"])
     return LATE if due < day else TODAY if due == day else AHEAD
 
 
@@ -77,7 +78,7 @@ def due_items(user: dict, projects: list[str], day: date) -> tuple[list[dict], i
     names = people.names_for(user.get("name"))
     since, items, older = day - timedelta(days=LATE_DAYS.get()), [], 0
     for todo in db.query_todos(projects, due_to=next_workday(day).isoformat(), sort="due", limit=5000)["items"]:
-        due = _day(todo["due_date"])
+        due = parse_day(todo["due_date"])
         if due is None:          # 旧数据里写成「月底」之类的，没法判断到没到期
             continue
         if due < since:
@@ -90,12 +91,14 @@ def due_items(user: dict, projects: list[str], day: date) -> tuple[list[dict], i
 
 
 def plan(day: date) -> list[tuple[str, list[dict], int]]:
-    """今天还没处理过的收件人各要看什么：(open_id, 待办, 只报条数的)。没有要提的人也在里面，待办为空。"""
+    """今天还没处理过的收件人各要看什么：(open_id, 待办, 只报条数的)。没有要提的人也在里面，待办为空。
+
+    用无感支持的人不在里面：他的到期待办并进定时消息（briefing.py）。"""
     done, found = db.due_reminded(day.isoformat()), {}
     for project in db.list_projects(active_only=True):
         if MODE.get(project=project["name"]):
             for user in access.project_staff(project["name"]):
-                if user["open_id"] and user["open_id"] not in done:
+                if user["open_id"] and user["open_id"] not in done and not quiet.person(user["open_id"]):
                     found.setdefault(user["open_id"], (user, []))[1].append(project["name"])
     return [(open_id, *due_items(user, projects, day)) for open_id, (user, projects) in found.items()]
 
@@ -132,7 +135,7 @@ def _weekday(day: date) -> str:
     return "周" + _WEEKDAYS[day.weekday()]
 
 
-def _when(due: date, day: date) -> str:
+def when(due: date, day: date) -> str:
     """相对发卡那天怎么说。"""
     if due < day:
         return f"逾期 {(day - due).days} 天（{due:%m-%d} 到期）"
@@ -148,7 +151,7 @@ def _heading(section: str, day: date) -> str:
             OTHERS: "👥 别人负责的"}[section]
 
 
-def _settled(item: dict, todo: dict | None) -> str:
+def settled(item: dict, todo: dict | None) -> str:
     """这条在发卡以后已经处理了的，说明结果；还要处理的为空。"""
     if not todo:
         return "已经不在你的项目里"
@@ -159,22 +162,21 @@ def _settled(item: dict, todo: dict | None) -> str:
     return ""
 
 
-def _undoable(row: dict, todo: dict | None) -> dict | None:
-    """这张卡改的、之后没人再动过的那一处：{"field", "old", "new"}。"""
-    change = row["changes"].get(str(todo["id"])) if todo else None
-    return change if change and todo[change["field"]] == change["new"] else None
+def untouched(change: dict | None, todo: dict | None) -> bool:
+    """卡上改的这一处（{"field", "old", "new"}）之后没人再动过，还能撤回。"""
+    return bool(change and todo and todo[change["field"]] == change["new"])
 
 
-def _title(todo: dict) -> str:
+def title_of(todo: dict) -> str:
     title = " ".join(todo["title"].split()).replace("<", "＜")      # 会议和资料里来的文字，不能被当成 @ 或标签
     return title if len(title) <= 80 else title[:79] + "…"
 
 
 def _line(item: dict, todo: dict, day: date, mixed: bool) -> str:
     owner = (todo["owner"] or "").replace("<", "＜")
-    meta = [_settled(item, todo) or _when(_day(item["due"]), day), f"项目：{todo['project']}" if mixed else "",
+    meta = [settled(item, todo) or when(parse_day(item["due"]), day), f"项目：{todo['project']}" if mixed else "",
             f"负责人：{owner}" if owner and not item["mine"] else "" if owner else "没有负责人"]
-    return f"{wording.PRIO_ICON.get(todo['priority'], '')} **#T{todo['id']} {_title(todo)}**\n".lstrip() + \
+    return f"{wording.PRIO_ICON.get(todo['priority'], '')} **#T{todo['id']} {title_of(todo)}**\n".lstrip() + \
         " · ".join(filter(None, meta))
 
 
@@ -185,14 +187,19 @@ def move_days(today: date) -> list[date]:
     return sorted({day for day in (first, *(monday + timedelta(days=n) for n in (4, 7, 11))) if day >= first})
 
 
+def day_label(to: date, today: date) -> str:
+    """改期按钮上的日子。"""
+    return "明天" if to == today + timedelta(days=1) else f"{_weekday(to)} {to:%m-%d}"
+
+
 def card(row: dict, *, page: int = 0, opened: int = 0, today: date | None = None) -> dict:
     """一张到期提醒，按库里现在的状态画。opened：点了「改期」、要展开日期的那条。"""
-    day, items = _day(row["day"]), row["items"]
+    day, items = parse_day(row["day"]), row["items"]
     today = today or datetime.now(db.SHANGHAI).date()
     mine = access.projects_of(db.get_user(row["open_id"]))      # 退出项目以后，旧卡上也不再显示它的待办
     todos = {todo["id"]: todo for todo in db.query_todos(
         mine, ids=[item["id"] for item in items], status="all", limit=len(items))["items"]} if items else {}
-    left = [item for item in items if not _settled(item, todos.get(item["id"]))]
+    left = [item for item in items if not settled(item, todos.get(item["id"]))]
     projects = {todo["project"] for todo in todos.values()}
     pages = max(1, -(-len(items) // PAGE))
     page = min(max(page, 0), pages - 1)
@@ -209,16 +216,15 @@ def card(row: dict, *, page: int = 0, opened: int = 0, today: date | None = None
             section = _section(item, day)
             blocks.append(views.heading(_heading(section, day)))
         if not todo:
-            blocks.append(views.item(f"**#T{item['id']}**\n{_settled(item, todo)}"))
+            blocks.append(views.item(f"**#T{item['id']}**\n{settled(item, todo)}"))
             continue
-        pending = not _settled(item, todo)
+        pending = not settled(item, todo)
         blocks.append(views.item(_line(item, todo, day, len(projects) > 1), [
             button("完成", "due_done", item, "primary"), button("改期", "due_open", item)] if pending
-            else [button("撤回", "due_undo", item)] if _undoable(row, todo) else []))
+            else [button("撤回", "due_undo", item)] if untouched(row["changes"].get(str(todo["id"])), todo) else []))
         if pending and opened == item["id"]:
-            blocks += [views.actions(
-                button("明天" if to == today + timedelta(days=1) else f"{_weekday(to)} {to:%m-%d}", "due_move", item,
-                       day=to.isoformat()) for to in move_days(today)),
+            blocks += [views.actions(button(day_label(to, today), "due_move", item, day=to.isoformat())
+                                     for to in move_days(today)),
                 views.actions([button("作废", "due_drop", item, "danger"), button("收起", "due_page")])]
     blocks += [views.divider(), views.text(
         "点了就直接改台账，点错可以撤回；作废在「改期」里。要改到别的日期，直接跟我说，如「T12 改到 1 月 8 日」。" if left else "")]
@@ -270,28 +276,35 @@ def handle_card(value: dict, actor: str) -> dict:
 
 
 def _change(row: dict, user: dict, action: str, todo_id: int, day: str) -> str:
-    """改一条待办，返回提示；不能改时抛 OpError，台账不动。"""
-    item, todo = next((i for i in row["items"] if i["id"] == todo_id), None), db.get_todo(todo_id)
-    if not item or not todo or not access.can_use_project(user, todo["project"]):
+    """改这张卡上的一条待办，返回提示；不能改时抛 OpError，台账不动。"""
+    item = next((i for i in row["items"] if i["id"] == todo_id), None)
+    done, note = change_todo(item, row["changes"].get(str(todo_id)), user, action.removeprefix("due_"), day)
+    db.note_due_change(row["id"], todo_id, note)
+    return done
+
+
+def change_todo(item: dict | None, change: dict | None, user: dict, verb: str, day: str = "") -> tuple[str, dict | None]:
+    """在卡上改一条待办（到期提醒、定时消息共用）。verb：done 完成、drop 作废、move 改到 day、undo 撤回；
+    item 是发卡时的样子 {"id", "due"}，change 是这张卡以前对它的改动。返回 (提示, 要记下的改动，撤回后为 None)。"""
+    todo = db.get_todo(item["id"]) if item else None
+    if not todo or not access.can_use_project(user, todo["project"]):
         raise ops.OpError("no_permission", "你现在不能处理这条待办")
-    label = f"「{_title(todo)[:20]}」"
-    if action == "due_undo":
-        change = _undoable(row, todo)
-        if not change:
+    label = f"「{title_of(todo)[:20]}」"
+    if verb == "undo":
+        if not untouched(change, todo):
             raise ops.OpError("conflict", f"{label}之后又改过，不能撤回")
         field, new, note, done = change["field"], change["old"], None, f"已撤回{label}"
     else:
-        if state := _settled(item, todo):
+        if state := settled(item, todo):
             raise ops.OpError("conflict", f"{label}{state.partition(' ')[2] or state}")
-        if action == "due_move":
-            to = _day(day)
+        if verb == "move":
+            to = parse_day(day)
             if not to or to < datetime.now(db.SHANGHAI).date():
-                raise ops.OpError("invalid_argument", "这个日期已经过去了，请重新点「改期」")
+                raise ops.OpError("invalid_argument", "这个日期已经过去了，请重新选一个")
             field, new, done = "due_date", to.isoformat(), f"{label}已改到 {to:%m-%d}"
         else:
-            field, new = "status", "done" if action == "due_done" else "cancelled"
-            done = f"{label}{'已完成' if action == 'due_done' else '已作废'}"
+            field, new = "status", "done" if verb == "done" else "cancelled"
+            done = f"{label}{'已完成' if verb == 'done' else '已作废'}"
         note = {"field": field, "old": todo[field], "new": new}
-    ops.call("todo.update", {"id": todo_id, field: new}, ops.Principal(user, "card"))
-    db.note_due_change(row["id"], todo_id, note)
-    return done
+    ops.call("todo.update", {"id": todo["id"], field: new}, ops.Principal(user, "card"))
+    return done, note

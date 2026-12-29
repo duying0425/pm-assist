@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
@@ -33,6 +34,7 @@ log = logging.getLogger(__name__)
 REVIEW, STATUS = "review", "status"
 ORIGIN = "review"                 # candidates.origin of the changes a review proposes
 SYSTEM_ACTOR = "system:review"    # who approved them in 直接清洗 mode
+TIDY_DAYS = 7                     # 用无感支持的项目隔几天在后台整理一次
 
 MODE_REPORT, MODE_DIRECT = "report_only", "direct_cleanup"
 MODE = settings.define(
@@ -227,10 +229,25 @@ async def _dedupe(project: str, changes: list[dict], now: datetime) -> tuple[lis
     return checked.proposals, checked.repeats(), usages
 
 
+def _tidying(changes: list[dict]) -> list[dict]:
+    """每周整理只留合并重复和关闭、归档旧条目；不要它猜的日期、负责人、优先级，也不新建条目。"""
+    return [item for item in changes if item["kind"].startswith("merge_") or item.get("field") == "status"]
+
+
+async def tidy(project: str, *, now: datetime | None = None) -> Result | None:
+    """用无感支持的项目：每周在后台整理一次，报告只留在后台。每天调一次，离上次成功不到一周就不跑，失败的第二天重试。"""
+    now = now or datetime.now(timezone.utc)
+    last = await asyncio.to_thread(latest, project, REVIEW)
+    if last and (now.astimezone(db.SHANGHAI).date() - date.fromisoformat(last["day"])).days < TIDY_DAYS:
+        return None
+    return await run_review(project, run_mode=MODE_REPORT, keep=_tidying, now=now)
+
+
 async def run_review(project: str, *, run_mode: str | None = None, trigger: str = "schedule", requested_by: str = "",
-                     inp: Input | None = None, now: datetime | None = None) -> Result | None:
+                     inp: Input | None = None, now: datetime | None = None,
+                     keep: Callable[[list[dict]], list[dict]] = list) -> Result | None:
     """洗盘一个项目：写报告，把改动建议对账去重后放进待审建议；直接清洗模式下立即入库。不发卡片（见 deliver）。
-    项目没有在用条目时返回 None，不记运行。"""
+    keep 挑出要留下的改动。项目没有在用条目时返回 None，不记运行。"""
     now = now or datetime.now(timezone.utc)
     inp = inp or await asyncio.to_thread(build_input, project)
     if not inp:
@@ -245,7 +262,7 @@ async def run_review(project: str, *, run_mode: str | None = None, trigger: str 
         log.exception("review failed project=%s", project)
         await asyncio.to_thread(db.update_report, report_id, status="failed", error=str(exc)[:500])
         return Result(report_id, "failed", run_mode, error=str(exc))
-    changes, repeated, extra_usage = await _dedupe(project, _usable_changes(parsed.get("changes")), now)
+    changes, repeated, extra_usage = await _dedupe(project, keep(_usable_changes(parsed.get("changes"))), now)
     ids, dropped = await asyncio.to_thread(candidates.queue, project, ORIGIN, changes,
                                            origin_ref=f"report:{report_id}")
     result = Result(report_id, "ok", run_mode, body=str(parsed["report"]).strip(), queued=ids,

@@ -191,6 +191,7 @@ def _register_modules() -> None:
     import absorb
     import adoption
     import bootstrap
+    import briefing
     import candidates
     import due_reminder
     import file_changes
@@ -204,6 +205,7 @@ def _register_modules() -> None:
     register("candidate_", lambda value, actor, message_id, form: candidates.handle_card(value, actor), web=True)
     register("absorb_", lambda value, actor, message_id, form: absorb.handle_card(value, actor, message_id), web=True)
     register("due_", lambda value, actor, message_id, form: due_reminder.handle_card(value, actor), web=True)
+    register("brief_", lambda value, actor, message_id, form: briefing.handle_card(value, actor), web=True)
     register("file_change_", lambda value, actor, message_id, form: file_changes.handle_card(value, actor), web=True)
     register("onboarding_", lambda value, actor, message_id, form: onboarding.handle_card(value, form, actor))
     register("bootstrap_", lambda value, actor, message_id, form: bootstrap.handle_card(value, form, actor))

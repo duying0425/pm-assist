@@ -304,7 +304,7 @@ POST_HOOKS: list[Callable[[Call, Ctx], None]] = [hook_coverage, hook_serialize, 
 
 _PROGRESS = {
     "list_directory": "浏览目录", "find_files": "查找文件", "read_document": "读取", "search_text": "检索正文",
-    "query_todos": "查询待办", "query_facts": "查询台账", "delegate": "子任务阅读", "load_skill": "加载方法",
+    "query_todos": "查询待办", "query_facts": "查询台账", "query_unconfirmed": "查询新读到的事", "delegate": "子任务阅读", "load_skill": "加载方法",
     "find_meetings": "查找会议", "read_meeting": "读取会议", "query_people": "查询人员",
     "propose_ledger_changes": "整理入库建议", "preview_edit": "生成修改预览",
     "write_file": "准备写文件", "edit_file": "准备改文件", "delete_file": "准备移走文件", "list_file_changes": "查询文件改动",
@@ -884,7 +884,7 @@ _INTERNAL_FIELDS = re.compile(
     r"updated_from|updated_to|created_at|updated_at|in_transcript|from_time|to_time|next_offset|"
     r"total_chars|path_date|root_alias|model_read|files_with_hits|transcript_lines|summary_truncated|content_truncated|"
     # Tool names are internal too; users should read plain Chinese.
-    r"list_directory|find_files|read_document|search_text|workspace_status|preview_edit|write_file|edit_file|delete_file|list_file_changes|query_todos|query_facts|"
+    r"list_directory|find_files|read_document|search_text|workspace_status|preview_edit|write_file|edit_file|delete_file|list_file_changes|query_todos|query_facts|query_unconfirmed|"
     r"query_people|find_meetings|read_meeting|propose_ledger_changes|schedule_task|ask_user|update_plan|"
     r"load_skill|delegate|start_background_task)\b",
     re.ASCII,
@@ -1000,6 +1000,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
                   progress=None, budget: Budget | None = None, continuation: dict | None = None,
                   question_id: int | None = None, ai_text: str = "") -> Reply:
     import agent_tools  # registers tools
+    import briefing
     import meetings
     agent_tools.ensure_registered()
     if continuation:
@@ -1034,7 +1035,9 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         system = build_system(ctx, role_text=role_text, sender_info=sender_info, assumptions=assumptions,
                               overview=overview, projects=agent_tools.visible_projects(ctx),
                               meeting_overview=meeting_overview, profile=profile,
-                              checklist=onboarding.prompt_section(user, project, chat_type),
+                              checklist="\n\n".join(filter(None, [
+                                  onboarding.prompt_section(user, project, chat_type),
+                                  briefing.prompt_section(user, chat_type)])),
                               personal=memory.prompt_section(user, project, chat_type))
         if summary:
             system += "\n\n---\n" + summary
