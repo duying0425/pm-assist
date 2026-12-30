@@ -17,6 +17,7 @@ import agent_tools
 import agent_work
 import candidates
 import chat as chat_mod
+import claims
 import db
 import workspace
 
@@ -575,6 +576,14 @@ class ConversationFlowTests(unittest.TestCase):
             self.assertEqual(chat_mod.sanitize_execution_claims(text), text)
         for text in ("我已经帮你记录好了", "已为你保存这条待办", "已写入台账", "我会记住"):
             self.assertIn("提示", chat_mod.sanitize_execution_claims(text))
+
+    def test_what_counts_as_saying_it_was_done(self):
+        for text in ("记下了：甲是接口人。", "三件都记下了。", "好的，已经帮你关掉了", "已发出三张待审建议卡：", "确认卡已经发出",
+                     "已给你发了一张确认卡片", "我已经帮你记录好了"):
+            self.assertTrue(claims.this_turn(text), text)
+        for text in ("系统中已有王海。", "会上说周四寄，已经改好了包装。", "还没有发卡片", "要记的话点一下卡片", "客户已发出样品，周四到",
+                     "有要更新的会发卡片问你", "报价单已经发给客户", "三件都没有记下来"):
+            self.assertFalse(claims.this_turn(text), text)
 
     def test_a_card_it_never_sent_is_not_claimed(self):
         said = "已发出两张待审建议卡，点「入库」就行。"
