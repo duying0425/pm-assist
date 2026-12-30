@@ -110,17 +110,19 @@ class SurfaceTests(unittest.TestCase):
         pm = command("pm", "719")
         self.assertIn(f"已关闭 #{self.risk}", main._handle_admin_risk(["close", str(self.risk)], pm))
         self.assertEqual("resolved", db.get_fact(self.risk)["status"])
-        self.assertIn("已新增", main._handle_admin_risk(["add", "issue", "high", "接口", "延期", "|", "等对方"], pm))
-        added = db.list_facts(type_="issue", project="719")[0]
+        self.assertIn("已新增", main._handle_admin_risk(["add", "dependency", "high", "接口", "延期", "|", "等对方"], pm))
+        added = db.list_facts("dependency", project="719")[0]
         self.assertEqual(("接口 延期", "等对方", "high"), (added["title"], added["body"], added["priority"]))
+        main._handle_admin_risk(["add", "issue", "high", "连不上"], pm)                # 不认得的类型记成风险问题
+        self.assertEqual("连不上", db.list_facts("risk", project="719")[-1]["title"])
 
     def test_legacy_admin_entry_commands_are_fact_commands(self):
         db.update_user("admin", project="719")
         self.assertIn("已归档", main._handle_admin(f"/admin disable {self.risk}", "admin", "719"))
         self.assertEqual("archived", db.get_fact(self.risk)["status"])
-        self.assertIn("（719）", main._handle_admin("/admin add note 笔记 [风险]供货慢", "admin", "719"))
-        note = db.list_facts(type_="risk", project="719")[0]
-        self.assertEqual(("笔记", "[风险]供货慢"), (note["title"], note["body"]))
+        self.assertIn("（719）", main._handle_admin("/admin add note 笔记 供货慢", "admin", "719"))
+        note = db.list_facts("knowledge", project="719")[0]
+        self.assertEqual(("笔记", "供货慢"), (note["title"], note["body"]))
 
     def test_detail_buttons_show_the_card_to_whoever_got_it(self):
         risk = ledger_cards.detail({"action": "view_risk_detail", "id": self.risk}, "member", "", None)

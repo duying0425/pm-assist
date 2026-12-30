@@ -23,6 +23,7 @@ import threading
 import access
 import candidates
 import db
+import fact_kinds
 import onboarding
 import ops
 import people
@@ -39,7 +40,6 @@ ROWS = 5              # 简报每节最多列几条，其余只给总数
 RECENT_DAYS = 14      # 会议和决定看最近几天
 AHEAD_DAYS = 30       # 里程碑看未来几天（过期没完成的也列）
 VALID = timedelta(days=1)     # 确认卡多久内有效
-RISKS = ("risk", "issue", "blocker", "dependency")
 _LOCK = threading.Lock()      # 交接逐个处理：重复点击只生效一次（单进程部署）
 
 
@@ -235,7 +235,7 @@ def brief_lines(project: str, user: dict, previous: dict | None = None, moved: l
     lines += ["", "**关键干系人**", *(who[:ROWS * 2] or ["还没有登记。"])]
     if placed := stakeholders.unit_lines(project, viewer, unplaced=False):
         lines += ["", "**参与单位**", *placed[:ROWS]]
-    lines += _section("在用的风险和问题", db.query_facts(project, types=list(RISKS), limit=ROWS),
+    lines += _section("在用的风险问题和依赖", db.query_facts(project, types=list(fact_kinds.RISKS), limit=ROWS),
                       lambda row: _entry(row, "事项 #", today))
     lines += _section(f"近 {AHEAD_DAYS} 天的里程碑（含过期的）", db.query_facts(
         project, types=["milestone"], due_to=(today + timedelta(days=AHEAD_DAYS)).isoformat(), sort="due", limit=ROWS),

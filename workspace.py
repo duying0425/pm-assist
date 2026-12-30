@@ -83,7 +83,7 @@ _WORKSPACE_ADMIN_HELP = (
 FIELD_LABELS = {
     "id": "记录编号", "name": "项目名称", "description": "项目说明", "active": "启用状态",
     "title": "标题", "body": "正文", "status": "业务状态", "owner": "负责人",
-    "priority": "优先级", "due_date": "截止日期", "type": "类别", "dimension": "维度",
+    "priority": "优先级", "due_date": "截止日期", "type": "类别",
     "project": "所属项目", "updated_at": "更新时间",
 }
 _KINDS = {

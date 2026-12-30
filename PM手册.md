@@ -1,6 +1,6 @@
 # PM 助手操作手册
 
-> 适用版本：v1.40.0
+> 适用版本：v1.41.0
 >
 > 面向：东软睿驰自动驾驶团队项目经理、项目成员
 
@@ -210,16 +210,14 @@
 你知道有个问题需要认真追踪，直接命令：
 
 ```
-/risk add issue high 充电模块标定数据与客户测试结果不一致 | 客户内部测试与我们标定结果有偏差，需定位根因，若未解决将影响Q3里程碑验收
+/risk add risk high 充电模块标定数据与客户测试结果不一致 | 客户内部测试与我们标定结果有偏差，需定位根因，若未解决将影响Q3里程碑验收
 ```
 
 格式是：`/risk add [类型] [优先级] [标题] | [描述]`
 
 **类型**：
-- `risk` — 潜在风险（还没发生但可能发生）
-- `issue` — 已经在发生的问题
-- `blocker` — 严重阻塞，项目推不下去了
-- `dependency` — 依赖外部交付，你在等别人
+- `risk` — 风险问题：可能出事的、已经出事的、卡住推不下去的
+- `dependency` — 依赖：等别人给资料、接口或答复
 
 **优先级**：`high` / `medium` / `low`
 
@@ -619,7 +617,7 @@ PM 助理可以接到 claude.ai、Claude Code、Codex 这类支持 MCP 的 AI �
 | 场景 | 命令 |
 |------|------|
 | 查看风险列表 | `/risk list` |
-| 新建风险 | `/risk add [risk\|issue\|blocker\|dependency] [high\|medium\|low] 标题 \| 描述` |
+| 新建风险 | `/risk add [risk\|dependency] [high\|medium\|low] 标题 \| 描述` |
 | 查看详情 | `/risk show [ID]` |
 | 关闭风险 | `/risk close [ID]` |
 

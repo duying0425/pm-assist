@@ -19,8 +19,8 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
                         attributes={"aliases": ["老李"], "domain": "样品"})
         db.add_org_unit("person", "目录独立人员", parent_id=team)
         db.add_org_unit("company", "公司目录客户")
-        db.add_fact("team", "719 项目某团队", "联系人李四", project="719")
-        db.add_fact("client", "他项目客户", "联系人李四", project="other")
+        db.add_fact("knowledge", "719 项目某团队", "联系人李四", project="719")
+        db.add_fact("knowledge", "他项目客户", "联系人李四", project="other")
         db.add_fact("risk", "无关风险", "联系人李四", project="719")
 
     def ctx(self, who="pm", chat_type="p2p", project=None):
@@ -32,7 +32,7 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
         data = await agent._execute(agent.Call("test", tool, json.dumps(args)), ctx or self.ctx())
         return json.loads(data["content"])
 
-    async def test_alias_lookup_lists_team_roles_and_visible_facts_without_open_id(self):
+    async def test_alias_lookup_lists_team_roles_and_knowledge_without_open_id(self):
         self.assertEqual({"李四", "老李"}, people.names_for(" 老李 "))
         out = await self.call(name="老李")
         person = out["people"][0]
@@ -43,7 +43,7 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("member", person["role"])
         self.assertEqual("719", person["project"])
         self.assertEqual(["org_units", "users"], person["source"])
-        self.assertEqual(["719 项目某团队"], [row["name"] for row in out["teams"]])
+        self.assertEqual(["719 项目某团队"], [row["title"] for row in out["notes"]])
         raw = json.dumps(out, ensure_ascii=False)
         self.assertNotIn("open_id", raw)
         self.assertNotIn("feishu_id", raw)
@@ -52,6 +52,19 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, team["total"])
         self.assertEqual(2, len(team["people"]))
         self.assertTrue(team["hint"])
+
+    async def test_people_are_found_by_what_they_do_in_the_project(self):
+        import stakeholders
+        person = next(row["id"] for row in db.list_org_units("person") if row["name"] == "目录独立人员")
+        stakeholders.link("719", person, {"role": "核心成员", "side": "内部", "duty": "感知团队负责人，兼架构师"}, source="manual")
+        db.add_fact("knowledge", "感知团队的分工", "三个模块", project="719")
+        for args, notes in (({"team": "感知团队"}, ["感知团队的分工"]), ({"name": "架构师"}, []), ({"name": "目录独立人员"}, [])):
+            out = await self.call(**args)
+            self.assertEqual(["目录独立人员"], [row["name"] for row in out["people"]], args)
+            self.assertEqual("感知团队负责人，兼架构师", out["people"][0]["project_roles"][0]["duty"])
+            self.assertEqual(notes, [row["title"] for row in out["notes"]])
+        self.assertEqual([], (await self.call())["notes"])                       # 没说找谁时不把项目知识都带出来
+        self.assertEqual([], (await self.call(ctx=self.ctx("other-pm"), name="架构师"))["people"])   # 别的项目的角色看不到
 
     async def test_project_and_role_scopes_in_private_and_group(self):
         db.update_user("admin", project="719")

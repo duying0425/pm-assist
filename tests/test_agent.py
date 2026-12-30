@@ -179,7 +179,7 @@ class AgentHarnessTests(unittest.TestCase):
         self.assertEqual(denied["error"], "no_permission")
         db.add_fact("risk", "样品风险", "延期", project="719")
         milestone = db.add_fact("milestone", "样品交付", "12 月", project="719", due_date="2026-12-12")
-        _, api = self.ask([reply(calls=[("query_facts", {"type": "risk"}), ("query_facts", {"dimension": "schedule"})]),
+        _, api = self.ask([reply(calls=[("query_facts", {"type": "risk"}), ("query_facts", {"type": "milestone"})]),
                            reply("只能看里程碑")], who="member")
         self.assertEqual(self.tools_offered(api), {"query_facts", "query_people", "search_conversations",
                                                    "read_conversation"})

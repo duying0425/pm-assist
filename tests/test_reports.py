@@ -71,7 +71,7 @@ class InputTests(unittest.TestCase):
         todo = db.add_todo("催供应商", project="719", source_fact_id=risk)
         db.add_fact("risk", "别的项目", "", project="other")
         inp = reports.build_input("719", budget=3000)
-        self.assertTrue(inp.text.index(f"F{risk} [风险]") < inp.text.index("背景资料"))   # 高优先级在前
+        self.assertTrue(inp.text.index(f"F{risk} [风险问题]") < inp.text.index("背景资料"))   # 高优先级在前
         self.assertIn(f"T{todo} [待办]", inp.text)
         self.assertIn(f"来源:F{risk}", inp.text)
         self.assertNotIn("别的项目", inp.text)
@@ -370,7 +370,7 @@ class SimilarHintTests(unittest.TestCase):
         self.assertIsNone(self.similar({"kind": "new_fact", "type": "risk", "title": "B 样芯片供货可能延期"}))
         self.assertEqual(f"#{self.risk}", self.similar({"kind": "new_fact", "type": "risk",
                                                         "title": "A样芯片供货可能延期"})["ref"])
-        self.assertIsNone(self.similar({"kind": "new_fact", "type": "issue", "title": "A 样芯片供货可能延期"}))
+        self.assertIsNone(self.similar({"kind": "new_fact", "type": "dependency", "title": "A 样芯片供货可能延期"}))
 
     def test_groups_and_marks(self):
         self.assertTrue(similarity.compatible("BSP 交付", "719 BSP 交付"))

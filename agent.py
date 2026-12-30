@@ -648,7 +648,7 @@ AGENT_RULES = """## 工作方式
 LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 - 用户明确要你记一条（"加个待办""帮我记""记一下"）时，直接按用户原话提待审建议，不要先查。负责人默认是用户本人；
   句子里的人名、文件名都是要记的内容，不用 query_people 或检索文件去核实。截止日期说不准就留空，用户可以在卡片上改。
-- 用户本次明确陈述了可入库的信息：职责分工、里程碑或截止日期、风险/问题/阻塞/依赖、已有事项或待办的进展、客户决策或组织变动，或明确要求"加个待办""帮我记"。
+- 用户本次明确陈述了可入库的信息：职责分工、里程碑或截止日期、风险问题、依赖、已有事项或待办的进展、客户决策或组织变动，或明确要求"加个待办""帮我记"。
 - 从材料中提取出属于用户或团队的新行动项，并且用户想把它们记下来时。
 - 项目框架信息（定位、客户、阶段、目标、范围、关注点等）用 update_profile 提；用户说了某人在本项目担任什么角色时才用 link_person 提，
   只是在待办里提到某人不算。这些都不记成事项。
@@ -721,8 +721,7 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
     if ctx.role == "pm":
         sections.append(AGENT_RULES.replace(_WRITE_RULE, write_rule(ctx)))
         sections.append(LEDGER_RULES)
-        if fact_kinds.on(ctx.project):
-            sections.append(fact_kinds.CHAT_RULE)
+        sections.append(fact_kinds.CHAT_RULE)
         files = file_rules(ctx)
         if files:
             sections.append(files)
@@ -1053,15 +1052,15 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
     if continuation:
         messages, history_end, meeting_refs = await asyncio.to_thread(_restore_continuation, ctx, continuation, permissions)
     else:
-        dims = access.fact_dimensions(user, chat_type)
+        types = access.fact_types(user, chat_type)
         assumptions = db.get_assumptions_context(project)
         unbound = access.is_unbound(project)
-        overview = "" if unbound else db.get_context_overview(project, dims)
-        if CONTEXT_MODE.get() == "full" and dims is None and not unbound:
+        overview = "" if unbound else db.get_context_overview(project, types)
+        if CONTEXT_MODE.get() == "full" and types is None and not unbound:
             # Rollback switch: the v1.7 style full ledger in the prompt, tools still available.
             context = db.get_full_context(project)
-            overview = "\n\n".join(filter(None, [overview, context.get("risks", ""), context.get("schedule", ""),
-                                                 context.get("todos", ""), context.get("decisions", "")]))
+            overview = "\n\n".join(filter(None, [overview, *(context[key] for key in (
+                "risks", "schedule", "todos", "decisions", "knowledge"))]))
         meeting_overview = meetings.overview(user, today=today_date()) if access.offers_meeting_tools(user, chat_type) else ""
         profile = "" if unbound else project_profile.for_consumer(
             project, "agent", access.profile_viewer(user, project, chat_type))

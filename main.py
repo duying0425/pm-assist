@@ -30,6 +30,7 @@ import chat
 import commands
 import db
 import due_reminder
+import fact_kinds
 import feishu
 import file_changes
 import views
@@ -76,15 +77,6 @@ log = logging.getLogger(__name__)
 
 _VERSION = (Path(__file__).parent / "VERSION").read_text().strip()
 
-_TYPE_LABELS = {
-    "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
-    "milestone": "里程碑", "decision": "决策", "team": "人员",
-    "client": "客户", "org": "组织", "process": "流程", "knowledge": "知识",
-}
-_DIM_LABELS = {
-    "risk": "风险维度", "schedule": "进度维度", "decision": "决策维度",
-    "resource": "资源维度", "stakeholder": "相关方维度", "scope": "范围维度", "system": "系统",
-}
 _PRIO_LABELS = {"high": "高", "medium": "中", "low": "低"}
 _STATUS_LABELS = {"active": "open", "resolved": "resolved", "archived": "archived"}
 _CONF_LABELS = {"universal": "铁律", "common": "通常", "assumed": "推测"}
@@ -1459,8 +1451,8 @@ async def _handle_admin_fact_decompose(text: str, chat_id: str = "", requested_b
     fact = db.get_fact(fact_id)
     if not fact:
         return f"找不到 fact #{fact_id}"
-    if fact["dimension"] != "risk":
-        return f"#{fact_id} 不是风险类型（dimension={fact['dimension']}），仅支持分解 risk/issue/blocker/dependency"
+    if fact["type"] not in fact_kinds.RISKS:
+        return f"#{fact_id} 是{fact_kinds.LABELS.get(fact['type'], fact['type'])}，只能分解风险问题（risk）和依赖（dependency）"
     todos = await ai_client.decompose_risk(fact)
     if not todos:
         return "AI 未能分解出待办事项，请检查条目内容是否足够具体"
@@ -1774,7 +1766,7 @@ def _handle_admin_risk(args: list[str], principal: ops.Principal) -> str | dict:
 
         if sub == "add" and len(args) >= 4:
             # /risk add [type] [priority] [title] | [description]
-            type_ = args[1] if args[1] in ("risk", "issue", "blocker", "dependency") else "risk"
+            type_ = args[1] if args[1] in fact_kinds.RISKS else "risk"
             priority = args[2] if args[2] in ledger.PRIORITIES else "medium"
             title, _, desc = " ".join(args[3:]).partition("|")
             title = title.strip()
@@ -1806,7 +1798,7 @@ def _handle_admin_fact(args: list[str], principal: ops.Principal) -> str:
             multi_project = len({r["project"] for r in rows if r["project"]}) > 1
             lines = []
             for r in rows:
-                label = _TYPE_LABELS.get(r["type"], r["type"])
+                label = fact_kinds.LABELS.get(r["type"], r["type"])
                 status = _STATUS_LABELS.get(r["status"], r["status"])
                 prio = f"·{_PRIO_LABELS[r['priority']]}" if r["priority"] in _PRIO_LABELS else ""
                 owner = f"（{r['owner']}）" if r["owner"] else ""
@@ -1821,7 +1813,7 @@ def _handle_admin_fact(args: list[str], principal: ops.Principal) -> str:
             if sub == "show":
                 row = ops.call("fact.show", {"id": fid}, every)["item"]
                 return "\n".join([
-                    f"#{row['id']} [{_TYPE_LABELS.get(row['type'], row['type'])}·"
+                    f"#{row['id']} [{fact_kinds.LABELS.get(row['type'], row['type'])}·"
                     f"{_STATUS_LABELS.get(row['status'], row['status'])}] {row['title']}",
                     f"优先级：{_PRIO_LABELS.get(row['priority'], row['priority'] or '—')}",
                     f"负责人：{row['owner'] or '—'}",
@@ -1864,7 +1856,8 @@ def _handle_admin_block(cmd: str, parts: list[str], text: str, principal: ops.Pr
         return _handle_admin_fact(["list", "all"], principal)
     if cmd == "add":
         _, _, category, title, content = text.split(None, 4)
-        return _handle_admin_fact(["add", db.category_type(category, content), title, "|", content], principal)
+        return _handle_admin_fact(["add", category if category in ledger.FACT_TYPES else "knowledge", title, "|", content],
+                                  principal)
     if not parts[2].isdigit():
         return "ID 必须是数字"
     if cmd == "update":
@@ -2197,7 +2190,7 @@ def _handle_admin_stats() -> str:
             user_lines.append(s)
     # facts 统计
     fact_summary = {r["type"]: r["cnt"] for r in stats["facts"]}
-    risk_cnt = sum(fact_summary.get(t, 0) for t in ("risk", "issue", "blocker", "dependency"))
+    kinds = " | ".join(f"{kind.label}：{fact_summary.get(kind.name, 0)}" for kind in fact_kinds.KINDS)
     # todos 统计
     todo_summary = {r["status"]: r["cnt"] for r in stats["todos"]}
     lines = [
@@ -2205,9 +2198,8 @@ def _handle_admin_stats() -> str:
         f"项目数：{stats['project_count']} 个（活跃）",
         "用户：",
         *user_lines,
-        f"知识库（active）：{sum(fact_summary.values())} 条",
-        f"  风险/问题：{risk_cnt} | 里程碑：{fact_summary.get('milestone', 0)}"
-        f" | 决策：{fact_summary.get('decision', 0)} | 知识：{fact_summary.get('knowledge', 0)}",
+        f"事项（active）：{sum(fact_summary.values())} 条",
+        f"  {kinds}",
         f"待办：open {todo_summary.get('open', 0)} | done {todo_summary.get('done', 0)}"
         f" | cancelled {todo_summary.get('cancelled', 0)}",
         f"最近洗盘：{stats['last_review']}",
@@ -2232,7 +2224,7 @@ _RISK_HELP = (
     "- `/risk reopen [ID]` 重开风险\n"
     "- `/risk owner [ID] [姓名]` 设置负责人\n"
     "- `/risk add [类型] [优先级] [标题] [| 描述]` 新增风险\n"
-    "  类型可用 `risk|issue|blocker|dependency`，优先级可用 `high|medium|low`"
+    "  类型可用 `risk`（风险问题）、`dependency`（依赖），优先级可用 `high|medium|low`"
 )
 _TODO_HELP = (
     "**待办事项**\n\n"
@@ -2301,8 +2293,8 @@ _ADMIN_FACT_HELP = (
     "状态 `open` 等同于 `active`，`closed` 等同于 `resolved`\n"
     "- `/admin fact archive [ID]` 归档条目\n"
     "- `/admin fact delete [ID]` 删除条目\n"
-    "- `/admin fact add [类型] [标题] [| 正文]` 新增条目。常用类型包括 "
-    "`risk|issue|blocker|dependency|milestone|decision|team|client|knowledge|process|org`\n"
+    "- `/admin fact add [类型] [标题] [| 正文]` 新增条目。类型可用 "
+    "`risk|dependency|milestone|decision|knowledge`\n"
     "- `/admin fact decompose [ID]` 用 AI 将风险拆成待审建议（新增待办），在卡片上入库后成为待办"
 )
 _ADMIN_REVIEW_HELP = (
@@ -2326,7 +2318,7 @@ _ADMIN_ASSUMPTION_HELP = (
 _ADMIN_BLOCK_HELP = (
     "**旧版知识条目命令**\n\n"
     "- `/admin list` 列出条目\n"
-    "- `/admin add [类别] [标题] [正文]` 新增条目，标题使用单个词\n"
+    "- `/admin add [类别] [标题] [正文]` 新增条目，标题使用单个词；类别可用 `risk|dependency|milestone|decision|knowledge`，写别的记成 `knowledge`\n"
     "- `/admin update [ID] [正文]` 更新正文，正文使用单个词\n"
     "- `/admin disable [ID]` 禁用条目\n"
     "- `/admin enable [ID]` 启用条目\n"
@@ -2585,8 +2577,8 @@ def _add_note(note: str, project: str | None) -> int:
     return db.add_fact("knowledge", f"笔记#{db.count_notes() + 1}", note, source="manual", project=project)
 
 
-@commands.command("note", level=commands.STAFF, summary="快速记录笔记到知识库", free_text=True,
-                  help=_NOTES_HELP + "- `/note [内容]` 快速记录笔记到知识库", needs_bound_project=True)
+@commands.command("note", level=commands.STAFF, summary="快速记一条项目知识", free_text=True,
+                  help=_NOTES_HELP + "- `/note [内容]` 快速记一条项目知识", needs_bound_project=True)
 async def _cmd_note(inv: commands.Invocation):
     if not inv.rest:
         return inv.usage

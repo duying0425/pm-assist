@@ -24,6 +24,7 @@ import absorb
 import ai_client
 import candidates
 import db
+import fact_kinds
 import project_profile
 import reconcile
 import settings
@@ -61,10 +62,7 @@ _MODE_ALIASES = {
 CHANGE_KINDS = ("update_fact", "update_todo", "merge_fact", "merge_todo", "new_todo", "new_fact")
 _ADD_KINDS = ("new_todo", "new_fact")
 _LIST_CAP = 20            # 疑似重复的组、待审的新增、近期关闭的待办：各最多列几行
-_NEW_FACT_TYPES = ("risk", "issue")
 
-_TYPE_ZH = {"risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖", "milestone": "里程碑",
-            "decision": "决策", "team": "人员", "client": "客户", "org": "组织", "process": "流程", "knowledge": "知识"}
 _PRIO_ZH = {"high": "高", "medium": "中", "low": "低"}
 _BODY_CHARS = 200
 
@@ -91,7 +89,7 @@ class Input:
 
 
 def _fact_lines(row: dict) -> str:
-    meta = [f"[{_TYPE_ZH.get(row['type'], row['type'])}]"]
+    meta = [f"[{fact_kinds.LABELS.get(row['type'], row['type'])}]"]
     meta += [f"{label}:{value}" for label, value in (
         ("优先级", _PRIO_ZH.get(row["priority"], row["priority"])), ("负责人", row["owner"]),
         ("截止", row["due_date"]), ("更新", (row["updated_at"] or "")[:10])) if value]
@@ -205,7 +203,7 @@ def _usable_changes(changes) -> list[dict]:
     for item in changes if isinstance(changes, list) else []:
         if not isinstance(item, dict) or item.get("kind") not in CHANGE_KINDS:
             continue
-        if item["kind"] == "new_fact" and item.get("type") not in _NEW_FACT_TYPES:
+        if item["kind"] == "new_fact" and item.get("type") != "risk":
             continue
         usable.append(item)
     return usable[:MAX_CHANGES.get()]

@@ -130,9 +130,9 @@ class GroupChatTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(who=who):
                 user = db.get_user(who)
                 self.assertEqual("member", access.ledger_viewer(user, "group"))
-                self.assertEqual(access.MEMBER_DIMENSIONS, access.fact_dimensions(user, "group"))
-        self.assertIsNone(access.fact_dimensions(db.get_user("pm"), "p2p"))
-        self.assertEqual(access.MEMBER_DIMENSIONS, access.fact_dimensions(db.get_user("member"), "p2p"))
+                self.assertEqual(("milestone", "knowledge"), access.fact_types(user, "group"))
+        self.assertIsNone(access.fact_types(db.get_user("pm"), "p2p"))
+        self.assertEqual(("milestone", "knowledge"), access.fact_types(db.get_user("member"), "p2p"))
 
     def test_query_facts_in_group_refuses_risks_even_for_the_pm(self):
         db.set_chat_binding("group", "719")

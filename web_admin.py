@@ -152,7 +152,7 @@ def api_stats(user: dict = Depends(staff_user)):
     stats = db.get_system_stats(None if allowed is None else sorted(allowed))
     counts = Counter({fact_kinds.TODO.name: sum(row["cnt"] for row in stats["todos"] if row["status"] == "open")})
     for row in stats["facts"]:
-        counts[fact_kinds.of(row["type"]).name] += row["cnt"]
+        counts[row["type"]] += row["cnt"]
     return {**stats, "kinds": [{**kind, "cnt": counts[kind["name"]]} for kind in fact_kinds.described()]}
 
 

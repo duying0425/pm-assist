@@ -28,8 +28,7 @@ import fact_kinds
 import similarity
 import workspace
 
-FACT_TYPES = ["risk", "issue", "blocker", "dependency", "milestone", "decision", "process",
-              "knowledge", "team", "client", "org"]
+FACT_TYPES = list(fact_kinds.TYPES)
 PRIORITIES = ("high", "medium", "low")
 UPDATE_FIELDS = ("owner", "priority", "due_date", "status", "note")  # note：在正文末尾追加一行带日期的进展
 STATUSES = {"fact": ("active", "resolved", "archived"), "todo": ("open", "done", "cancelled")}
@@ -331,7 +330,7 @@ def _todo_validate(op: str, raw: dict, project: str) -> dict:
             if not fact or (project and fact["project"] != project):
                 raise ValueError(f"{link}={raw[link]} 不是本项目的事项")
             clean[link] = int(number)
-    if fact_kinds.on(project) and not ("source_fact_id" in clean or "plan_id" in clean):
+    if not ("source_fact_id" in clean or "plan_id" in clean):
         said = clean["title"], clean["body"]     # 正文没提编号时看理由：洗盘在理由里写依据的编号
         clean.update(fact_kinds.link_from_text(project, *(said if fact_kinds.mentioned(*said) else (raw.get("reason"),))))
     action = _meeting_action(raw)
@@ -391,8 +390,7 @@ def _todo_similar(op: str, payload: dict, project: str) -> dict | None:
 def near(target_type: str, title: str, project: str, *, fact_type: str = "") -> dict | None:
     """要新建的条目和本项目在用的哪条像：{"ref", "note"} 或 None。人手建条目、外部接口用它提个醒，不拦。"""
     rows = (db.list_todos(status="open", project=project) if target_type == "todo"
-            else [row for type_ in fact_kinds.alike(fact_type, project)
-                  for row in db.list_facts(type_, status="active", project=project)])
+            else db.list_facts(fact_type, status="active", project=project))
     return _near_entry(target_type, title, rows)
 
 
@@ -423,7 +421,7 @@ def _fact_validate(op: str, raw: dict, project: str) -> dict:
     clean = _new_entry(raw, default_priority="")
     if raw.get("type") not in FACT_TYPES:
         raise ValueError("type 取值：" + "、".join(FACT_TYPES))
-    clean["type"] = fact_kinds.entry_type(raw["type"], project)
+    clean["type"] = raw["type"]
     if op == "supersede":
         # 替代不覆盖：新条目引用旧编号，旧条目归档（温故知新.md 第 3 节）
         old = _existing("fact", raw, project)

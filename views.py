@@ -3,7 +3,7 @@
 一张视图是普通的 dict，能原样存进发件箱、经 JSON 给网页端::
 
     {"view": 1, "title": "💡 待审建议 · 719（3 项待确认）", "tone": "blue", "share": False,
-     "blocks": [{"type": "heading", "text": "⚠️ 风险 / 问题"},
+     "blocks": [{"type": "heading", "text": "⚠️ 风险问题 / 依赖"},
                 {"type": "item", "text": "**…**\\n…", "actions": [{"label": "入库", "style": "primary",
                                                                    "value": {"action": "candidate_approve", "id": 7}}]},
                 {"type": "divider"},

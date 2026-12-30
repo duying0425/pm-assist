@@ -377,9 +377,9 @@ def _switched_off(project: str) -> bool:
 # ── 从台账起草（不调模型） ─────────────────────────────────────────
 
 # 档案栏目 -> 项目预设、知识和决策条目的标题里出现哪些词时，把内容当作这一栏的草稿
-_FIELD_CLUES = {"goals": ("目标", "验收标准"), "deliverables": ("交付物", "交付内容", "交付清单"),
+_FIELD_CLUES = {"client": ("客户单位",), "goals": ("目标", "验收标准"), "deliverables": ("交付物", "交付内容", "交付清单"),
                 "scope_out": ("不做", "范围外", "不包含"), "glossary": ("术语", "简称", "缩写")}
-_FIELD_TYPES = ("knowledge", "decision", "process")
+_FIELD_TYPES = ("knowledge", "decision")
 
 
 def ledger_draft(project: str, view: Assessment, now: datetime) -> drafting.Draft:
@@ -397,8 +397,6 @@ def ledger_draft(project: str, view: Assessment, now: datetime) -> drafting.Draf
             results[source] = {"profile": rows, "people": list(persons)}
 
     add("项目描述", record["updated_at"], profile=[("summary", record["description"], "")])
-    for fact in db.list_facts("client", project=project):
-        add(f"台账 #{fact['id']}", fact["updated_at"], profile=[("client", fact["title"], fact["title"])])
     if view.phase:
         add("里程碑和会议", today.isoformat(), profile=[("phase", view.phase, view.phase_reason)])
     known = [(f"台账 #{row['id']}", row) for kind in _FIELD_TYPES for row in db.list_facts(kind, project=project)]
@@ -409,7 +407,7 @@ def ledger_draft(project: str, view: Assessment, now: datetime) -> drafting.Draf
     for source, row in known:
         lines = [line.strip(" -•*·\t") for line in (row["body"] or row["title"]).splitlines()]
         add(source, row["updated_at"], profile=[
-            (key, [line for line in lines if line], row["title"]) for key, words in _FIELD_CLUES.items()
+            (key, "\n".join(filter(None, lines)), row["title"]) for key, words in _FIELD_CLUES.items()
             if any(word in row["title"] for word in words)])
     index = people.NameIndex.build()      # 对不上组织结构的负责人不提，免得把「软件组」之类建成人
     add("台账负责人", today.isoformat(), persons=[

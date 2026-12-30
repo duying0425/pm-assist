@@ -668,7 +668,7 @@ async function saveMemForm(){
     if(milestone)Object.assign(data,{source_fact_id:0,plan_id:fact.id});
     else if(old.ref||fact)Object.assign(data,{source_fact_id:fact?fact.id:0},fact&&old.source_fact_id&&old.plan_id?{}:{plan_id:0});  // 另外还挂着里程碑的，里程碑不动
   }
-  if(!todo&&now.kind!==old.kind||!old.ref&&!todo)data.type=now.kind;   // 改别的字段时不动原来的细分类型
+  if(!todo)data.type=now.kind;
   if(old.ref)await api('PATCH',memPath(old),data);
   else await api('POST',todo?'/todos':'/facts',{...data,project:now.project});
   await loadMemory();

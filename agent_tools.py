@@ -32,7 +32,6 @@ import settings
 import workspace
 
 FACT_TYPES = ledger.FACT_TYPES
-DIMENSIONS = ["risk", "schedule", "decision", "resource", "stakeholder", "scope"]
 READ_ONLY_TOOLS = ("list_directory", "find_files", "read_document", "search_text", "query_todos",
                    "query_facts", "query_unconfirmed", "find_meetings", "read_meeting", "query_people", "update_plan")
 _PROJECT = {"type": "string", "description": "项目名。留空表示当前会话的默认项目。"}
@@ -501,11 +500,10 @@ def query_todos(args, ctx):
 
 
 @tool("query_facts",
-      "查询项目事项台账（facts 表：风险、问题、阻塞、依赖、里程碑、决策、流程、人员、客户、组织、知识），"
-      "可按 ID、类型、维度、状态、负责人、关键词、截止或更新时间过滤。返回 items（含 id、type、title、status、priority、"
+      "查询项目事项台账：风险问题（risk）、依赖（dependency）、里程碑（milestone）、决策（decision）、项目知识（knowledge），"
+      "可按 ID、类型、状态、负责人、关键词、截止或更新时间过滤。返回 items（含 id、type、title、status、priority、"
       "owner、due_date、body 摘要）、total 和查了哪些项目。查一条的完整正文时传 id。",
       {"id": {"type": "integer"}, "type": {"type": "string", "enum": FACT_TYPES},
-       "dimension": {"type": "string", "enum": DIMENSIONS},
        "status": {"type": "string", "enum": ["active", "resolved", "archived", "all"]},
        "owner": {"type": "string"}, "keyword": {"type": "string"},
        "due_from": _DATE, "due_to": _DATE, "updated_from": _DATE, "updated_to": _DATE,
@@ -515,7 +513,7 @@ def query_todos(args, ctx):
 def query_facts(args, ctx):
     args = {**args, "limit": max(1, min(100, args.get("limit", 30)))}
     return _ledger_query("fact.query", args, ctx, (
-        "id", "type", "dimension", "title", "status", "priority", "owner", "due_date", "project",
+        "id", "type", "title", "status", "priority", "owner", "due_date", "project",
         "source", "created_at", "updated_at"), (4000, 500), "#")
 
 
@@ -688,12 +686,12 @@ def forget(args, ctx):
 
 
 @tool("query_people",
-      "按姓名、别名或单位、部门、团队名查人：职务、上下级、在项目里的角色和相关方，人员带 P 编号（提人员建议时用）。"
-      "私聊默认查本人项目，群聊只查本群绑定项目。",
-      {"name": {"type": "string", "description": "姓名或别名"},
+      "按姓名、别名或单位、部门、团队名查人：职务、上下级、在各项目里的角色和职责（project_roles），人员带 P 编号（提人员建议时用）；"
+      "notes 是项目知识里写到这个人或团队的条目。私聊默认查本人项目，群聊只查本群绑定项目。",
+      {"name": {"type": "string", "description": "姓名或别名；只知道做什么的写职责，如「架构师」"},
        "team": {"type": "string", "description": "单位、部门或团队名"},
        "project": {"type": "string", "description": "项目名"},
-       "limit": {"type": "integer", "description": "人员、团队和组织合计，默认 30，最多 100"}},
+       "limit": {"type": "integer", "description": "人员、团队、组织和 notes 合计，默认 30，最多 100"}},
       offer=_people_offer, cost="high", avoid=_RECORD_ONLY)
 def query_people(args, ctx):
     user = _current_user(ctx)

@@ -168,7 +168,6 @@ class RegistryTests(unittest.TestCase):
     """迁移 chatlog_links 在 MIGRATIONS 末尾：down 后两表不在，再 up 建回且无 schema 漂移。"""
 
     def test_migration_round_trip(self):
-        self.assertEqual("chatlog_links", db.MIGRATIONS[-1][0])
         db.revert_migration("chatlog_links")
         with closing(sqlite3.connect(db.DB_PATH)) as conn:
             left = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'chatlog%'")]

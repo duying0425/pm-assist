@@ -255,7 +255,7 @@ class DraftTests(AdoptionCase):
         super().setUp()
         with db.get_conn() as conn:
             conn.execute("UPDATE projects SET description='泊车域控开发' WHERE name='719'")
-        db.add_fact("client", "星河汽车", "甲方", project="719")
+        db.add_fact("knowledge", "客户单位", "星河汽车", project="719")
         db.add_fact("milestone", "整车联调", "", project="719", due_date=day(20))
         db.add_fact("knowledge", "项目目标", "- 2027 年 6 月量产\n- 误触发率达标", project="719")
         db.set_profile_value("719", "background", ["范围外：不做高速场景"])
@@ -370,7 +370,7 @@ class PathTests(AdoptionCase):
         before = [row[:-1] for row in self.ledger()]                   # 最后一列是印证时间，资料里又提到的会更新
         run, card = self.offered()
         self.assertEqual("C", run["results"]["assessment"]["kind"])
-        self.assertIn("台账里没有今天以后的里程碑、在跟的风险或问题、做过的决定", text_of(card))
+        self.assertIn("台账里没有今天以后的里程碑、在跟的风险问题或依赖、做过的决定", text_of(card))
         self.assertIn("2 份没读过", text_of(card))
         self.assertEqual(adoption_cards.FILL, controls(card)["fill"]["initial_option"])
         answer = self.card_of(self.press("go", {}, card))
@@ -658,7 +658,7 @@ class EntryTests(AdoptionCase):
         self.assertEqual("先不接入（管理员 2026-12-09）", self.evaluated()["state"])
 
     def test_batches_are_scoped_to_the_project(self):
-        db.add_fact("client", "星河汽车", "", project="719")
+        db.add_fact("knowledge", "客户单位", "星河汽车", project="719")
         _, card = self.offered()
         self.ok(self.press("go", {}, card))
         self.login("other-pm", "pm")

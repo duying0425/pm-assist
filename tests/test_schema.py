@@ -6,7 +6,7 @@ from support import db
 
 # Columns init_db adds to tables created by older versions. Each must come back, defined as in a fresh database.
 MIGRATED_COLUMNS = [
-    ("facts", "dimension"), ("facts", "last_verified_at"), ("todos", "last_verified_at"),
+    ("facts", "last_verified_at"), ("todos", "last_verified_at"),
     ("projects", "updated_at"), ("projects", "aliases"), ("org_units", "manager_id"),
     ("meetings", "transcript_source_id"), ("conversations", "project"), ("conversations", "uses_files"),
     ("conversations", "trace"), ("workspace_jobs", "notified"), ("project_workspaces", "model_read"),

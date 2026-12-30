@@ -1,7 +1,9 @@
-"""「项目记忆」页和五类事项（fact_kinds.py）：待办和事项合在一页，底下仍分开存；新记的归五类只对打开了的项目生效。"""
+"""「项目记忆」页和五类事项（fact_kinds.py）：待办和事项合在一页，底下仍分开存；旧类型由迁移 five_kinds 清洗。"""
+import json
 import re
 import time
 import unittest
+from contextlib import closing
 from datetime import date
 
 from fastapi import FastAPI
@@ -15,7 +17,6 @@ import fact_kinds
 import feishu
 import ledger
 import ops
-import settings
 
 
 class PageTests(unittest.TestCase):
@@ -38,17 +39,13 @@ class PageTests(unittest.TestCase):
     def items(self, query=""):
         return {row["ref"]: row for row in self.call("GET", "/memory" + query)["items"]}
 
-    def test_every_type_has_a_kind_and_old_entries_stay_visible(self):
-        self.assertEqual(set(ledger.FACT_TYPES), {name for kind in fact_kinds.KINDS for name in kind.types})
+    def test_each_type_is_its_own_kind_in_every_status(self):
+        self.assertEqual(["risk", "dependency", "milestone", "decision", "knowledge"], ledger.FACT_TYPES)
         made = {name: db.add_fact(name, name, "", project="719") for name in ledger.FACT_TYPES}
-        db.update_fact(made["issue"], status="resolved")
+        db.update_fact(made["risk"], status="resolved")
         items = self.items()
-        self.assertEqual({"risk": "risk", "issue": "risk", "blocker": "risk", "dependency": "dependency", "milestone": "milestone",
-                          "decision": "decision", "process": "knowledge", "knowledge": "knowledge", "team": "knowledge",
-                          "client": "knowledge", "org": "knowledge"},
-                         {name: items[f"F{number}"]["kind"] for name, number in made.items()})
-        self.assertEqual("resolved", items[f"F{made['issue']}"]["status"])      # 各状态都给，页面自己筛
-        self.assertEqual("issue", db.get_fact(made["issue"])["type"])           # 看一眼不改数据
+        self.assertEqual({name: name for name in made}, {name: items[f"F{number}"]["kind"] for name, number in made.items()})
+        self.assertEqual("resolved", items[f"F{made['risk']}"]["status"])       # 各状态都给，页面自己筛
 
     def test_todos_sit_under_what_they_are_for(self):
         risk = db.add_fact("risk", "样机晚到", "", project="719")
@@ -87,7 +84,7 @@ class PageTests(unittest.TestCase):
         self.call("GET", "/memory", 403)
 
     def test_overview_counts_by_kind(self):
-        for type_ in ("risk", "blocker", "team"):
+        for type_ in ("risk", "risk", "knowledge"):
             db.add_fact(type_, type_, "", project="719")
         db.update_todo(db.add_todo("做完的", project="719"), status="done")
         db.add_todo("没做的", project="719")
@@ -105,39 +102,31 @@ class PageTests(unittest.TestCase):
 
 
 class FiveKindsTests(unittest.TestCase):
-    """项目打开 memory_five_kinds 以后新记的；没打开的（other）一切照旧。"""
+    """新记的只有五类；新待办说到了哪条事项就挂到哪条下面。"""
 
     def setUp(self):
         setup_world(self)
-        settings.update("memory_five_kinds", "1", "admin", project="719")
 
     def new(self, project="719", **item):
         return ledger.from_proposal({"title": "新的", **item}, project)
 
-    def test_new_facts_fall_into_the_five_kinds(self):
-        kinds = {name: self.new(kind="new_fact", type=name).payload["type"] for name in ledger.FACT_TYPES}
-        self.assertEqual({"risk": "risk", "issue": "risk", "blocker": "risk", "dependency": "dependency", "milestone": "milestone",
-                          "decision": "decision", "process": "process", "knowledge": "knowledge", "team": "knowledge",
-                          "client": "knowledge", "org": "knowledge"}, kinds)
-        # 归类不会让原来看不到的人看到：成员和群聊能不能查，和原来的类型一样
-        import access
-        open_ = set(access.fact_dimensions(db.get_user("member"), "p2p"))
-        for before, after in kinds.items():
-            self.assertEqual(db.TYPE_TO_DIMENSION[before] in open_, db.TYPE_TO_DIMENSION[after] in open_, before)
-        with self.assertRaisesRegex(ValueError, "type 取值"):
-            self.new(kind="new_fact", type="report")
-        self.assertEqual("blocker", self.new("other", kind="new_fact", type="blocker").payload["type"])
+    def test_only_the_five_types_are_accepted(self):
+        for type_ in ("issue", "blocker", "process", "team", "client", "org", "report"):
+            with self.assertRaisesRegex(ValueError, "type 取值"):
+                self.new(kind="new_fact", type=type_)
         pm = ops.Principal(db.get_user("pm"), "command", project="719")
-        self.assertEqual("risk", ops.call("fact.add", {"type": "issue", "title": "连不上"}, pm)["item"]["type"])
-        there = ops.Principal(db.get_user("other-pm"), "command", project="other")
-        self.assertEqual("issue", ops.call("fact.add", {"type": "issue", "title": "连不上"}, there)["item"]["type"])
+        with self.assertRaises(ops.OpError):
+            ops.call("fact.add", {"type": "issue", "title": "连不上"}, pm)
+        self.assertEqual("risk", ops.call("fact.add", {"type": "risk", "title": "连不上"}, pm)["item"]["type"])
 
-    def test_similar_entries_are_compared_across_the_kind(self):
-        for project in ("719", "other"):
-            db.add_fact("issue", "测试环境经常断网", "", project=project)
-        change = {"kind": "new_fact", "type": "blocker", "title": "测试环境经常断网"}
-        self.assertIsNotNone(ledger.similar(self.new(**change), "719"))
-        self.assertIsNone(ledger.similar(self.new("other", **change), "other"))
+    def test_risk_lists_include_dependencies(self):
+        pm = ops.Principal(db.get_user("pm"), "command", project="719")
+        made = [db.add_fact(type_, type_, "", project="719") for type_ in ("risk", "dependency", "decision")]
+        listed = ops.call("fact.query", {"kind": "risk"}, pm)["items"]
+        self.assertEqual(set(made[:2]), {row["id"] for row in listed})
+        member = ops.Principal(db.get_user("member"), "command", project="719")
+        with self.assertRaisesRegex(ops.OpError, "只能查询里程碑和项目知识"):
+            ops.call("fact.query", {"kind": "risk"}, member)
 
     def test_new_todos_are_linked_when_they_name_one_entry(self):
         risk = db.add_fact("risk", "样机晚到", "", project="719")
@@ -154,37 +143,97 @@ class FiveKindsTests(unittest.TestCase):
                 change = self.new(kind="new_todo", **item)
                 self.assertEqual(expected, {key: change.payload[key] for key in ("source_fact_id", "plan_id") if key in change.payload})
                 self.assertEqual(change.payload, ledger.from_proposal(change.payload, "719").payload)   # 入库前再查一遍不变
-        self.assertNotIn("source_fact_id", self.new("other", kind="new_todo", body=f"跟进F{theirs}").payload)
+        self.assertNotIn("source_fact_id", self.new("other", kind="new_todo", body=f"跟进F{risk}").payload)
         with self.assertRaisesRegex(ValueError, "不是事项编号"):
             self.new(kind="new_todo", source_fact_id="样机")
 
     def test_absorbed_todo_says_what_it_is_for(self):
         proof = {"file": "周报.md", "locator": "", "quote": "找两家问"}
-        for project, linked in (("719", True), ("other", False)):
-            risk = db.add_fact("risk", "样机晚到", "", project=project)
-            memory = absorb.memory_context(project, "", today=date(2026, 12, 30))
-            judged = absorb.judge(project, [{"op": "new_todo", "title": "借备用样机", "for": f"F{risk}", "evidence": proof},
-                                            {"op": "new_todo", "title": "写周报", "for": "F999", "evidence": proof}],
-                                  memory, {"周报.md": "2026-12-30"}, date(2026, 12, 30))
-            self.assertEqual([risk if linked else None, None], [item.get("source_fact_id") for item in judged.proposals])
+        risk = db.add_fact("risk", "样机晚到", "", project="719")
+        memory = absorb.memory_context("719", "", today=date(2026, 12, 30))
+        judged = absorb.judge("719", [{"op": "new_todo", "title": "借备用样机", "for": f"F{risk}", "evidence": proof},
+                                      {"op": "new_todo", "title": "写周报", "for": "F999", "evidence": proof}],
+                              memory, {"周报.md": "2026-12-30"}, date(2026, 12, 30))
+        self.assertEqual([risk, None], [item.get("source_fact_id") for item in judged.proposals])
 
-    def test_only_projects_that_opened_it_get_the_new_instructions(self):
-        self.assertNotIn("blocker（阻塞）", absorb.extract_system("719"))
+    def test_the_model_is_told_the_same_five_everywhere(self):
+        self.assertIn(fact_kinds.TYPES_FOR_MODEL, absorb.extract_system("719"))
         self.assertIn('"for":"F12"', absorb.extract_system("719"))
-        self.assertEqual(absorb.extract_system(), absorb.extract_system("other"))
-        self.assertIn("issue（问题）、blocker（阻塞）", absorb.extract_system("other"))
+        ctx = agent.Ctx(db.get_user("pm"), "pm", project="719")
+        self.assertIn(fact_kinds.CHAT_RULE, agent.build_system(ctx, role_text="", sender_info="", assumptions={}, overview="",
+                                                               projects=["719"]))
 
-        def told(project, oid):
-            ctx = agent.Ctx(db.get_user(oid), "pm", project=project)
-            return agent.build_system(ctx, role_text="", sender_info="", assumptions={}, overview="", projects=[project])
-        self.assertIn(fact_kinds.CHAT_RULE, told("719", "pm"))
-        self.assertNotIn("## 事项归哪一类", told("other", "other-pm"))
+
+class CleaningTests(unittest.TestCase):
+    """迁移 five_kinds：旧类型换成五类，去掉旧字段和旧表；撤回能回到原样。"""
+
+    def setUp(self):
+        setup_world(self)
+        db.revert_migration("five_kinds")                      # 回到 v1.40.0 的库
+        with closing(db.get_conn()) as conn, conn:
+            conn.execute("CREATE TABLE risks (id INTEGER PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT INTO risks(title) VALUES('很早的风险')")
+            for number, (type_, priority) in enumerate((("issue", "low"), ("blocker", ""), ("blocker", "low"), ("process", ""),
+                                                        ("team", ""), ("client", ""), ("org", ""), ("decision", "")), 1):
+                conn.execute("INSERT INTO facts(id, type, dimension, title, body, priority, project, updated_at)"
+                             " VALUES(?,?,?,?,'',?,'719','2026-06-01 09:00:00')",
+                             (number, type_, db._OLD_DIMENSIONS[type_], f"{type_}{number}", priority))
+            conn.execute("INSERT INTO project_settings(project, key, value) VALUES('719', 'memory_five_kinds', '1')")
+            for type_, status in (("issue", "ignored"), ("risk", "pending"), ("client", "pending")):
+                conn.execute("INSERT INTO candidates(project, origin, op, target_type, payload, fingerprint, status)"
+                             " VALUES('719', 'chat', 'add', 'fact', ?, ?, ?)",
+                             (json.dumps({"kind": "new_fact", "type": type_, "title": "接口对不上"}, ensure_ascii=False),
+                              f"fact:add:{type_}:{ledger.digest('接口对不上')}", status))
+            conn.execute("INSERT INTO todos(title, status, project) VALUES('旧状态', 'resolved', '719')")
+        self.before = self.dump()
+
+    def dump(self):
+        with closing(db.get_conn()) as conn:
+            return {table: [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2")]
+                    for table in ("facts", "candidates", "todos", "project_settings")}
+
+    def test_cleaning_keeps_everything_but_the_label(self):
+        db.init_db()
+        facts = {row["id"]: row for row in self.dump()["facts"]}
+        self.assertEqual(["risk", "risk", "risk", "knowledge", "knowledge", "knowledge", "knowledge", "decision"],
+                         [facts[number]["type"] for number in range(1, 9)])
+        self.assertEqual(["low", "high", "low"], [facts[number]["priority"] for number in (1, 2, 3)])   # 阻塞没写优先级的算高
+        self.assertEqual({"2026-06-01 09:00:00"}, {row["updated_at"] for row in facts.values()})
+        self.assertNotIn("dimension", facts[1])
+        queue = self.dump()["candidates"]
+        self.assertEqual(["risk", "risk", "knowledge"], [json.loads(row["payload"])["type"] for row in queue])
+        self.assertEqual(3, len({row["fingerprint"] for row in queue}))         # 两种类型各提过一次的不撞
+        self.assertEqual(["ignored", "pending", "pending"], [row["status"] for row in queue])
+        self.assertEqual("done", self.dump()["todos"][0]["status"])
+        self.assertFalse(self.dump()["project_settings"])
+        with closing(db.get_conn()) as conn:
+            self.assertEqual(([], []), db.check_schema(conn))                   # 旧表、旧列都没了
+        ignored = {"kind": "new_fact", "type": "knowledge", "title": "接口对不上"}
+        self.assertEqual(queue[2]["fingerprint"], ledger.fingerprint(ledger.from_proposal(ignored, "719")))     # 换类型后仍认得出是同一条
+
+    def test_undoing_brings_the_old_data_back(self):
+        db.init_db()
+        db.update_fact(8, title="改过的决策")
+        db.update_fact(5, type="decision")                                       # 清洗后人又改过归类的，不动
+        db.revert_migration("five_kinds")
+        after = self.dump()
+        self.assertEqual({key: self.before[key] for key in ("candidates", "todos")}, {key: after[key] for key in ("candidates", "todos")})
+        self.assertEqual([("719", "memory_five_kinds", "1")],
+                         [(row["project"], row["key"], row["value"]) for row in after["project_settings"]])
+        for old, new in zip(self.before["facts"], after["facts"]):
+            if old["id"] not in (5, 8):
+                self.assertEqual(old, new)
+        self.assertEqual(("decision", "decision"), (after["facts"][4]["type"], after["facts"][4]["dimension"]))
+        with closing(db.get_conn()) as conn:
+            self.assertEqual("很早的风险", conn.execute("SELECT title FROM risks").fetchone()[0])
+        db.init_db()                                                             # 再升级一次结果一样
+        self.assertEqual("risk", db.get_fact(1)["type"])
 
 
 class FeishuTests(unittest.TestCase):
     def test_todo_cards_name_what_the_todo_is_for(self):
         setup_world(self)
-        risk, choice = (db.add_fact(type_, "标题", "", project="719") for type_ in ("blocker", "decision"))
+        risk, choice = (db.add_fact(type_, "标题", "", project="719") for type_ in ("risk", "decision"))
         db.add_todo("一", project="719", source_fact_id=risk)
         db.add_todo("二", project="719", source_fact_id=choice)
         text = str(feishu.build_todo_list_card(db.query_todos("719")["items"]))

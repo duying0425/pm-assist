@@ -13,8 +13,8 @@ import ops
 
 _LISTS = {  # 哪种列表 -> (操作, 固定的查询条件, 卡片)
     "todo": ("todo.query", {}, feishu.build_todo_list_card),
-    "risk": ("fact.query", {"dimension": "risk"}, feishu.build_risk_list_card),
-    "milestone": ("fact.query", {"type": "milestone"}, feishu.build_milestone_list_card),
+    "risk": ("fact.query", {"kind": "risk"}, feishu.build_risk_list_card),
+    "milestone": ("fact.query", {"kind": "milestone"}, feishu.build_milestone_list_card),
 }
 _LIST_FILTERS = ("status", "source_fact_id", "plan_id")     # 随翻页按钮带回来的查询条件
 

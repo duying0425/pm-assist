@@ -5,6 +5,8 @@ and default projects. They retain those conversation-specific semantics.
 """
 from __future__ import annotations
 
+import fact_kinds
+
 
 class ProjectAccessError(ValueError):
     def __init__(self, reason: str):
@@ -27,8 +29,6 @@ def agent_identity(user: dict, project: str | None = None) -> dict:
     return user
 
 
-MEMBER_DIMENSIONS = ("schedule", "stakeholder", "resource", "scope")
-
 # 角色的中文名：回复、卡片、通知里统一用这一份
 ROLE_NAMES = {"super_admin": "管理员", "pm": "项目经理PM", "member": "项目成员", "pending": "待审批"}
 
@@ -38,7 +38,7 @@ def is_active_user(user: dict | None) -> bool:
 
 
 def ledger_viewer(user: dict | None, chat_type: str = "p2p") -> str:
-    """台账按谁的眼光给：'pm'（全部维度和待办）或 'member'（MEMBER_DIMENSIONS，不含风险、决策和待办）。
+    """台账按谁的眼光给：'pm'（全部事项和待办）或 'member'（fact_kinds.MEMBER_TYPES：里程碑和项目知识，不含风险、决策和待办）。
 
     私聊里 PM 和管理员是 'pm'；群聊里无论谁问都按 'member'（群里人人看得到答复），与 profile_viewer 一致。
     对话的查询工具、提示词里的台账概况和人员查询都按这里判断，不在别处另写。"""
@@ -46,9 +46,9 @@ def ledger_viewer(user: dict | None, chat_type: str = "p2p") -> str:
     return "pm" if staff and chat_type == "p2p" else "member"
 
 
-def fact_dimensions(user: dict, chat_type: str = "p2p") -> tuple[str, ...] | None:
-    """可查询的事项维度；None 表示不限。"""
-    return None if ledger_viewer(user, chat_type) == "pm" else MEMBER_DIMENSIONS
+def fact_types(user: dict, chat_type: str = "p2p") -> tuple[str, ...] | None:
+    """能查到哪几类事项；None 表示不限。"""
+    return None if ledger_viewer(user, chat_type) == "pm" else fact_kinds.MEMBER_TYPES
 
 
 def in_project(item: dict | None, project: str | None) -> bool:

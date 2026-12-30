@@ -34,6 +34,7 @@ import bootstrap  # noqa: E402
 import bootstrap_cards  # noqa: E402
 import candidates  # noqa: E402
 import db  # noqa: E402
+import fact_kinds  # noqa: E402
 import onboarding  # noqa: E402
 import onboarding_steps  # noqa: E402,F401  (registers the checklist)
 import project_profile  # noqa: E402
@@ -91,8 +92,8 @@ def _content(payload: dict) -> str:
 
 
 def _kind(type_: str) -> str:
-    """待办、里程碑各算一类，风险、问题、阻塞、依赖算一类。"""
-    return db.TYPE_TO_DIMENSION.get(type_, type_)
+    """待办、里程碑各算一类，风险问题和依赖算一类。"""
+    return "risk" if type_ in fact_kinds.RISKS else type_
 
 
 def _share(part: int, whole: int) -> float:

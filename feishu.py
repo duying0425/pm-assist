@@ -8,7 +8,7 @@ import httpx
 
 import access
 import views
-from wording import PRIO_ICON as _PRIO_ICON, PRIO_ZH as _PRIO_ZH2, RISK_TYPES, TYPE_TAG as _TYPE_TAG
+from wording import PRIO_ICON as _PRIO_ICON, PRIO_ZH as _PRIO_ZH2, RISKS, TYPE_LABELS
 
 _token_cache: dict = {"value": None, "expires_at": 0}
 log = logging.getLogger(__name__)
@@ -578,7 +578,7 @@ def build_risk_list_card(rows: list, status_filter: str = "open", *, page: int =
     elements = []
     for r in shown:
         icon = _PRIO_ICON.get(r.get("priority", ""), "")
-        type_label = _TYPE_TAG.get(r["type"], r["type"])
+        type_label = TYPE_LABELS.get(r["type"], r["type"])
         prio_label = _PRIO_ZH2.get(r.get("priority", ""), "")
         owner_part = f"  负责人：{r['owner']}" if r.get("owner") else ""
         due_part = f"  截止：{r['due_date']}" if r.get("due_date") else ""
@@ -625,7 +625,7 @@ def build_risk_list_card(rows: list, status_filter: str = "open", *, page: int =
 def build_risk_show_card(fact: dict, open_todos: list) -> dict:
     """/risk show 详情卡片。"""
     icon = _PRIO_ICON.get(fact.get("priority", ""), "")
-    type_label = _TYPE_TAG.get(fact["type"], fact["type"])
+    type_label = TYPE_LABELS.get(fact["type"], fact["type"])
     prio_label = _PRIO_ZH2.get(fact.get("priority", ""), "—")
 
     meta = (
@@ -658,7 +658,7 @@ def build_risk_show_card(fact: dict, open_todos: list) -> dict:
 
 def build_fact_show_card(fact: dict) -> dict:
     """Generic fact detail card for command confirmation flow."""
-    type_label = _TYPE_TAG.get(fact.get("type", ""), fact.get("type", "fact"))
+    type_label = TYPE_LABELS.get(fact.get("type", ""), fact.get("type", "fact"))
     prio_label = _PRIO_ZH2.get(fact.get("priority", ""), fact.get("priority") or "--")
     meta_lines = [
         f"**类型**  {type_label}    **状态**  {fact.get('status') or 'active'}",
@@ -695,7 +695,7 @@ def build_todo_list_card(rows: list, *, page: int = 0, again: dict | None = None
 
         src_parts = []
         if r.get("source_fact_id"):
-            risk = (r.get("source_fact_type") or "risk") in RISK_TYPES
+            risk = (r.get("source_fact_type") or "risk") in RISKS
             src_parts.append(f"← {'risk' if risk else ''}#{r['source_fact_id']}")
         if r.get("plan_id"):
             src_parts.append(f"← milestone#{r['plan_id']}")
@@ -754,7 +754,7 @@ def build_todo_show_card(todo: dict, source_fact: dict | None, plan_fact: dict |
         f"**创建**  {todo['created_at'][:16]}　　**更新**  {todo['updated_at'][:16]}",
     ]
     if source_fact:
-        label = "关联风险" if source_fact["type"] in RISK_TYPES else "关联事项"
+        label = "关联风险" if source_fact["type"] in RISKS else "关联事项"
         meta_lines.append(f"**{label}**  #{todo['source_fact_id']}《{source_fact['title'][:30]}》")
     if plan_fact:
         meta_lines.append(f"**挂载里程碑**  #{todo['plan_id']}《{plan_fact['title'][:30]}》")

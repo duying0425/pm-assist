@@ -58,7 +58,7 @@ def item(kind: str, item_id: int, principal: Principal, *, label: str = "") -> d
     对话和命令只认当前项目（不说别的项目里有没有这个号）；后台和卡片按本人能看的项目，看不到的明说无权。"""
     record = _GETTERS[kind](item_id)
     missing = OpError("not_found", f"找不到{label or _LABELS[kind]} {_ref(kind, item_id)}")
-    if not record or kind == "fact" and record.get("type") not in db.TYPE_TO_DIMENSION:
+    if not record:
         raise missing
     if principal.via in ("command", "agent") or principal.is_group:
         if not access.in_project(record, principal.project):
@@ -76,9 +76,9 @@ def _same_project(record: dict, args: dict):
         raise OpError("invalid_argument", "条目所属的项目不能改。")
 
 
-def _check_member_dimension(principal: Principal, record: dict, label: str):
-    allowed = access.fact_dimensions(principal.user, principal.chat_type) if principal.via != "card" else None
-    if allowed and record.get("dimension") not in allowed:
+def _check_member_type(principal: Principal, record: dict, label: str):
+    allowed = access.fact_types(principal.user, principal.chat_type) if principal.via != "card" else None
+    if allowed and record["type"] not in allowed:
         raise OpError("not_found", f"找不到{label} #{record['id']}")
 
 
@@ -198,31 +198,27 @@ def todo_update(args, principal, conn):
 
 # ── 事项（风险、里程碑、决策……）─────────────────────────────────────
 
-_KIND = {"type": "string", "enum": ["risk", "milestone"], "description": "只认这一类：风险或里程碑"}
+_KIND_TYPES = {"risk": fact_kinds.RISKS, "milestone": ("milestone",)}
+_KIND = {"type": "string", "enum": list(_KIND_TYPES), "description": "只认这一类：risk 是风险问题和依赖，milestone 是里程碑"}
 
 
 def _matches(record: dict, kind: str | None) -> bool:
-    return not kind or (record.get("dimension") == "risk" if kind == "risk" else record.get("type") == kind)
+    return not kind or record["type"] in _KIND_TYPES[kind]
 
 
-@op("fact.query", "查询事项台账（风险、问题、阻塞、依赖、里程碑、决策、流程、人员、客户、组织、知识）。",
+@op("fact.query", "查询事项台账：风险问题、依赖、里程碑、决策、项目知识。",
     {"id": {"type": "integer"}, "type": {"type": "string", "enum": ledger.FACT_TYPES},
-     "dimension": {"type": "string", "enum": list(dict.fromkeys(db.TYPE_TO_DIMENSION.values()))},
-     "status": {"type": "string", "enum": _FACT_STATUSES}, **_FILTERS, "sort": _SORT, **SCOPE_PARAMS})
+     "kind": _KIND, "status": {"type": "string", "enum": _FACT_STATUSES}, **_FILTERS, "sort": _SORT, **SCOPE_PARAMS})
 def fact_query(args, principal):
     scope = _scoped(args, principal)
-    dimensions = [args["dimension"]] if args.get("dimension") else None
-    types = [args["type"]] if args.get("type") else None
-    allowed = access.fact_dimensions(principal.user, principal.chat_type)
-    if allowed:
-        asked = set(dimensions or []) | {db.TYPE_TO_DIMENSION.get(t, "scope") for t in types or []}
-        if asked - set(allowed):
-            raise OpError("no_permission", ("群聊里" if principal.is_group else "项目成员") +
-                          "只能查询里程碑、人员、相关方和知识类信息。",
+    types = [args["type"]] if args.get("type") else list(_KIND_TYPES.get(args.get("kind"), ()))
+    if allowed := access.fact_types(principal.user, principal.chat_type):
+        if set(types) - set(allowed):
+            raise OpError("no_permission", ("群聊里" if principal.is_group else "项目成员") + "只能查询里程碑和项目知识。",
                           "风险、决策和待办请项目经理私聊查询。" if principal.is_group else "风险、决策和待办请联系项目经理。")
-        dimensions = dimensions or list(allowed)
+        types = types or list(allowed)
     single = "id" in args
-    found = db.query_facts(scope.filter, ids=[args["id"]] if single else None, types=types, dimensions=dimensions,
+    found = db.query_facts(scope.filter, ids=[args["id"]] if single else None, types=types,
                            status="all" if single else args.get("status", "active"), **_filters(args))
     if single and not found["items"]:
         raise OpError("not_found", f"找不到事项 #{args['id']}")
@@ -236,8 +232,8 @@ def fact_show(args, principal):
     record = item("fact", args["id"], principal, label=label)
     if not _matches(record, args.get("kind")):
         raise OpError("not_found", f"找不到{label} #{args['id']}")
-    _check_member_dimension(principal, record, label or "事项")
-    link = "plan_id" if record.get("type") == "milestone" else "source_fact_id" if record.get("dimension") == "risk" else ""
+    _check_member_type(principal, record, label or "事项")
+    link = "plan_id" if record.get("type") == "milestone" else "source_fact_id" if record["type"] in fact_kinds.RISKS else ""
     todos = (db.query_todos(record["project"], status="open", limit=500, **{link: record["id"]})["items"]
              if link and principal.viewer() == "pm" else [])
     return {"item": record, "todos": todos}
@@ -256,7 +252,6 @@ _FACT_FIELDS = {"type": {"type": "string", "enum": ledger.FACT_TYPES},
 def fact_add(args, principal, conn):
     project = write_project(principal, args.get("project", ""))
     fields = ledger.clean_edit("fact", args, creating=True)
-    fields["type"] = fact_kinds.entry_type(fields["type"], project)
     similar = ledger.near("fact", fields["title"], project, fact_type=fields["type"])
     fact_id = db.add_fact(fields.pop("type"), fields.pop("title"), fields.pop("body", ""), project=project,
                           source="manual", conn=conn, **fields)

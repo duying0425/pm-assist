@@ -116,7 +116,7 @@ class TrialTests(TrialCase):
         self.review(approved=4, ignored=9, ref="会议纪要/周会.md")
         self.review(ignored=7, kind="new_fact", type="risk", ref="周报/1.md")
         [(_, card)] = self.cards(noon(8))
-        for words in ("采纳率 20%", "新增待办 9 条、风险 / 问题 7 条", "会议纪要 9 条、周报 7 条", "/absorb skip 719", "再试一轮"):
+        for words in ("采纳率 20%", "新增待办 9 条、风险问题 / 依赖 7 条", "会议纪要 9 条、周报 7 条", "/absorb skip 719", "再试一轮"):
             self.assertIn(words, card)
         self.press("again")
         self.assertEqual(("on", 2), (self.mark()["state"], self.mark()["count"]))

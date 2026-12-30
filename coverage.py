@@ -37,7 +37,7 @@ def gaps(project: str, today: date) -> list[str]:
 
 @check
 def _absent_kinds(project: str, today: date, found: dict) -> str:
-    absent = [label for key, label in (("upcoming", "今天以后的里程碑"), ("risks", "在跟的风险或问题"),
+    absent = [label for key, label in (("upcoming", "今天以后的里程碑"), ("risks", "在跟的风险问题或依赖"),
                                        ("decisions", "做过的决定")) if not found[key]]
     return "台账里没有" + "、".join(absent) if absent else ""
 

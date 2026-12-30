@@ -212,8 +212,8 @@ class BriefTests(HandoverCase):
             self.assertIn(words, text)
         for words in ("明年量产", "别的项目的事"):
             self.assertNotIn(words, text)
-        total = db.query_facts("719", types=list(handover.RISKS), limit=1)["total"]
-        self.assertIn(f"**在用的风险和问题**（{total} 条）", text)
+        total = len(db.list_facts("risk", project="719")) + len(db.list_facts("dependency", project="719"))
+        self.assertIn(f"**在用的风险问题和依赖**（{total} 条）", text)
 
     def test_only_meetings_the_new_pm_may_see(self):
         today = date.today().isoformat()

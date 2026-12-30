@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.40.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.41.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -130,7 +130,7 @@ pm-assist/
 ├── file_changes.py  # 项目文件的改动记录：提交、确认卡、写入、备份、撤回、中断恢复；逐次确认和直接写入同一条路
 ├── workspace_write.py # 往 NAS 写文件的唯一一处：可写挂载核对、原子替换、移到回收目录
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
-├── fact_kinds.py    # 事项归成五类（v1.40.0）：类名、说明和归法只在这里写；待办说到哪条事项（`board`、`link_from_text`）；设置 `memory_five_kinds`
+├── fact_kinds.py    # 事项的五类（v1.41.0）：类型、名字、说明、谁能查到只在这里写；给模型的归类说明；待办说到哪条事项（`board`、`link_from_text`）
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
 ├── due_reminder.py  # 到期提醒（v1.31.0）：工作日早上每个 PM 一张卡，列逾期、今天和下一个工作日到期的待办，卡上可完成、改期、作废、撤回（不调模型）
 ├── quiet.py         # 无感支持（v1.32.0）的开关和判断：哪些项目、哪些人只收一条消息，按档案成熟度每天问几件，消息里不出现的内部用词 JARGON
@@ -232,8 +232,7 @@ created_at  TEXT
 
 ```
 id          INTEGER PRIMARY KEY
-type        TEXT    -- 子类型（见下）
-dimension   TEXT    -- 一级维度（自动从 type 计算）
+type        TEXT    -- 五类之一（见下）
 title       TEXT
 body        TEXT    -- AI追加更新时末尾追加"[日期 更新] 内容"保留历史
 status      TEXT    -- active（默认）| resolved | archived
@@ -246,18 +245,17 @@ last_verified_at TEXT -- 被资料印证的时间（2b，UTC；印证不改 upda
 created_at / updated_at
 ```
 
-**type → dimension 映射**：
-| type | dimension |
-|------|-----------|
-| risk / issue / blocker / dependency | risk |
-| milestone | schedule |
-| decision / process | decision |
-| team | resource |
-| client / org | stakeholder |
-| knowledge | scope |
-| report | system（内部，不对外展示） |
+**五类**（v1.41.0，`fact_kinds.KINDS`，名字、说明、归哪几组只在那里写）：
 
-**后台显示和新记时归成五类**（v1.40.0，`fact_kinds.KINDS`）：风险问题 = risk、issue、blocker；依赖 = dependency；里程碑 = milestone；决策 = decision；项目知识 = knowledge、process（以前记的 team、client、org 也在这里显示）。旧条目不改。打开 `memory_five_kinds` 的项目，新记的只存 risk、dependency、milestone、decision、knowledge、process（`fact_kinds.entry_type`，AI 建议在 `ledger`、人手和外部接口在 `fact.add`）；没打开的照旧存 11 种。process 不并进 knowledge：它在 decision 维度，成员和群聊查不到。查询参数仍认全部 11 种。
+| type | 名称 | 放什么 | 成员和群聊能查 |
+|------|------|--------|------|
+| risk | 风险问题 | 可能出事的、已经出事的、卡住的 | 否 |
+| dependency | 依赖 | 等别人给资料、接口或答复 | 否 |
+| milestone | 里程碑 | 关键节点 | 是 |
+| decision | 决策 | 几个做法里选定的，以后可能会改 | 否 |
+| knowledge | 项目知识 | 谁负责什么、范围、流程这类固定情况 | 是 |
+
+`fact_kinds.RISKS`（risk、dependency）是要盯着、能关闭、能拆成待办的，`/risk` 列的就是这两种（`fact.query` 的 `kind=risk`）。人在项目里的角色记在干系人 `project_people`，单位、部门和人员在 `org_units`，都不记成事项。原来的 issue、blocker、process、team、client、org 由迁移 `five_kinds` 换掉，写入时不再接受；迁移前的样子留在 `migration_backups`，撤回时用。
 
 **AI 上下文时间信息**：`fmt_risks` / `fmt_schedule` / `fmt_generic` 均输出 `记录:YYYY-MM-DD`，有更新时追加 `更新:YYYY-MM-DD`，AI 可据此判断信息时效性。
 
@@ -405,15 +403,15 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 **四层上下文**：
 - `get_full_context(project)` → 返回结构化 dict（dept_assumptions / risks / schedule / decisions / references / todos）；v1.8.0 起只用于 `agent_context=full` 回退（洗盘和状态汇报 v1.13.0 起改读 `db.review_rows`）
 - `get_assumptions_context(project)` → 部门和全局预设，每轮对话注入
-- `get_context_overview(project, dimensions)` → 台账概况（各维度数量、近期里程碑、待办逾期和到期数），每轮对话注入
+- `get_context_overview(project, types)` → 台账概况（各类数量、近期里程碑、待办逾期和到期数），每轮对话注入
 - `query_todos(...)` / `query_facts(...)` → Agent 查询工具的 SQL，返回 `{total, items}`
 
 **facts CRUD**：
-- `add_fact(type_, title, body, ...)` → 新增（自动计算 dimension）
+- `add_fact(type_, title, body, ...)` → 新增
 - `update_fact(id, **kwargs)` → 更新任意字段
 - `append_to_fact(id, addition)` → body 末尾追加带时间戳更新
 - `find_similar_fact(type_, content)` → 关键词重叠去重
-- `list_facts(type_, dimension, status, project)` → 支持按 type 或 dimension 过滤
+- `list_facts(type_, status, project)` → 按类型过滤，默认只列在用的
 
 **todos CRUD**：
 - `add_todo(title, body, priority, owner, due_date, project, source_fact_id, plan_id, source)` → 新增
@@ -454,9 +452,9 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 [摘要] 较早对话摘要（如有）
 ```
 
-成员用 `query_facts` 查里程碑、人员、相关方和知识，并可用 `query_people` 查公司组织结构和本人项目相关人员。PM 私聊可查本人项目会议和本人私人会议；管理员在对话中与 PM 相同，跨项目查看只走 `/meeting` 等命令。群聊的人员工具限定在有权查看的绑定项目及公司组织结构。
+成员用 `query_facts` 查里程碑和项目知识，并可用 `query_people` 查公司组织结构和本人项目相关人员。PM 私聊可查本人项目会议和本人私人会议；管理员在对话中与 PM 相同，跨项目查看只走 `/meeting` 等命令。群聊的人员工具限定在有权查看的绑定项目及公司组织结构。
 
-**群聊口径**：群聊只看群绑定，没绑定的群返回未绑定标记（`main._resolve_project`），不拿提问人自己的项目回答；PM/管理员在没绑定的群里发消息时仍自动绑定到其当前项目。群里的台账一律按成员视角（`access.ledger_viewer`：`MEMBER_DIMENSIONS`，不给 `query_todos`，风险、决策不可查，提示词里的台账概况也按此过滤），谁问都一样，包括本项目 PM 和管理员，与 `access.profile_viewer` 的群聊规则一致。
+**群聊口径**：群聊只看群绑定，没绑定的群返回未绑定标记（`main._resolve_project`），不拿提问人自己的项目回答；PM/管理员在没绑定的群里发消息时仍自动绑定到其当前项目。群里的台账一律按成员视角（`access.ledger_viewer`、`fact_types`：只有里程碑和项目知识，不给 `query_todos`，风险、决策不可查，提示词里的台账概况也按此过滤），谁问都一样，包括本项目 PM 和管理员，与 `access.profile_viewer` 的群聊规则一致。
 
 **按编号改台账**：命令（`/todo`、`/risk`、`/schedule show`）、洗盘和模型建议按编号取条目都经 `ledger.scoped(target_type, id, project)`（判断在 `access.in_project`），条目不属于本次项目时按「找不到」处理；`project=None`（未绑定项目的管理员）不限项目。
 
@@ -579,7 +577,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 /risk show [ID]                                 完整正文 + 关联待办
 /risk close [ID]  /risk reopen [ID]  /risk owner [ID] [姓名]
 /risk add [type] [priority] [标题] | [描述]
-  type: risk|issue|blocker|dependency  priority: high|medium|low
+  type: risk（风险问题）|dependency（依赖）  priority: high|medium|low
 
 # 待办事项
 /todo list [all | risk ID | plan ID]
@@ -807,9 +805,9 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `intake_assign` | `value` 带 `kind`、`id`、`target`。只有上传人可点（上传人不可用时由管理员处理），可选上传人本人项目或忽略（v1.8.2 补丁起不再接受「私人」和「默认」）；跨项目调整用 `/meeting move`。拒绝只回 toast，重复点击幂等 |
 
 **卡片2、20 分组**（`feishu._SUGGESTION_SECTIONS`，kind/type 决定所在分组，无内容的组不显示）：
-- ⚠️ 风险/问题：`kind=new_fact`，type∈{risk,issue,blocker,dependency}
+- ⚠️ 风险问题 / 依赖：`kind=new_fact`，type∈{risk,dependency}
 - 📅 里程碑：`kind=new_fact`，type=milestone
-- 📋 知识/决策/信息：`kind=new_fact`，其余 type
+- 📋 决策 / 项目知识：`kind=new_fact`，其余 type
 - ☐ 新增待办：`kind=new_todo`（还不是待办，入库后才有 #T 编号；会议行动项也在这组，来源行写「会议行动项，来自 M12《标题》（日期）」）
 - ⏰ 定时任务：`kind=new_schedule`（确认后写入 `agent_schedules`）
 - ⚖️ 说法不一致：带 `conflict` 的建议（2b 冲突回源），并列原说法、依据、新说法、出处和核对意见
@@ -828,7 +826,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 收件箱 | `/inbox`，列出本人可审的全部待审建议 | `candidates.command` / `inbox_card` |
 | 待办 | 已入库的台账待办，带 #T 编号，`/todo list` 查看 | `todos` 表 |
 | 项目记忆 | 后台把待办和事项放在一起的那一页，原来的「知识库」和「待办」两页 | `static/admin.html`，`fact_kinds.board` |
-| 风险问题 / 依赖 / 里程碑 / 决策 / 项目知识 | 后台事项的五类。决策是几个做法里选定的、以后可能会改；项目知识是谁负责什么、范围、流程这类固定情况。飞书卡片仍用原来的细分名称 | `fact_kinds.KINDS` |
+| 风险问题 / 依赖 / 里程碑 / 决策 / 项目知识 | 后台事项的五类。决策是几个做法里选定的、以后可能会改；项目知识是谁负责什么、范围、流程这类固定情况。后台、飞书卡片、助手的答复都用这五个名字 | `fact_kinds.KINDS` |
 | 行动项 | 会议纪要里的一条分工。先作为待审建议送审，入库后成为待办，并回填 `meeting_items.todo_id` | `meeting_items(kind=action)` |
 | 到期提醒 | 工作日早上按截止日期列出待办的那张卡；和用户自己建的「定时任务」是两回事 | `due_reminder.py`，卡片26 |
 | 今天的事 | 用无感支持的人收到的那条定时消息。里面只说事情本身，不出现这张表里的其他叫法和编号（`quiet.JARGON`） | `briefing.py`，卡片27 |
@@ -869,7 +867,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - **本机导出发布文件会变成 CRLF**：本机 `core.autocrlf=true`，`git archive` 也按它转换。1.12.0 及以前的镜像里文件都是 CRLF（Python 照常运行），1.24.0 起改用 `git -c core.autocrlf=false archive`，全部运行文件按 `manifest.json`（sha256）与提交逐字节一致。NAS 宿主机是 Python 3.8，`ship.py` 要 `from __future__ import annotations`，不能用 3.9+ 的写法。
 - **Windows 本地跑测试**：sqlite 连接要靠 `gc.collect()` 释放才能删临时目录（`tests/support.py` 已处理）；符号链接用例只在 Linux 执行。
 - **线上表结构可能与 `init_db` 的建表语句不同**：`CREATE TABLE IF NOT EXISTS` 不改旧表，测试用的新库与线上库的列默认值会不一致。时间列尤其注意：`conversations`、`processed_events`、`agent_continuations` 默认 `CURRENT_TIMESTAMP`（UTC），facts、todos、meetings、agent_traces 等默认 `datetime('now','localtime')`，随容器 `TZ`。business 自 2026-12-02 起设 `TZ: Asia/Shanghai`；2026-11-28 迁入 NAS 至 12-02 09:34 之间，按本地时间写的列实为 UTC。读写时间前用 `sqlite_master` 查线上实际定义。
-  - 发布检查自 `releases/schema-check-65ec44c/ship.py` 起在线上库副本上跑 `db.check_schema`：迁移后与内存里新建的表结构逐列、逐索引比较，缺表、缺列、缺索引或列定义不同就停止发布。线上已知的 3 处差异（`conversations.created_at`、`processed_events.created_at` 允许为空，后者按 UTC；`projects.updated_at` 默认值为 `''`）登记在 `db.KNOWN_SCHEMA_DRIFT`，都不影响读写；线上还留着 `knowledge_blocks`、`risks` 两张旧表，只在台账为空时迁移一次。新增列的迁移要在 `tests/test_schema.py` 的 `MIGRATED_COLUMNS` 里登记，测试会删掉这些列再跑 `init_db`，确认能补回来且定义与新建库一致。
+  - 发布检查自 `releases/schema-check-65ec44c/ship.py` 起在线上库副本上跑 `db.check_schema`：迁移后与内存里新建的表结构逐列、逐索引比较，缺表、缺列、缺索引或列定义不同就停止发布。线上已知的 3 处差异（`conversations.created_at`、`processed_events.created_at` 允许为空，后者按 UTC；`projects.updated_at` 默认值为 `''`）登记在 `db.KNOWN_SCHEMA_DRIFT`，都不影响读写；旧表 `knowledge_blocks`、`risks` 由迁移 `five_kinds`（v1.41.0）删除。新增列的迁移要在 `tests/test_schema.py` 的 `MIGRATED_COLUMNS` 里登记，测试会删掉这些列再跑 `init_db`，确认能补回来且定义与新建库一致。
 - **SQLite `ALTER TABLE ADD COLUMN` 不能带表达式默认值**（如 `DEFAULT (datetime('now','localtime'))`），会直接报错。迁移先查 `PRAGMA table_info`，加常量默认值再回填，不要用 `try/except: pass` 吞掉。线上 `projects.updated_at` 曾因此一直缺失，`/admin project close|open|alias` 报错，2026-12-02 修复。
 
 ## 服务器当前状态

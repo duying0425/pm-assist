@@ -166,7 +166,7 @@ flowchart LR
 | `read_document` | `path`，可选 `offset` | `text`、`next_offset`、`total_chars` | 同上 |
 | `search_text` | `pattern`，可选 `path`、日期、`kind`、`regex` | 命中行 `[{path, line, text}]`、`files_with_hits`、`complete` | 同上 |
 | `query_todos` | 可选 `id`、`owner`、`status`、`keyword`、`due_from/to`、`updated_from/to`、`source_fact_id`、`plan_id`、`sort` | 待办列表（含 `#T` 引用和来源标题）、`total` | PM/管理员，私聊和群聊 |
-| `query_facts` | 可选 `id`、`type`、`dimension`、`status`、`owner`、`keyword`、日期、`sort` | 事项列表（含 `#` 引用）、`total` | 全部角色；成员只能查里程碑、人员、相关方和知识 |
+| `query_facts` | 可选 `id`、`type`、`status`、`owner`、`keyword`、日期、`sort` | 事项列表（含 `#` 引用）、`total` | 全部角色；成员只能查里程碑和项目知识 |
 | `find_meetings` | 可选日期、关键词、`in_transcript`、`participant`、`owner`、`category`、`project`、`limit` | 会议卡片（摘要、决议、行动项及已关联的待办）、`total`、`hint` | 私聊，PM/管理员 |
 | `read_meeting` | `id`，可选章节、关键词、说话人、时间段、`source_id`、`offset` | 正文、原件路径和 `next_offset` | 私聊，PM/管理员 |
 | `query_people` | 可选 `name`、`team`、`project`、`limit` | 人员和别名、团队、客户与组织、`total`、`hint` | 启用的 PM、管理员和成员，群聊须绑定项目 |
@@ -299,7 +299,7 @@ flowchart LR
 
 管理员在模型循环里按 PM 取数（v1.8.2 补丁起）：`agent.Ctx.__post_init__` 调用 `access.agent_identity`，把管理员换成本人绑定项目的 PM；管理员用 `/workspace task|compare` 命令对其他项目发起的后台任务，模型只在该任务项目内取数。管理员权限只用于命令、卡片、Web 后台、收件分拣和洗盘/早报等固定流程。未绑定项目的管理员和非管理员在对话中解析为已关闭的保留项目「默认」（`access.UNBOUND_PROJECT`），项目工具返回 `not_bound`，系统提示写明未绑定，只能查公司组织结构。
 
-会议工具与目录绑定无关。待分拣和忽略的会议不出现在模型检索中。人员查询不返回飞书 open_id，成员能查的相关方台账条目还受 `MEMBER_DIMENSIONS` 限制。
+会议工具与目录绑定无关。待分拣和忽略的会议不出现在模型检索中。人员查询不返回飞书 open_id，`notes` 只取成员也能查的项目知识。
 
 敏感排除在访问文件系统之前按路径规则判断，结果与文件是否存在无关；默认规则为 `personal`、`私人`、`个人`、`私人录音`、`个人聊天` 目录，项目规则用 `/workspace exclude` 维护。用户的显式命令与模型共用同一套排除规则。基于项目文件的答复卡片禁止转发。
 

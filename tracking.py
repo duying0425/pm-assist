@@ -31,6 +31,7 @@ from functools import lru_cache
 import absorb
 import candidates
 import db
+import fact_kinds
 import office
 import quiet
 import settings
@@ -62,7 +63,7 @@ AROUND = 12             # 请模型看一份文件时，附近的最多列几份
 LOST_SHARE = 0.3        # 登记过的文件一次少了这么多，不当成删除
 LIKELY, STRONG = 0.30, 0.5         # 文件名和标题多像才值得看；多像不用别的佐证
 LOOSE = 0.2             # 收件人对得上时，文件名沾边就行
-RISKS = ("risk", "issue", "blocker", "dependency", "milestone")
+WATCHED = (*fact_kinds.RISKS, "milestone")      # 会解除、会到的事项
 
 
 # ── 没完的事 ────────────────────────────────────────────────
@@ -85,7 +86,6 @@ class Matter:
 # 会议行动项入库时自动写的正文：标题的重复，只有会议时间有用
 _FROM_MEETING = re.compile(r"来自会议 M\d+《(?P<title>[^》]*)》（(?P<day>\d{4}-\d{2}-\d{2})?）\s*的行动项：[^\n]*")
 _MEETING_TIME = re.compile(r"_(\d{8})_(\d{6})")
-_KINDS = {"risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖", "milestone": "里程碑"}
 
 
 def _since(created: str, body: str) -> str:
@@ -109,9 +109,9 @@ def matters(project: str) -> list[Matter]:
         out.append(Matter("todo", row["id"], row["title"], _FROM_MEETING.sub("", body).strip(), row.get("owner") or "",
                           _since(row["created_at"], body)))
     for row in map(dict, db.list_facts(status="active", project=project)):
-        if row["type"] in RISKS:
+        if row["type"] in WATCHED:
             out.append(Matter("fact", row["id"], row["title"], row.get("body") or "", row.get("owner") or "",
-                              row["created_at"], _KINDS[row["type"]]))
+                              row["created_at"], fact_kinds.LABELS[row["type"]]))
     return out
 
 

@@ -12,45 +12,12 @@ import re
 import time as _time
 
 import access
+import fact_kinds
 import settings
 
 DB_PATH = "pm_assist.db"
 SHANGHAI = timezone(timedelta(hours=8))  # routing history and other audit times
 _CONTINUATION_TTL = "-30 minutes"
-
-# sub_type → dimension mapping (universal PM taxonomy)
-TYPE_TO_DIMENSION = {
-    "risk":        "risk",
-    "issue":       "risk",
-    "blocker":     "risk",
-    "dependency":  "risk",
-    "milestone":   "schedule",
-    "decision":    "decision",
-    "process":     "decision",
-    "team":        "resource",
-    "client":      "stakeholder",
-    "org":         "stakeholder",
-    "knowledge":   "scope",
-}
-
-_CATEGORY_TYPE_MAP = {
-    "org": "org",
-    "process": "process",
-    "项目框架": "process",
-    "工作流程": "process",
-    "customer": "client",
-    "risk": "knowledge",
-}
-_NOTE_PREFIX_TYPE = {
-    "[风险]": "risk",
-    "[里程碑]": "milestone",
-    "[决策]": "decision",
-    "[人员]": "team",
-    "[客户信息]": "client",
-}
-
-ACTIONABLE_TYPES = {"risk", "issue", "blocker", "dependency", "milestone", "decision"}
-KNOWLEDGE_TYPES  = {"org", "process", "client", "knowledge", "team"}
 
 PENDING_TTL = settings.define(
     "pending_ttl", group="系统", label="追问有效期", kind="int", default=1800, minimum=60, maximum=86400,
@@ -104,7 +71,6 @@ def init_db(conn=None):
             CREATE TABLE IF NOT EXISTS facts (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 type        TEXT    NOT NULL,
-                dimension   TEXT    NOT NULL DEFAULT '',
                 title       TEXT    NOT NULL,
                 body        TEXT    NOT NULL,
                 status      TEXT    NOT NULL DEFAULT 'active',
@@ -565,9 +531,6 @@ def init_db(conn=None):
         # 迁移：会话是私聊还是群聊（旧行为空，下次收到消息时补上）
         if "chat_type" not in {row["name"] for row in conn.execute("PRAGMA table_info(user_chat_ids)")}:
             conn.execute("ALTER TABLE user_chat_ids ADD COLUMN chat_type TEXT NOT NULL DEFAULT ''")
-        # upgrade: add dimension column if coming from old schema
-        if "dimension" not in {r["name"] for r in conn.execute("PRAGMA table_info(facts)")}:
-            conn.execute("ALTER TABLE facts ADD COLUMN dimension TEXT NOT NULL DEFAULT ''")
         project_columns = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
         if "updated_at" not in project_columns:
             # SQLite rejects ADD COLUMN with an expression default, so add a constant one and backfill.
@@ -590,8 +553,6 @@ def init_db(conn=None):
         _init_coldstart(conn)
         _init_onboarding(conn)
         _init_bootstrap(conn)
-        _migrate_legacy(conn)
-        _migrate_dimension(conn)
         _seed_initial_project(conn)
         _migrate_project_names(conn)
         apply_migrations(conn)
@@ -984,6 +945,102 @@ def _down_chatlog_links(conn):
     conn.execute("DROP TABLE IF EXISTS chatlog_groups")
 
 
+# 事项类型 11 种并成 5 种。人员、客户里写角色的，上线时另外转成干系人（project_people），这里不认人。
+_OLD_TYPES = {"issue": "risk", "blocker": "risk", "process": "knowledge", "team": "knowledge", "client": "knowledge",
+              "org": "knowledge"}
+_OLD_DIMENSIONS = {"risk": "risk", "dependency": "risk", "issue": "risk", "blocker": "risk", "milestone": "schedule",
+                   "decision": "decision", "process": "decision", "team": "resource", "client": "stakeholder",
+                   "org": "stakeholder", "knowledge": "scope"}
+_OLD_TABLES = ("knowledge_blocks", "risks")      # 2026-05 已并进 facts，之后没有再读写
+_OLD_SETTING = "memory_five_kinds"
+_ADD_FACT = "fact:add:"
+
+
+def _with_types(payload: dict, types: dict) -> dict:
+    """一条事项建议换类型后的内容；没有要换的原样返回。"""
+    return {**payload, **{key: types[payload[key]] for key in ("type", "old_type") if payload.get(key) in types}}
+
+
+def _up_five_kinds(conn):
+    """事项只剩五类（fact_kinds.KINDS）：台账和待审建议里的旧类型换成新的，去掉 facts.dimension、两张旧表和
+    memory_five_kinds 设置；待办状态里误写的 resolved 改成 done。updated_at 不变（只是换归类，不算更新过）。
+
+    换之前的样子整份记在 migration_backups，撤回时据此恢复。"""
+    conn.execute("CREATE TABLE IF NOT EXISTS migration_backups ("
+                 "name TEXT PRIMARY KEY, data TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))")
+    marks = ",".join("?" * len(_OLD_TYPES))
+    saved: dict = {"facts": [], "candidates": [], "todos": [], "settings": [], "tables": {}}
+    for row in conn.execute(f"SELECT id, type, priority FROM facts WHERE type IN ({marks}) ORDER BY id",
+                            list(_OLD_TYPES)).fetchall():
+        saved["facts"].append([row["id"], row["type"], row["priority"]])
+        priority = "high" if row["type"] == "blocker" and not row["priority"] else row["priority"]
+        conn.execute("UPDATE facts SET type=?, priority=? WHERE id=?", (_OLD_TYPES[row["type"]], priority, row["id"]))
+    for row in conn.execute("SELECT id, project, batch, payload, fingerprint FROM candidates"
+                            " WHERE target_type='fact' ORDER BY id").fetchall():
+        payload = _json.loads(row["payload"] or "{}")
+        fresh, print_ = _with_types(payload, _OLD_TYPES), row["fingerprint"]
+        if print_.startswith(_ADD_FACT):
+            kind, _, digest = print_[len(_ADD_FACT):].partition(":")
+            print_ = f"{_ADD_FACT}{_OLD_TYPES.get(kind, kind)}:{digest}"
+        if fresh == payload and print_ == row["fingerprint"]:
+            continue
+        saved["candidates"].append([row["id"], {key: payload[key] for key in ("type", "old_type") if key in payload},
+                                    row["fingerprint"]])
+        if conn.execute("SELECT 1 FROM candidates WHERE project=? AND fingerprint=? AND batch=? AND id<>?",
+                        (row["project"], print_, row["batch"], row["id"])).fetchone():
+            print_ += f":{row['id']}"            # 同一件事以前按两种类型各提过一次：指纹不能重，后一条加上编号
+        conn.execute("UPDATE candidates SET payload=?, fingerprint=? WHERE id=?",
+                     (_json.dumps(fresh, ensure_ascii=False), print_, row["id"]))
+    saved["todos"] = [row["id"] for row in conn.execute("SELECT id FROM todos WHERE status='resolved' ORDER BY id")]
+    conn.execute("UPDATE todos SET status='done' WHERE status='resolved'")
+    saved["settings"] = [["", row["value"]] for row in conn.execute(
+        "SELECT value FROM system_settings WHERE key=?", (_OLD_SETTING,))] + [[row["project"], row["value"]] for row in
+        conn.execute("SELECT project, value FROM project_settings WHERE key=? ORDER BY project", (_OLD_SETTING,))]
+    for table in ("system_settings", "project_settings"):
+        conn.execute(f"DELETE FROM {table} WHERE key=?", (_OLD_SETTING,))
+    for table in _OLD_TABLES:
+        made = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        if made:
+            saved["tables"][table] = {"sql": made["sql"],
+                                      "rows": [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]}
+            conn.execute(f"DROP TABLE {table}")
+    if "dimension" in {row["name"] for row in conn.execute("PRAGMA table_info(facts)")}:
+        conn.execute("ALTER TABLE facts DROP COLUMN dimension")
+    conn.execute("INSERT OR REPLACE INTO migration_backups(name, data) VALUES('five_kinds', ?)",
+                 (_json.dumps(saved, ensure_ascii=False),))
+
+
+def _down_five_kinds(conn):
+    """撤回：补回 dimension 列和旧表，迁移时换过的条目恢复原类型；之后又被人改过类型的不动，新记的留在新类型
+    （旧版本认得这五种）。"""
+    row = conn.execute("SELECT data FROM migration_backups WHERE name='five_kinds'").fetchone()
+    saved = _json.loads(row["data"]) if row else {}
+    conn.execute("ALTER TABLE facts ADD COLUMN dimension TEXT NOT NULL DEFAULT ''")
+    for number, kind, priority in saved.get("facts", []):
+        conn.execute("UPDATE facts SET type=?, priority=CASE WHEN ?='' AND priority='high' THEN '' ELSE priority END"
+                     " WHERE id=? AND type=?", (kind, priority, number, _OLD_TYPES[kind]))
+    for kind, dimension in _OLD_DIMENSIONS.items():
+        conn.execute("UPDATE facts SET dimension=? WHERE type=?", (dimension, kind))
+    for number, types, print_ in saved.get("candidates", []):
+        found = conn.execute("SELECT payload FROM candidates WHERE id=?", (number,)).fetchone()
+        if found:
+            conn.execute("UPDATE OR IGNORE candidates SET payload=?, fingerprint=? WHERE id=?", (
+                _json.dumps({**_json.loads(found["payload"]), **types}, ensure_ascii=False), print_, number))
+    for number in saved.get("todos", []):
+        conn.execute("UPDATE todos SET status='resolved' WHERE id=? AND status='done'", (number,))
+    for project, value in saved.get("settings", []):
+        if project:
+            conn.execute("INSERT OR REPLACE INTO project_settings(project, key, value) VALUES(?,?,?)",
+                         (project, _OLD_SETTING, value))
+        else:
+            conn.execute("INSERT OR REPLACE INTO system_settings(key, value) VALUES(?,?)", (_OLD_SETTING, value))
+    for table, old in saved.get("tables", {}).items():
+        conn.execute(old["sql"])
+        for item in old["rows"]:
+            conn.execute(f"INSERT INTO {table}({','.join(item)}) VALUES({','.join('?' * len(item))})", list(item.values()))
+    conn.execute("DROP TABLE migration_backups")
+
+
 MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
               ("chat_sessions", _up_chat_sessions, _down_chat_sessions),
               ("project_background", _up_project_background, _down_project_background),
@@ -991,7 +1048,8 @@ MIGRATIONS = (("project_reports", _up_project_reports, _down_project_reports),
               ("user_identities", _up_user_identities, _down_user_identities),
               ("meeting_intake", _up_meeting_intake, _down_meeting_intake),
               ("user_keys", _up_user_keys, _down_user_keys),
-              ("chatlog_links", _up_chatlog_links, _down_chatlog_links))
+              ("chatlog_links", _up_chatlog_links, _down_chatlog_links),
+              ("five_kinds", _up_five_kinds, _down_five_kinds))
 
 
 def _migration_table(conn):
@@ -1028,62 +1086,6 @@ def revert_migration(name: str, conn=None) -> None:
             if later in done:
                 down(conn)
                 conn.execute("DELETE FROM schema_migrations WHERE name=?", (later,))
-
-
-def _migrate_legacy(conn):
-    """从 knowledge_blocks + risks 一次性迁移到 facts，幂等。"""
-    if conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0] > 0:
-        return
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    has_kb = conn.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='knowledge_blocks'"
-    ).fetchone()[0]
-    has_risks = conn.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='risks'"
-    ).fetchone()[0]
-    if has_kb:
-        for r in conn.execute("SELECT * FROM knowledge_blocks").fetchall():
-            cat = r["category"]
-            if cat == "note":
-                body = r["content"]
-                fact_type = "knowledge"
-                for prefix, t in _NOTE_PREFIX_TYPE.items():
-                    if body.startswith(prefix):
-                        fact_type = t
-                        break
-                source = "ai"
-            else:
-                fact_type = _CATEGORY_TYPE_MAP.get(cat, "knowledge")
-                source = "seed"
-            status = "active" if r["enabled"] else "archived"
-            ts = r["updated_at"] or now
-            conn.execute(
-                "INSERT INTO facts(type,title,body,status,source,created_at,updated_at)"
-                " VALUES(?,?,?,?,?,?,?)",
-                (fact_type, r["title"], r["content"], status, source, ts, ts),
-            )
-    if has_risks:
-        for r in conn.execute("SELECT * FROM risks").fetchall():
-            status = {"closed": "resolved", "resolved": "resolved"}.get(r["status"], "active")
-            conn.execute(
-                "INSERT INTO facts(type,title,body,status,priority,owner,due_date,project,"
-                "source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    r["type"], r["title"], r["description"],
-                    status, r["priority"] or "", r["owner"] or "",
-                    r["due_date"] or "", r["project"] or "yadi",
-                    "seed", r["created_at"] or now, r["updated_at"] or now,
-                ),
-            )
-
-
-def _migrate_dimension(conn):
-    """为已有 facts 补填 dimension 字段，幂等。"""
-    for type_, dim in TYPE_TO_DIMENSION.items():
-        conn.execute(
-            "UPDATE facts SET dimension=? WHERE type=? AND (dimension IS NULL OR dimension='')",
-            (dim, type_),
-        )
 
 
 def _migrate_project_names(conn):
@@ -1605,12 +1607,11 @@ def get_chat_ids_for_user(open_id: str, *, chat_types: tuple[str, ...] | None = 
 def add_fact(type_: str, title: str, body: str, status: str = "active",
              priority: str = "", owner: str = "", due_date: str = "",
              project: str = "默认", source: str = "manual", *, conn=None) -> int:
-    dimension = TYPE_TO_DIMENSION.get(type_, "scope")
     with nullcontext(conn) if conn is not None else _write_connection() as conn:
         cur = conn.execute(
-            "INSERT INTO facts(type,dimension,title,body,status,priority,owner,due_date,project,source)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (type_, dimension, title, body, status, priority, owner, due_date, project, source),
+            "INSERT INTO facts(type,title,body,status,priority,owner,due_date,project,source)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (type_, title, body, status, priority, owner, due_date, project, source),
         )
         return cur.lastrowid
 
@@ -1622,10 +1623,8 @@ def get_fact(fact_id: int, *, conn=None) -> dict | None:
 
 
 def update_fact(fact_id: int, *, conn=None, **kwargs):
-    allowed = {"type", "dimension", "title", "body", "status", "priority", "owner", "due_date"}
+    allowed = {"type", "title", "body", "status", "priority", "owner", "due_date"}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
-    if "type" in fields and "dimension" not in fields:
-        fields["dimension"] = TYPE_TO_DIMENSION.get(fields["type"], "scope")
     if not fields:
         return
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -1655,15 +1654,11 @@ def delete_fact(fact_id: int, *, conn=None):
         conn.execute("DELETE FROM facts WHERE id=?", (fact_id,))
 
 
-def list_facts(type_: str | None = None, dimension: str | None = None,
-               status: str | None = "active", project: str | None = None) -> list:
+def list_facts(type_: str | None = None, *, status: str | None = "active", project: str | None = None) -> list:
     clauses, params = [], []
     if type_:
         clauses.append("type=?")
         params.append(type_)
-    if dimension:
-        clauses.append("dimension=?")
-        params.append(dimension)
     if status:
         clauses.append("status=?")
         params.append(status)
@@ -1673,7 +1668,7 @@ def list_facts(type_: str | None = None, dimension: str | None = None,
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with get_conn() as conn:
         return conn.execute(
-            f"SELECT * FROM facts {where} ORDER BY dimension, type, id", params
+            f"SELECT * FROM facts {where} ORDER BY {fact_kinds.ORDER}, id", params
         ).fetchall()
 
 
@@ -1910,7 +1905,6 @@ def get_todos_for_context(project: str | None = None,
         done_days = TODO_DONE_DAYS.get()
     from datetime import datetime as _dt, timedelta as _td
     _PRIO = {"high": "高", "medium": "中", "low": "低"}
-    _RISK_ZH = {"risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖"}
     cutoff = (_dt.now() - _td(days=done_days)).strftime("%Y-%m-%d")
     cross_project = project is None
 
@@ -1985,7 +1979,7 @@ def get_todos_for_context(project: str | None = None,
 
     for fid, items in risk_groups.items():
         fact = fact_map.get(fid, {})
-        ft_zh = _RISK_ZH.get(fact.get("type", ""), "事项")
+        ft_zh = fact_kinds.LABELS.get(fact.get("type", ""), "事项")
         lines.append(f"**来自{ft_zh} #{fid}（{fact.get('title','?')[:25]}）**")
         lines.extend(_fmt(r) for r in items)
 
@@ -2026,7 +2020,7 @@ _FACT_SORTS = {
     "due": "CASE WHEN due_date='' THEN 1 ELSE 0 END, due_date, id",
     "updated": "updated_at DESC, id DESC",
     "created": "created_at DESC, id DESC",
-    "kind": "dimension, type, id",
+    "kind": f"{fact_kinds.ORDER}, id",
 }
 
 
@@ -2106,7 +2100,7 @@ def query_todos(project: str | None = None, *, ids: list[int] | None = None, sta
 
 
 def query_facts(project: str | None = None, *, ids: list[int] | None = None, types: list[str] | None = None,
-                dimensions: list[str] | None = None, status: str = "active", owner: str | set[str] = "", keyword: str = "",
+                status: str = "active", owner: str | set[str] = "", keyword: str = "",
                 due_from: str = "", due_to: str = "", updated_from: str = "", updated_to: str = "",
                 sort: str = "priority", limit: int = 30) -> dict:
     clauses, params = _ledger_filters(project, ids, status, owner, keyword, due_from, due_to,
@@ -2114,9 +2108,6 @@ def query_facts(project: str | None = None, *, ids: list[int] | None = None, typ
     if types:
         clauses.append(f"type IN ({','.join('?' * len(types))})")
         params.extend(types)
-    if dimensions:
-        clauses.append(f"dimension IN ({','.join('?' * len(dimensions))})")
-        params.extend(dimensions)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with closing(get_conn()) as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM facts {where}", params).fetchone()[0]
@@ -2136,7 +2127,7 @@ def get_assumptions_context(project: str | None = None) -> dict:
         f"[{_CONFIDENCE_LABEL.get(r['confidence'], r['confidence'])}] {r['title']}：{r['body']}" for r in dept)}
 
 
-def get_context_overview(project: str | None = None, dimensions: tuple[str, ...] | None = None) -> str:
+def get_context_overview(project: str | None = None, types: tuple[str, ...] | None = None) -> str:
     """A few lines that tell the agent what the ledger holds; details come from query tools."""
     from datetime import date as _date, timedelta as _td
     today = _date.today().isoformat()
@@ -2146,25 +2137,20 @@ def get_context_overview(project: str | None = None, dimensions: tuple[str, ...]
     lines = []
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT dimension, COUNT(*) n, SUM(priority='high') high FROM facts WHERE {scope}"
-            " AND status='active' GROUP BY dimension", base).fetchall()
-        labels = {"risk": "风险/问题", "schedule": "里程碑", "decision": "决策/流程", "resource": "人员",
-                  "stakeholder": "相关方", "scope": "知识"}
-        parts = []
-        for r in rows:
-            if dimensions and r["dimension"] not in dimensions:
-                continue
-            label = labels.get(r["dimension"], r["dimension"])
-            parts.append(f"{label} {r['n']}" + (f"（高优先级 {r['high']}）" if r["dimension"] == "risk" and r["high"] else ""))
+            f"SELECT type, COUNT(*) n, SUM(priority='high') high FROM facts WHERE {scope}"
+            f" AND status='active' GROUP BY type ORDER BY {fact_kinds.ORDER}", base).fetchall()
+        parts = [f"{fact_kinds.LABELS.get(r['type'], r['type'])} {r['n']}"
+                 + (f"（高优先级 {r['high']}）" if r["type"] in fact_kinds.RISKS and r["high"] else "")
+                 for r in rows if not types or r["type"] in types]
         if parts:
             lines.append("活跃事项：" + "，".join(parts))
-        if not dimensions or "schedule" in dimensions:
+        if not types or "milestone" in types:
             upcoming = conn.execute(
-                f"SELECT id, title, due_date FROM facts WHERE {scope} AND dimension='schedule' AND status='active'"
+                f"SELECT id, title, due_date FROM facts WHERE {scope} AND type='milestone' AND status='active'"
                 " AND due_date>=? ORDER BY due_date LIMIT 3", (*base, today)).fetchall()
             if upcoming:
                 lines.append("近期里程碑：" + "；".join(f"#{r['id']} {r['title'][:30]}（{r['due_date']}）" for r in upcoming))
-        if not dimensions:
+        if not types:
             todo = conn.execute(
                 f"SELECT COUNT(*) n, SUM(due_date<>'' AND due_date<?) overdue,"
                 f" SUM(due_date<>'' AND due_date>=? AND due_date<=?) soon FROM todos WHERE {scope} AND status='open'",
@@ -2177,147 +2163,45 @@ def get_context_overview(project: str | None = None, dimensions: tuple[str, ...]
 # ── AI 上下文拼装（三层结构）─────────────────────────────────
 
 def get_full_context(project: str | None = None) -> dict:
-    """返回结构化上下文供 AI 使用。
-    project=None 时返回全量（跨项目），适合管理员无项目绑定场景。
-    Layer 0: 部门预设假设（总是注入）
-    Layer 1: 项目背景在项目档案（project_profile「项目背景」栏），不在这里
-    Layer 2+: facts 按维度分组
-    """
-    _PRIO = {"high": "高", "medium": "中", "low": "低"}
-    _TYPE_ZH = {
-        "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
-        "milestone": "里程碑", "decision": "决策", "process": "流程",
-        "team": "人员", "client": "客户", "org": "组织", "knowledge": "知识",
-    }
+    """在用事项和待办的全文（AGENT 的 full 模式，正常只带概况）。project=None 时是全部项目。
+
+    部门预设另取（get_assumptions_context）；项目背景在项目档案（project_profile「项目背景」栏）。"""
     cross_project = project is None
+    lead = "project, " if cross_project else ""
+    where, base = ("status='active'", ()) if cross_project else ("status='active' AND project=?", (project,))
 
-    with get_conn() as conn:
-        # Layer 0: 部门通用假设
-        dept_rows = conn.execute(
-            "SELECT title, body, confidence FROM assumptions"
-            " WHERE active=1 AND scope IN ('dept','global')"
-            " ORDER BY CASE confidence WHEN 'universal' THEN 0 WHEN 'common' THEN 1 ELSE 2 END, id"
-        ).fetchall()
+    def rows(types: tuple[str, ...], order: str) -> list:
+        return conn.execute(f"SELECT * FROM facts WHERE type IN ({','.join('?' * len(types))}) AND {where}"
+                            f" ORDER BY {lead}{order}", (*types, *base)).fetchall()
 
-        # Layer 2: 风险（dimension=risk）
-        if not cross_project:
-            risk_rows = conn.execute(
-                "SELECT id, type, title, body, owner, priority, due_date, project, created_at, updated_at FROM facts"
-                " WHERE dimension='risk' AND status='active' AND project=?"
-                " ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, id",
-                (project,)
-            ).fetchall()
-        else:
-            risk_rows = conn.execute(
-                "SELECT id, type, title, body, owner, priority, due_date, project, created_at, updated_at FROM facts"
-                " WHERE dimension='risk' AND status='active'"
-                " ORDER BY project, CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, id"
-            ).fetchall()
+    with closing(get_conn()) as conn:
+        risks = rows(fact_kinds.RISKS, "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, id")
+        milestones = rows(("milestone",), "due_date, id")
+        decisions, knowledge = rows(("decision",), "id"), rows(("knowledge",), "id")
 
-        # Layer 3: 进度（dimension=schedule）
-        if not cross_project:
-            schedule_rows = conn.execute(
-                "SELECT id, type, title, body, due_date, project, created_at, updated_at FROM facts"
-                " WHERE dimension='schedule' AND status='active' AND project=?"
-                " ORDER BY due_date, id", (project,)
-            ).fetchall()
-        else:
-            schedule_rows = conn.execute(
-                "SELECT id, type, title, body, due_date, project, created_at, updated_at FROM facts"
-                " WHERE dimension='schedule' AND status='active'"
-                " ORDER BY project, due_date, id"
-            ).fetchall()
+    def stamp(r) -> str:
+        updated = "" if r["updated_at"][:10] == r["created_at"][:10] else f" 更新:{r['updated_at'][:10]}"
+        return (f"（项目：{r['project']}）" if cross_project and r["project"] else "") + f"（记录:{r['created_at'][:10]}{updated}）"
 
-        # Layer 4: 决策（dimension=decision）
-        if not cross_project:
-            decision_rows = conn.execute(
-                "SELECT id, title, body, created_at, updated_at FROM facts"
-                " WHERE dimension='decision' AND status='active' AND project=?"
-                " ORDER BY id", (project,)
-            ).fetchall()
-        else:
-            decision_rows = conn.execute(
-                "SELECT id, title, body, created_at, updated_at FROM facts"
-                " WHERE dimension='decision' AND status='active'"
-                " ORDER BY project, id"
-            ).fetchall()
+    def risk(r) -> str:
+        label = fact_kinds.LABELS[r["type"]]
+        priority = {"high": "高", "medium": "中", "low": "低"}.get(r["priority"], r["priority"])
+        return (f"[{label}·{priority}] #{r['id']} {r['title']}：{r['body']}"
+                + (f"（负责人：{r['owner']}）" if r["owner"] else "") + (f"（截止：{r['due_date']}）" if r["due_date"] else "")
+                + stamp(r))
 
-        # Layer 5: 相关方 + 资源（stakeholder/resource/scope）
-        if not cross_project:
-            ref_rows = conn.execute(
-                "SELECT id, type, title, body, updated_at FROM facts"
-                " WHERE dimension IN ('stakeholder','resource','scope') AND status='active' AND project=?"
-                " ORDER BY dimension, id", (project,)
-            ).fetchall()
-        else:
-            ref_rows = conn.execute(
-                "SELECT id, type, title, body, updated_at FROM facts"
-                " WHERE dimension IN ('stakeholder','resource','scope') AND status='active'"
-                " ORDER BY project, dimension, id"
-            ).fetchall()
+    def milestone(r) -> str:
+        return (f"[里程碑] #{r['id']} {r['title']}" + (f"（目标:{r['due_date']}）" if r["due_date"] else "") + stamp(r)
+                + (f"：{r['body'][:80]}" if r["body"] and r["body"] != r["title"] else ""))
 
-    def fmt_assumption(rows):
-        if not rows:
-            return ""
-        lines = []
-        for r in rows:
-            tag = _CONFIDENCE_LABEL.get(r["confidence"], r["confidence"])
-            lines.append(f"[{tag}] {r['title']}：{r['body']}")
-        return "\n".join(lines)
+    def entry(r) -> str:
+        return f"【{r['title']}】" + (f"（更新:{r['updated_at'][:10]}）" if r["updated_at"] else "") + f"\n{r['body']}"
 
-    def fmt_risks(rows):
-        if not rows:
-            return ""
-        lines = []
-        for r in rows:
-            t = _TYPE_ZH.get(r["type"], r["type"])
-            p = _PRIO.get(r["priority"], r["priority"])
-            line = f"[{t}·{p}] #{r['id']} {r['title']}：{r['body']}"
-            if r["owner"]:    line += f"（负责人：{r['owner']}）"
-            if r["due_date"]: line += f"（截止：{r['due_date']}）"
-            if cross_project and r["project"]: line += f"（项目：{r['project']}）"
-            line += f"（记录:{r['created_at'][:10]}"
-            if r["updated_at"][:10] != r["created_at"][:10]:
-                line += f" 更新:{r['updated_at'][:10]}"
-            line += "）"
-            lines.append(line)
-        return "\n".join(lines)
-
-    def fmt_schedule(rows):
-        if not rows:
-            return ""
-        lines = []
-        for r in rows:
-            t = _TYPE_ZH.get(r["type"], r["type"])
-            line = f"[{t}] #{r['id']} {r['title']}"
-            if r["due_date"]: line += f"（目标:{r['due_date']}）"
-            if cross_project and r["project"]: line += f"（项目：{r['project']}）"
-            line += f"（记录:{r['created_at'][:10]}"
-            if r["updated_at"][:10] != r["created_at"][:10]:
-                line += f" 更新:{r['updated_at'][:10]}"
-            line += "）"
-            if r["body"] and r["body"] != r["title"]: line += f"：{r['body'][:80]}"
-            lines.append(line)
-        return "\n".join(lines)
-
-    def fmt_generic(rows):
-        if not rows:
-            return ""
-        parts = []
-        for r in rows:
-            updated = r["updated_at"][:10] if r["updated_at"] else ""
-            header = f"【{r['title']}】" + (f"（更新:{updated}）" if updated else "")
-            parts.append(f"{header}\n{r['body']}")
-        return "\n\n".join(parts)
-
-    return {
-        "dept_assumptions":    fmt_assumption(dept_rows),
-        "risks":               fmt_risks(risk_rows),
-        "schedule":            fmt_schedule(schedule_rows),
-        "decisions":           fmt_generic(decision_rows),
-        "references":          fmt_generic(ref_rows),
-        "todos":               get_todos_for_context(project),
-    }
+    return {"risks": "\n".join(map(risk, risks)),
+            "schedule": "\n".join(map(milestone, milestones)),
+            "decisions": "\n\n".join(map(entry, decisions)),
+            "knowledge": "\n\n".join(map(entry, knowledge)),
+            "todos": get_todos_for_context(project)}
 
 
 # ── 洗盘和状态汇报的输入 ───────────────────────────────
@@ -2329,7 +2213,7 @@ def review_rows(project: str, *, todo_limit: int | None = None) -> tuple[list[di
     """洗盘和状态汇报的输入：项目的在用事项和进行中待办，重要的在前（优先级高、最近更新）。只读。"""
     with closing(get_conn()) as conn:
         facts = conn.execute(
-            "SELECT id, type, dimension, title, body, priority, owner, due_date, updated_at FROM facts"
+            "SELECT id, type, title, body, priority, owner, due_date, updated_at FROM facts"
             f" WHERE status='active' AND project=? ORDER BY {_PRIORITY_ORDER}, updated_at DESC, id DESC",
             (project,)).fetchall()
         todos = conn.execute(
@@ -2348,15 +2232,6 @@ def closed_todos(project: str, since: str, *, limit: int = 50) -> list[dict]:
             " WHERE project=? AND status IN ('done','cancelled') AND updated_at>=? ORDER BY updated_at DESC, id DESC"
             " LIMIT ?", (project, since, limit)).fetchall()
     return [dict(r) for r in rows]
-
-
-# ── 旧版兼容：knowledge_blocks 接口 ───────────────────────
-
-def category_type(category: str, content: str) -> str:
-    """旧 /admin add 的类别换成事项类型：note 按正文前缀（[风险] 等）判断。"""
-    if category == "note":
-        return next((t for prefix, t in _NOTE_PREFIX_TYPE.items() if content.startswith(prefix)), "knowledge")
-    return _CATEGORY_TYPE_MAP.get(category, "knowledge")
 
 
 def count_notes() -> int:
@@ -4607,8 +4482,8 @@ def ledger_coverage(project: str, *, today: str, recent_since: str) -> dict:
         return dict(conn.execute("""
             SELECT f.*, s.*, c.* FROM
                 (SELECT COALESCE(SUM(type='milestone' AND COALESCE(due_date, '')>=:today), 0) AS upcoming,
-                        COALESCE(SUM(type IN ('risk', 'issue', 'blocker', 'dependency')), 0) AS risks,
-                        COALESCE(SUM(type IN ('decision', 'process')), 0) AS decisions
+                        COALESCE(SUM(type IN ('risk', 'dependency')), 0) AS risks,
+                        COALESCE(SUM(type='decision'), 0) AS decisions
                    FROM facts WHERE project=:project AND status='active') f,
                 (SELECT COUNT(*) AS docs, COALESCE(SUM(absorbed_at IS NULL), 0) AS unread,
                         COALESCE(SUM(absorbed_at IS NULL AND source_date>=:recent_since), 0) AS recent_unread

@@ -388,7 +388,8 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
     def matches_team(values):
         return not team_key or any(team_key in _name_key(value) for value in values)
 
-    people, teams, organizations = [], [], []
+    people, teams, organizations, notes = [], [], [], []
+    roles_in = _project_roles(user, [row["id"] for row in units.values() if row["type"] == "person"], project, chat_type)
     matched = set()
     contact_names = {name_key} if name_key else set()
     for row in units.values():
@@ -400,16 +401,18 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
                 account = candidates[0]
             if account:
                 matched.add(account["open_id"])
-            names = _person_names(row, account)
-            if not matches_name(names):
+            names, attributes = _person_names(row, account), db.org_attributes(row)
+            project_roles = roles_in.get(row["id"], [])
+            duties = [entry.get("duty") or "" for entry in project_roles]
+            if matches_name(names):
+                contact_names.update(_name_key(value) for value in names)
+            elif not matches_name([_title(row), *duties, *(entry["role"] for entry in project_roles)]):   # 问的是「架构师」这类职责
                 continue
-            contact_names.update(_name_key(value) for value in names)
             ancestors = org.ancestors(row["id"])
-            attributes = db.org_attributes(row)
             groups = [parent["name"] for parent in ancestors if parent["type"] == "team"]
             if isinstance(attributes.get("team"), str) and attributes["team"]:
                 groups.append(attributes["team"])
-            if not matches_team(groups + [parent["name"] for parent in ancestors]):
+            if not matches_team(groups + [parent["name"] for parent in ancestors] + duties):      # 「某某团队负责人」也算这个团队的
                 continue
             unit, depts = org.placement(row["id"])
             boss = org.manager(row["id"])
@@ -426,7 +429,8 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
                            "manager": boss["name"] if boss else None,
                            "reports": [report["name"] for report in org.reports(row["id"])],
                            "project": (account or {}).get("project") or None,
-                           "source": ["org_units", "users"] if account else ["org_units"]})
+                           "source": ["org_units", "users"] if account else ["org_units"],
+                           **({"project_roles": project_roles} if project_roles else {})})
         elif kind in ("company", "dept", "team") and matches_name([title]) and matches_team(
                 [title] + [parent["name"] for parent in org.ancestors(row["id"])]):
             target = teams if kind == "team" else organizations
@@ -440,45 +444,36 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
             people.append({"name": title, "aliases": [], "teams": [], "role": account["role"],
                            "project": account["project"] or None, "source": ["users"]})
 
-    if project != "":
-        facts = db.query_facts(project, types=["team", "client", "org"],
-                               dimensions=access.fact_dimensions(user, chat_type), limit=-1)
-        for row in facts["items"]:
+    if project != "" and (name_key or team_key):      # 项目知识里写到这个人、这个团队的（分工、职责），成员也能看
+        for row in db.query_facts(project, types=["knowledge"], limit=-1)["items"]:
             fields = [row["title"], row["owner"] or "", row["body"] or ""]
             if name_key and not any(term in _name_key(value) for term in contact_names for value in fields):
                 continue
             if matches_team(fields):
-                target = teams if row["type"] == "team" else organizations
-                target.append({"name": row["title"], "type": row["type"], "body": (row["body"] or "")[:500],
-                               "project": row["project"], "ref": f"#{row['id']}", "source": "facts"})
+                notes.append({"title": row["title"], "body": (row["body"] or "")[:500], "project": row["project"],
+                              "ref": f"#{row['id']}"})
 
-    _project_roles(user, people, project, chat_type)
     limit = max(1, min(100, limit))
-    total = len(people) + len(teams) + len(organizations)
+    total = len(people) + len(teams) + len(organizations) + len(notes)
     people = people[:limit]
     teams = teams[:limit - len(people)]
     organizations = organizations[:limit - len(people) - len(teams)]
+    notes = notes[:limit - len(people) - len(teams) - len(organizations)]
     hint = ""
     if total > limit:
         hint = "还有更多结果，可按姓名、团队或项目缩小范围。"
     elif not total:
         hint = "没有符合条件的人员或组织，可换姓名、别名或团队名称。"
-    return {"people": people, "teams": teams, "organizations": organizations, "total": total, "hint": hint}
+    return {"people": people, "teams": teams, "organizations": organizations, "notes": notes, "total": total, "hint": hint}
 
 
-def _project_roles(user: dict, entries: list[dict], project: str | None, chat_type: str) -> None:
-    """给人员附上在项目里的角色（stakeholders）：只含查询范围内、本人可见的项目；影响力只给本项目 PM 看。"""
+def _project_roles(user: dict, ids: list[int], project: str | None, chat_type: str) -> dict[int, list[dict]]:
+    """{人员编号: 在项目里的角色}（stakeholders）：只含查询范围内、本人可见的项目；影响力只给本项目 PM 看。"""
     import stakeholders
 
     names = [project] if project else ([row["name"] for row in db.list_projects()] if project is None else [])
     viewers = {name: viewer for name in names if (viewer := access.profile_viewer(user, name, chat_type))}
-    ids = [int(entry["id"][1:]) for entry in entries if entry.get("id")]
-    if not viewers or not ids:
-        return
-    roles = stakeholders.roles_by_person(ids, viewers)
-    for entry in entries:
-        if entry.get("id") and (found := roles.get(int(entry["id"][1:]))):
-            entry["project_roles"] = found
+    return stakeholders.roles_by_person(ids, viewers) if viewers and ids else {}
 
 
 ORG_HELP = (

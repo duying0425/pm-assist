@@ -160,7 +160,7 @@ def feed_board(args, principal):
     for project in _projects(principal, args.get("project", "")):
         todos = _query("todo.query", {"status": "open", "due_to": soon.isoformat(), "sort": "due", "limit": 200},
                        principal, project)
-        risks = _query("fact.query", {"dimension": "risk", "status": "active", "sort": "priority", "limit": 50},
+        risks = _query("fact.query", {"kind": "risk", "status": "active", "sort": "priority", "limit": 50},
                        principal, project)
         projects.append({
             "project": project,

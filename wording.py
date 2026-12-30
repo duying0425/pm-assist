@@ -4,20 +4,8 @@
 """
 from __future__ import annotations
 
-TYPE_LABELS = {
-    "risk": "风险",
-    "issue": "问题",
-    "blocker": "阻塞",
-    "dependency": "依赖",
-    "milestone": "里程碑",
-    "decision": "决策",
-    "team": "人员",
-    "client": "客户",
-    "org": "组织",
-    "process": "流程",
-    "knowledge": "知识",
-}
-RISK_TYPES = ("risk", "issue", "blocker", "dependency")
+from fact_kinds import LABELS as TYPE_LABELS, RISKS
+
 PRIO_ICON = {"high": "🔴", "medium": "🟡", "low": "🟢"}
 FIELD_LABELS = {"owner": "负责人", "priority": "优先级", "due_date": "截止", "status": "状态", "note": "追加进展"}
 STATUS_LABELS = {"open": "未完成", "done": "已完成", "cancelled": "已取消", "active": "在用", "resolved": "已解决",
@@ -35,18 +23,14 @@ def change_text(item: dict) -> str:
 
 
 PRIO_ZH = {"high": "高", "medium": "中", "low": "低"}
-TYPE_TAG = {
-    "risk": "风险", "issue": "问题", "blocker": "阻塞", "dependency": "依赖",
-    "milestone": "里程碑", "decision": "决策", "knowledge": "知识",
-}
 
 
 # ── 待审建议的分组和每行文字 ──────────
 
 SUGGESTION_SECTIONS = [
-    ("risk_fact",    "⚠️ 风险 / 问题"),
+    ("risk_fact",    "⚠️ 风险问题 / 依赖"),
     ("schedule_fact","📅 里程碑"),
-    ("other_fact",   "📋 知识 / 决策 / 信息"),
+    ("other_fact",   "📋 决策 / 项目知识"),
     ("todo",         "☐ 新增待办"),
     ("schedule",     "⏰ 定时任务"),
     ("conflict",     "⚖️ 说法不一致"),
@@ -74,7 +58,7 @@ def suggestion_group(item: dict) -> str:
     if kind in ("new_person", "update_person"):
         return "person"
     ftype = item.get("type", "knowledge")
-    if ftype in RISK_TYPES:
+    if ftype in RISKS:
         return "risk_fact"
     if ftype == "milestone":
         return "schedule_fact"

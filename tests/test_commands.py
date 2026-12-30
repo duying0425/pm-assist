@@ -199,7 +199,7 @@ class HelpTextTests(unittest.TestCase):
                     "资料吸收（温故知新）", "项目工作区（私聊）", "工作区配置（管理员，私聊）", "管理员命令"]
         self.assertEqual(expected, [t for t in titles if t in expected])
         self.assertEqual(1, titles.count("笔记和定时任务"))
-        self.assertIn("- `/note [内容]` 快速记录笔记到知识库\n- `/remind` 或 `/remind list`", text)
+        self.assertIn("- `/note [内容]` 快速记一条项目知识\n- `/remind` 或 `/remind list`", text)
 
     def test_role_specific_lines(self):
         admin = main._help_text("super_admin", "active")
