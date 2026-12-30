@@ -125,12 +125,43 @@ class HalfTests(RecheckCase):
         self.assertIn("改到下周一", briefing.unconfirmed(row)["later_material"])
         self.assertTrue(quiet.plain(briefing._new_text(row)[0]))
 
+    def test_what_was_said_later_is_written_with_it(self):
+        """点了记下来，后来的说法一起写进去；撤回时一起去掉。"""
+        number = self.todo("温控样件送检", created="2026-12-20 08:00:00")
+        evidence = {"ref": OLD, "date": "2026-12-24", "quote": "温控样件周五送检"}
+        later = {"later": {"ref": LATE, "date": "2026-12-29", "quote": "送检改到下周"}}
+        ids, _ = candidates.queue("719", "file", [new("显示屏支架开模", OLD, "支架要开模") | {"kind": "new_todo", "body": "找模具厂", "evidence": evidence},
+                                                 {"kind": "update_todo", "id": number, "field": "note", "value": "周五送检", "evidence": evidence}])
+        with db.transaction(write=True) as conn:
+            for row in db.get_candidates(ids):
+                db.amend_candidate(conn, row["id"], {**row["payload"], **later})
+        done = [candidates.review(number, "pm", approve=True) for number in ids]
+        self.assertEqual("找模具厂\n后来《2026-12-29_周报》12-29里说「送检改到下周」", db.get_todo(done[0]["target_id"])["body"])
+        self.assertIn("周五送检（《2026-12-24_计划》12-24）；后来《2026-12-29_周报》12-29里说「送检改到下周」", db.get_todo(number)["body"])
+        self.assertTrue(candidates.undo(ids[1], "pm")["ok"])
+        self.assertNotIn("送检改到下周", db.get_todo(number)["body"])
+
     def test_only_what_the_quote_says_is_kept(self):
         self.start(OLD, LATE)
         self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检") | {"body": "先电话确认"}]},
                            {"results": [{"i": 1, "basis": "周五送检", "verdict": "half", "fix": "温控样件周五送检", "why": "没说客户"}]}])
         self.assertEqual(("pending", ""), self.state("温控样件周五送检"))
-        self.assertEqual("先电话确认", next(iter(db.list_candidates(projects=["719"])))["payload"]["body"])      # 说明可能出自别处，留着
+        self.assertEqual("先电话确认", next(iter(db.list_candidates(projects=["719"])))["payload"]["body"])
+
+    def test_what_was_made_up_leaves_the_note_too(self):
+        self.start(OLD, LATE)
+        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检") | {"body": "先电话确认。通知客户到场要提前两天"}]},
+                           {"results": [{"i": 1, "verdict": "half", "fix": "温控样件送检", "why": "没说客户"}]}])
+        self.assertEqual("先电话确认。", next(iter(db.list_candidates(projects=["719"])))["payload"]["body"])
+
+    def test_what_the_same_file_says_elsewhere_stays(self):
+        """给模型看的只有原话前后一小段，它说没提到的，在同一份资料的别处写着：标题不动。"""
+        self.file(OLD, "# 计划\n温控样件周五送检\n" + "别的安排照旧，按原来的分工做\n" * 30 + "送检时通知客户到场")
+        self.start(OLD, LATE)
+        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检")]},
+                           {"results": [{"i": 1, "verdict": "half", "fix": "温控样件送检", "why": "没说客户"}]}])
+        self.assertNotIn("客户到场", self.model.calls[1][1]["content"].partition("前后的文字")[2])
+        self.assertEqual("pending", self.state("温控样件送检并通知客户到场")[0])
 
 
 class KeepTests(RecheckCase):
@@ -151,13 +182,14 @@ class KeepTests(RecheckCase):
     def test_a_record_about_something_else_is_not_a_repeat(self):
         """它说「已经记过了」，可指的那一条写的是别的事：新的照旧记着，要改的先问。"""
         for kind, asked in (("new_todo", set()), ("update_todo", {7})):
-            for record, kept in (("编制对模型设计的要求", True), ("温控样件周五送检", False)):
+            for record, kept in (("编制对模型设计的要求", True), ("温控样件周五送检", False), ("NovaOS 界面改版", True)):
                 with self.subTest(kind=kind, record=record):
                     payload = {"kind": kind, "title": "温控样件送检", "evidence": {"quote": "周五给郑老师送检温控样件"}}
-                    item = recheck.Item({"id": 7, "payload": payload}, recheck._said(payload), [recheck.Record("meeting", 0, record, record)])
+                    item = recheck.Item({"id": 7, "payload": payload}, recheck._said(payload), [recheck.Record("meeting", 0, record, record)],
+                                        usual=recheck._pairs("NovaOS"))          # 到处都有的产品名对上了不算
                     out = recheck.Checked()
                     with patch.object(db, "get_candidate", return_value={"status": "done"}):
-                        recheck._settle("719", [item], {1: {"verdict": "repeat", "n": "A1", "basis": "送检温控样件"}}, out, self.now)
+                        recheck._settle("719", [item], {1: {"verdict": "repeat", "n": "A1", "basis": "NovaOS 送检温控样件"}}, out, self.now)
                     self.assertEqual((set() if kept else {7}, asked if kept else set()), (set(out.withdrawn), out.ask))
 
     def test_what_was_not_answered_is_asked_once_more(self):
@@ -247,8 +279,13 @@ class UpdateTests(RecheckCase):
 class ShownTests(RecheckCase):
     def test_an_entry_in_a_register_counts_by_its_own_date(self):
         """今天又存过的决议台账里，旧决议还是旧的；写着以后日期的不算。"""
-        self.assertEqual("2026-12-08", recheck._dated("| 2026-12-08-A | 温控样件送检改由外协做 |", "2026-12-30"))
-        self.assertEqual("2026-12-30", recheck._dated("温控样件送检改到 2027-01-08", "2026-12-30"))
+        def day(text, title="决议台账", chat=False):
+            return next(recheck._passages([absorb.Piece("a.md", "2026-12-30", f"{title} · L1-2", text, "", 0, chat=chat)])).date
+        self.assertEqual("2026-12-08", day("| 2026-12-08-A | 温控样件送检改由外协做 |"))
+        self.assertEqual("2026-12-30", day("温控样件送检改到 2027-01-08"))
+        self.assertEqual("2026-12-08", day("温控样件送检改由外协做", "决议台账 / 2026-12-08 评审 / 决议"))       # 日期在上面的小标题里
+        self.assertEqual("2026-12-30", day("温控样件送检改由外协做", "2026-06-01 立项的项目 / 现行方案"))         # 大标题管整份资料，不看
+        self.assertEqual("2026-12-30", day("2026-12-08 说的送检还做吗", chat=True))
         self.file(OLD, "# 计划\n周五给郑老师送检温控样件")
         self.file("2026-12-29_决议台账.md", "| 2026-12-08 | 温控样件送检先不做 |")
         self.reads([new("温控样件送检", OLD, "周五给郑老师送检温控样件")], paths=[OLD, "2026-12-29_决议台账.md"])
