@@ -948,7 +948,7 @@ def undo_changes(args, ctx):
 @tool("memory_auto_update",
       "「记忆自动更新」这一项设置：读资料、会议时发现已经记着的事有变化，哪些直接改、哪些先发卡片问用户。用户问现在是哪一档、"
       "各档什么意思时，不填 level 查看；用户说「调到高」「以后进展你自己记就行」「还是每条都先问我」时，填 level 改过去。"
-      "low 每条都先问；medium 进展、日期、负责人直接改，关闭先问；high 原文明说已经完成的也直接关。只照用户说的改，不要自己提议后就改。",
+      "low 每条都先问；medium 进展、日期、负责人直接改，关闭先问；high 文件里明说已经完成的也直接关，口头说的先问。只照用户说的改，不要自己提议后就改。",
       {"level": {"type": "string", "enum": list(autonomy.NAMES), "description": "要改成哪一档；只是查看时不填"}, "project": _PROJECT},
       mode="ask", parallel=False, offer=_speaking, limit=3000)
 def memory_auto_update(args, ctx):

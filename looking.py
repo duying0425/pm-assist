@@ -263,13 +263,14 @@ def _found(user: dict, run: dict, result: dict) -> list[dict]:
     return sorted((row for row in rows.values() if briefing.can_decide(user, row)), key=_order)
 
 
-def report(run: dict, result: dict, left: int) -> str:
-    """看了哪些、没看完哪些，写在卡片最后。left：新读到、没列出来的有几件。"""
+def report(run: dict, result: dict, left: int, before: int = 0) -> str:
+    """看了哪些、没看完哪些，写在卡片最后。left：新读到、没列出来的有几件；before：列出来的里有几件是以前就读出来的。"""
     look, unread, blank = run["look"], result.get("unread") or [], result.get("blank") or []
     failed = result.get("error") and not result.get("out_of_calls")
     done = [ref for ref in run["refs"] if ref not in {*unread, *blank}] if "unread" in result else []
     seen, cannot = look.get("seen") or [], [*(look.get("cannot") or []), *blank]
-    lines = [f"看了 {len(done)} 份：{_names(done)}。" if done else "",
+    lines = [f"上面有 {before} 处是之前就读出来、还没定的，这次一起列上。" if before else "",
+             f"看了 {len(done)} 份：{_names(done)}。" if done else "",
              f"{len(seen)} 份之前就看过，没有新内容，没有重看。" if seen else "",
              "这个范围里没有找到能读的文件。" if not (run["refs"] or seen or cannot or failed) else "",
              f"{len(unread) or len(run['refs'])} 份没读成，过一会儿再跟我说一次「看一下」。" if failed else
@@ -301,7 +302,8 @@ async def finish(run: dict, result: dict) -> None:
         return
     shown = rows[:briefing.NOW_ITEMS]
     fresh = sum(not candidates.updating(row) for row in rows[briefing.NOW_ITEMS:])
-    await briefing.send_look(user, run["id"], shown, report(run, result, fresh), told, part=bool(result.get("unread")))
+    before = sum(row["id"] not in set(result.get("ids") or []) for row in shown)
+    await briefing.send_look(user, run["id"], shown, report(run, result, fresh, before), told, part=bool(result.get("unread")))
 
 
 absorb.BEFORE_LOOK, absorb.AFTER_LOOK = prepare, finish

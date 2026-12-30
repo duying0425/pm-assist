@@ -105,4 +105,4 @@ def changes(user: dict, projects: list[str], days: int) -> list[dict]:
     since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(MAX_DAYS, days)))).strftime(_STAMP)
     rows = db.list_candidates(projects=projects, status="approved", reviewed_since=since) if projects else []
     rows = [row for row in rows if access.can_review(user, row["project"], row["target_type"], row["payload"])]
-    return sorted(rows, key=lambda row: (row["reviewer"].startswith("system:"), row["reviewed_at"]), reverse=True)
+    return sorted(rows, key=lambda row: (row["reviewer"].startswith("system:"), row["reviewed_at"], row["id"]), reverse=True)

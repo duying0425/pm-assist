@@ -122,7 +122,7 @@ def _display(item: dict) -> dict:
     evidence = item.get("evidence")
     if isinstance(evidence, dict) and evidence.get("ref"):
         extra["evidence"] = {key: _shown(evidence.get(key), 120 if key == "quote" else 200)
-                             for key in ("ref", "locator", "date", "quote", "how", "to", "exact") if evidence.get(key)}
+                             for key in ("ref", "locator", "date", "quote", "how", "to", "exact", "spoken") if evidence.get(key)}
     if item.get("chasing"):         # 对方在催（briefing.py 排进定时消息）
         extra["chasing"] = True
     conflict = item.get("conflict")

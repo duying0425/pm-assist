@@ -4,7 +4,7 @@
 
 * 低：每条都先问。
 * 中：进展、日期、负责人、优先级直接改；关闭、解除先问。
-* 高：依据明说已经完成、已经解除的，也直接关。
+* 高：文件里明说已经完成、已经解除的，也直接关。聊天、录音、会议里口头说的不算：「先把样件给寄了」多半是打算。
 
 不分档都守的：说法矛盾的、被新结论取代的先问；日期、负责人、优先级现在的值是本人亲口说的、亲手改的，资料说法不同时先问，
 查不出是谁写的也当成本人写的；本人答过「还没完」的先问；每周整理猜的（origin=review）不自动写；新提到的事不归这里管，照旧先记着。
@@ -25,7 +25,7 @@ NAMES = {LOW: "低", MEDIUM: "中", HIGH: "高"}
 MEANS = {
     LOW: "每条更新都先发卡片问你，点了才改",
     MEDIUM: "有新进展、改日期、换负责人、改优先级的直接改；关闭待办、解除风险先问你",
-    HIGH: "中档直接改的都直接改；原文明说已经完成、已经解除，或者微信里已经发给对方的，也直接关掉，拿不准的才问你",
+    HIGH: "中档直接改的都直接改；文件里明说已经完成、已经解除，或者微信里已经把文件发给对方的，也直接关掉；聊天和录音里口头说的、拿不准的先问你",
 }
 ALWAYS = ("三档都一样：直接改了什么都会告诉你，每条都能撤回；你亲口说过、亲手改过的日期、负责人和优先级，资料里说法不同时先问你；"
           "说法互相矛盾的先问你；新提到的事先记着，关键时才问。")
@@ -40,7 +40,9 @@ VALUES = ("due_date", "owner", "priority")
 _OVER = re.compile(r"已经?(?:[发交寄]|提交|交付|完成|解决|解除|消除|关闭|验收|签|定稿|到货)|(?:发出|寄出|提交|交付|完成|解决|解除|消除|关闭|搞定)了|"
                    r"通过(?:了|评审|验收)|闭环了")
 _NOT_YET = re.compile(r"[没未尚待若如]|还[在要差有]|计划|准备|打算|预计|争取|将|会[在于]|快要?|差不多|基本|大概|大部分|部分|可能|应该|之后|以后再|"
-                      r"[吗么呢?？]|才能|要求|需要|除了|只有|初步|第一[版批稿]|\d+%")
+                      r"[吗么呢吧把?？]|才能|要求|需要|除了|只有|初步|第一[版批稿]|\d+%|重新|再次|上次|以为|听说|据说|失败|回滚|是否|能否|可否|有没有|不[用再算]")
+_FORM = re.compile(r"一并(?:送达|提交|提供|交付|附)|随(?:函|附|本|文|件|货)|详见|见附|附后|附上")      # 文件里的格式话，不说明真的发了
+_STILL = re.compile(r"(?:仍|尚|依然)(?:待|未|没|在|需)|待(?:确认|定|反馈|回复)|未(?:定|确认)|还没[定有]|没有(?:变化|进展)")
 
 
 def level(project: str) -> str:
@@ -57,10 +59,11 @@ def by_itself(row: dict) -> bool:
     if not record or record["status"] not in ("open", "active"):
         return False
     if item["field"] == "note":
-        return True
+        return bool(item.get("chasing")) or _moved_on(str(item["value"]), str(item["evidence"].get("quote") or ""))
     if item["field"] in VALUES:
         return _not_the_users(row, str(record.get(item["field"]) or ""))
-    return chosen == HIGH and item["value"] in ("done", "resolved") and _plainly_over(item["evidence"]) and not _said_not_yet(row)
+    return (chosen == HIGH and item["value"] in ("done", "resolved") and row["origin"] != "meeting" and _plainly_over(item["evidence"], record["title"])
+            and not _said_not_yet(row))
 
 
 def _not_the_users(row: dict, current: str) -> bool:
@@ -78,11 +81,22 @@ def _not_the_users(row: dict, current: str) -> bool:
     return False
 
 
-def _plainly_over(evidence: dict) -> bool:
-    """微信里发给了对方；或者原文找得到这句话，而且这句话说的是已经完了。"""
+def _moved_on(value: str, quote: str) -> bool:
+    """真有进展。依据只是文件里的格式话，或者说的是还没变（「仍待确认」），就问一句。"""
+    return not _FORM.search(quote) and not _STILL.search(value)
+
+
+def _pairs(text: str) -> set[str]:
+    text = ledger.normalize(text)
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+def _plainly_over(evidence: dict, title: str) -> bool:
+    """微信里把文件发给了对方；或者文件里找得到这句话，说的就是这件事、已经完了，不是口头话、格式话。"""
     quote = str(evidence.get("quote") or "")
-    return evidence.get("how") == "sent" or bool(
-        evidence.get("exact") and not evidence.get("how") and _OVER.search(quote) and not _NOT_YET.search(quote))
+    return evidence.get("how") == "sent" or bool(_pairs(title) & _pairs(_OVER.sub("，", quote))) and bool(
+        evidence.get("exact") and not evidence.get("spoken") and not evidence.get("how") and _OVER.search(quote)
+        and not _NOT_YET.search(quote) and not _FORM.search(quote))
 
 
 def _said_not_yet(row: dict) -> bool:

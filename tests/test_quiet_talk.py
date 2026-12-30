@@ -218,11 +218,11 @@ class RecordTests(TalkCase):
         turn = self.say("你最近替我改了什么", reply(calls=[("recent_changes", {})]), reply("改了 2 条。"))
         self.assertEqual("改了 2 条。", turn.reply)
         listed = self.told()[0]["items"]
-        self.assertEqual(["读到以后用户同意的", "用户说的"], [row["how"] for row in listed])
-        self.assertIn("《电话记录》", listed[0]["source"])
+        self.assertEqual(["用户说的", "读到以后用户同意的"], [row["how"] for row in listed])         # 新的在前
+        self.assertIn("《电话记录》", listed[1]["source"])
         self.assertEqual("最近改过的，点错了可以撤回", self.shown["title"])
         self.assertPlain(self.shown)
-        self.say("第一条撤回", reply(calls=[("undo_changes", {"ids": [f"N{number}", "N999"]})]), reply("撤回了。"))
+        self.say("第二条撤回", reply(calls=[("undo_changes", {"ids": [f"N{number}", "N999"]})]), reply("撤回了。"))
         self.assertEqual([True, False], [row["ok"] for row in self.told()[0]["results"]])
         self.assertNotIn("样品到了", db.get_todo(todo)["body"])
         self.assertPlain(self.shown)

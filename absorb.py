@@ -467,8 +467,26 @@ def memory_context(project: str, material: str, *, budget: int | None = None, to
     text = "\n".join(f"### {title}\n" + ("\n".join(lines) if lines else "（无）") for title, lines in sections)
     if omitted > 0:
         text += f"\n（另有 {omitted} 条与这批资料关系不大的记忆未列出）"
-    memory.text = text
+    memory.text = text + (_already(project, today, score) if quiet.enabled(project) else "")
     return memory
+
+
+ALREADY_CHARS, REFUSED_DAYS = 2500, 90       # 下面两段各最多多少字；多久以前说过不要的还算
+
+
+def _already(project: str, today: date, score: Callable[[str, object, str], float]) -> str:
+    """用户说过不要的、会议里已经定下的：不在待办和事项里，不给模型看，它就会换个说法当成新的再提。"""
+    refused, seen = [], set()
+    for row in reversed(db.list_candidates(projects=[project], status="ignored",
+                                           created_since=(today - timedelta(days=REFUSED_DAYS)).isoformat())):
+        title = str(row["payload"].get("title") or "").strip()
+        if row["payload"].get("kind") in ("new_todo", "new_fact") and title and title not in seen:
+            seen.add(title)
+            refused.append((score(title, "", row["created_at"]), f"- {title[:60]}"))
+    settled = [(score(row["text"], "", row["day"]), f"- {row['day']} {' '.join(row['text'].split())[:100]}")
+               for row in db.meeting_decisions(project, (today - timedelta(days=30)).isoformat())]
+    return "".join(f"\n### {title}\n" + "\n".join(_fit(lines, ALREADY_CHARS)) for title, lines in (
+        ("用户说过不要记的（换个说法也不要再提）", refused), ("会议里已经定下的（已有记录，不要当成新的事提）", settled)) if lines)
 
 
 def related(project: str, text: str, *, limit: int = 15) -> list[str]:
@@ -612,6 +630,10 @@ IMPORTANCE_RULE = ("每条（confirm 除外）带 \"importance\"：5 影响交�
 ENDING_RULE = """
 另外特别留意已有条目有没有结果：
 - 资料说明某条待办已经做完（已发出、已提交、已交付、已确认、已验收），或某个风险、问题、依赖已经解除的，用 update 写 status：待办 done，事项 resolved；quote 照抄说明它已经完成的那句。只是计划做、正在做、快做完的不算，用 note。
+- 聊天和录音里的口头话先看上下文：打算、疑问、转述（「先把样件给寄了」「上回那个过了吧」）不等于已经做完，说不准就不提。
+- 文件自己写的送达、附送条款（「一并送达」「随函附上」「详见附件」）是格式话，不说明已经发出或交付，不能作依据。
+- 状态没有变化的（仍待确认、还没定、继续推进）不是进展，不用 note。
+- 同一件事前后说法不同，以日期最晚的资料为准：早的资料说没定、要做，晚的资料或者记忆里已经定了、做了，早的那条不提。
 - 资料里对方在追问、催促某条还没做完的待办的，用 note 并加 "chasing":true，value 写谁在什么时候催什么。
 - 第 7 条的条数只算新增的。已有条目的变化（日期、负责人、状态、进展、被新结论取代）看到就提，不要因为条数省掉，最多 {updates} 条。"""
 
@@ -767,7 +789,8 @@ def _evidence(change: dict, dates: dict[str, str], pieces: list[Piece], *, loose
         return None
     locator, quote = str(raw.get("locator") or "")[:120], str(raw.get("quote") or "")[:160]
     return {"ref": ref, "locator": locator, "quote": quote, "date": _said_on(ref, locator, quote, pieces) or dates[ref],
-            "exact": bool(_quoted(ref, quote, pieces))}
+            "exact": bool(_quoted(ref, quote, pieces)),
+            "spoken": any(piece.chat or sources.SPOKEN_HEAD.search(piece.text) for piece in pieces if piece.ref == ref)}
 
 
 def judge(project: str, changes: list, memory: Memory, dates: dict[str, str], today: date,

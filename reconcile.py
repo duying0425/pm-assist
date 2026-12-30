@@ -67,6 +67,7 @@ SYSTEM = """你核对新提的台账条目是不是已有条目的重复。下�
 
 标题像但对象、批次、日期不同的（如 A 样和 B 样）是两件事，用 add。拿不准用 add。
 只输出 JSON：{"results":[{"i":1,"decision":"add|merge|noop","n":"T12","note":"…"}]}"""
+REFUSED = "\n状态是「已忽略」的，是用户说过不要的：换了说法但还是那件事，用 noop。"        # 无感支持的项目才加
 
 
 @dataclass
@@ -264,7 +265,8 @@ async def run(project: str, proposals: list[dict], *,
             out.proposals.append(verdict.proposal)
     decisions = {}
     if unsure and model_call and calls_left > 0:
-        decisions = await _ask(unsure, model_call, record_call or (lambda usage: None))
+        decisions = await _ask(unsure, model_call, record_call or (lambda usage: None),
+                               SYSTEM + (REFUSED if quiet.enabled(project) else ""))
         out.calls = 1
     for number, (proposal, near) in enumerate(unsure, 1):
         _apply(out, proposal, near, decisions.get(number, {}))
@@ -341,7 +343,7 @@ def screen(project: str, proposals: list[dict], *, now: datetime | None = None, 
     return out
 
 
-async def _ask(unsure: list[tuple[dict, list[Known]]], model_call, record_call) -> dict[int, dict]:
+async def _ask(unsure: list[tuple[dict, list[Known]]], model_call, record_call, system: str = SYSTEM) -> dict[int, dict]:
     import absorb   # absorb 经 candidates 引用本模块，这里晚一点再引
     lines = []
     for number, (proposal, near) in enumerate(unsure, 1):
@@ -349,7 +351,7 @@ async def _ask(unsure: list[tuple[dict, list[Known]]], model_call, record_call) 
             f"\n- {item.label}（{item.state}）{item.title}"
             + (f" · 负责:{item.owner}" if item.owner else "") + (f" · 日期:{item.due}" if item.due else "")
             for item in near))
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n\n".join(lines)}]
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(lines)}]
     usage: dict = {}
     try:
         content, usage = await model_call(messages, MAX_TOKENS)

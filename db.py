@@ -3199,6 +3199,14 @@ def _meeting_items(conn, meeting_id: int) -> list[dict]:
     )]
 
 
+def meeting_decisions(project: str, since: str) -> list[dict]:
+    """这个项目某天以来的会议定下的事（会议记录里的决议），新的在前。"""
+    with closing(get_conn()) as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT i.text, m.day FROM meeting_items i JOIN meetings m ON m.id=i.meeting_id"
+            " WHERE i.kind='decision' AND m.project=? AND m.day>=? ORDER BY m.day DESC, i.id DESC", (project, since))]
+
+
 def list_meeting_items(meeting_id: int, *, conn=None) -> list[dict]:
     with nullcontext(conn) if conn is not None else closing(get_conn()) as conn:
         return _meeting_items(conn, meeting_id)

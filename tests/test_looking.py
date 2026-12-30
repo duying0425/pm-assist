@@ -327,6 +327,27 @@ class LookTests(LookingCase):
             self.assertEqual("success", briefing.handle_card(button["value"], "admin")["toast"]["type"])
         self.assertEqual("active", db.get_fact(old)["status"])
 
+    def test_what_was_refused_or_decided_before_is_shown_to_the_model(self):
+        ids, _ = candidates.queue("719", "file", [{"kind": "new_todo", "title": "整理旧图纸目录", "evidence": {"ref": "旧.md", "date": "2026-12-20", "quote": "整理"}}])
+        candidates.review(ids[0], "pm", approve=False)
+        with patch.object(db, "meeting_decisions", return_value=[{"day": "2026-12-28", "text": "样件外壳用铝合金"}]):
+            self.file("进展.md", "# 进展\n整理旧图纸目录，样件外壳用铝合金")
+            self.through(paths=["进展.md"])
+        asked = str(self.model.calls[0])
+        self.assertIn("用户说过不要记的（换个说法也不要再提）", asked)
+        self.assertIn("- 整理旧图纸目录", asked)
+        self.assertIn("- 2026-12-28 样件外壳用铝合金", asked)
+        settings.update("quiet_support", "0", "admin", project="719")
+        self.assertNotIn("用户说过不要记的", absorb.memory_context("719", "整理旧图纸目录").text)
+
+    def test_what_was_waiting_before_is_said_so(self):
+        number = self.todo("温控接口协议发给郑老师")
+        self.file("进展.md", "# 进展\n初稿写完了")
+        self.through(update(number, "note", "初稿写完了", "进展.md", "初稿写完了"), paths=["进展.md"])
+        self.file("进展.md", "# 进展\n初稿写完了\n\n# 又一节\n样件寄了一半", hours_ago=1)
+        _, _, (card,) = self.through(update(number, "note", "样件寄了一半", "进展.md", "样件寄了一半"), paths=["进展.md"])
+        self.assertIn("上面有 1 处是之前就读出来、还没定的，这次一起列上。", self.words(card))
+
     def test_a_failed_read_is_said_plainly(self):
         self.file("进展.md", "# 进展\n初稿写完了")
         looking.start(db.get_user("pm"), "719", paths=["进展.md"])

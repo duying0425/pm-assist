@@ -48,7 +48,7 @@ class RuleTests(LevelCase):
                 self.level(level)
                 got = []
                 for field, value, quote in (("note", f"{level}写完了", "写完了"), ("due_date", "2027-01-08", "8 号给"), ("status", "done", DONE)):
-                    row = self.suggest(self.todo(f"{level}{field}的事"), field, value, quote=quote)
+                    row = self.suggest(self.todo(f"{level}{field}寄样件的事"), field, value, quote=quote)
                     got += [field] if row["status"] == "approved" else []
                 self.assertEqual(wrote, got)
 
@@ -78,11 +78,36 @@ class RuleTests(LevelCase):
             with self.subTest(quote):
                 row = self.suggest(self.todo(f"事情：{quote}"), "status", "done", quote=quote)
                 self.assertEqual("approved" if closed else "pending", row["status"])
+        for quote in ("上次评审通过了", "把报价单提交了", "报价单已提交，随函附上", "不用重新评了，评审通过了"):
+            with self.subTest(quote):
+                self.assertEqual("pending", self.suggest(self.todo(f"事情：{quote}"), "status", "done", quote=quote)["status"])
+        self.assertEqual("pending", self.suggest(self.todo("约实验室排期"), "status", "done", quote="样机验收已完成")["status"])     # 说的不是这件事
         for how, closed in (("sent", True), ("got", False), ("done", False), ("draft", False)):
             with self.subTest(how):
                 row = self.suggest(self.todo(f"{how}的文件"), "status", "done", quote="已提交.docx", origin="track", how=how)
                 self.assertEqual("approved" if closed else "pending", row["status"])
         self.assertEqual("pending", self.suggest(self.todo("不做的"), "status", "cancelled", quote="已经取消")["status"])
+
+    def test_what_was_only_said_is_asked(self):
+        """聊天、录音、会议里口头说做完了的，高档也先问；同一句话写在文件里就直接关。"""
+        self.level("high")
+        for number, (path, text) in enumerate((("聊天.md", "**张工** 2026-12-30 09:05\n收到\n\n**我** 2026-12-30 09:06\n样件已经寄出\n"),
+                                               ("录音.md", "## 00:01:24 张工\n样件已经寄出\n\n## 00:01:30 李工\n好\n"),
+                                               ("周报.md", "# 周报\n样件已经寄出"))):
+            with self.subTest(path):
+                todo = self.todo(f"第 {number} 批样件寄出")
+                self.file(path, text)
+                self.through(update(todo, "status", "done", path, DONE), paths=[path])
+                self.assertEqual("done" if path == "周报.md" else "open", db.get_todo(todo)["status"])
+        self.assertEqual("pending", self.suggest(self.todo("会议里说的"), "status", "done", quote=DONE, origin="meeting", ref="M1")["status"])
+
+    def test_form_words_and_no_change_are_not_progress(self):
+        for value, quote, wrote in (("图纸已送达对方", "图纸与本说明一并送达", False), ("接口仍待确认", "接口待确认", False),
+                                    ("方案已写明以对方确认为准，仍待确认", "以对方确认为准", False),
+                                    ("初稿写完了，还要送评审", "初稿写完了", True), ("和对方谈过一轮", "谈过一轮", True)):
+            with self.subTest(value):
+                row = self.suggest(self.todo(f"事情：{value}"), "note", value, quote=quote)
+                self.assertEqual("approved" if wrote else "pending", row["status"])
 
     def test_a_quote_not_found_in_the_material_does_not_close(self):
         self.level("high")
