@@ -159,7 +159,7 @@ class PickTests(BriefingCase):
         for number in range(7):
             self.todo(f"待办{number}")
         self.push()
-        self.assertIn("另外还有 3 件到期或逾期的没列", self.lines(self.cards()[0])[-1])
+        self.assertIn("另外还有 3 件快到期或已经逾期的没列", self.lines(self.cards()[0])[-1])
 
     def test_unanswered_twice_then_once_a_week(self):
         self.todo("一直没动的", "2026-12-24")

@@ -19,7 +19,7 @@ clues:
 meetings:
   - {name: 项目周例会, frequency: 每周, attendees: 项目经理、技术负责人、核心成员}
   - {name: 技术评审会, frequency: 每两周, attendees: 技术负责人、核心成员}
-roles: [技术负责人, 发起人]
+roles: [技术负责人]
 milestones:
   - {title: 立项评审, week: 2}
   - {title: 总体方案评审, week: 8}

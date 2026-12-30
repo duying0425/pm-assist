@@ -308,7 +308,7 @@ POST_HOOKS: list[Callable[[Call, Ctx], None]] = [hook_coverage, hook_serialize, 
 
 _PROGRESS = {
     "list_directory": "浏览目录", "find_files": "查找文件", "read_document": "读取", "search_text": "检索正文",
-    "query_todos": "查询待办", "query_facts": "查询台账", "query_unconfirmed": "查询新读到的事", "look_through": "看这批资料", "delegate": "子任务阅读", "load_skill": "加载方法",
+    "query_todos": "查询待办", "query_facts": "查询台账", "query_unconfirmed": "查询新读到的事", "look_through": "看这批资料", "memory_auto_update": "记忆自动更新的设置", "delegate": "子任务阅读", "load_skill": "加载方法",
     "find_meetings": "查找会议", "read_meeting": "读取会议", "query_people": "查询人员",
     "propose_ledger_changes": "整理入库建议", "answer_unconfirmed": "记下你的决定", "file_meeting": "给会议归项目",
     "recent_changes": "查最近改了什么", "undo_changes": "撤回", "preview_edit": "生成修改预览",

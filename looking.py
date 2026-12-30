@@ -17,6 +17,7 @@ from pathlib import PurePosixPath
 
 import absorb
 import access
+import autonomy
 import briefing
 import candidates
 import db
@@ -139,6 +140,12 @@ def _order(row: dict) -> tuple[int, int]:
     return rank, row["id"]
 
 
+def _changed(user: dict, result: dict) -> list[dict]:
+    """这次自己改好的（autonomy.py）。"""
+    return [row for row in db.get_candidates(result.get("ids") or []) if row["status"] == "approved" and row["reviewer"] == autonomy.ACTOR
+            and access.can_review(user, row["project"], row["target_type"], row["payload"])]
+
+
 def _found(user: dict, run: dict, result: dict) -> list[dict]:
     """这次读出来的，加上（让看的那种）同一批资料以前读出来、还没点的。"""
     rows = {row["id"]: row for row in db.get_candidates(result.get("ids") or [])}
@@ -172,15 +179,15 @@ async def finish(run: dict, result: dict) -> None:
         db.add_absorb_run(run["project"], refs=result["unread"], planned_files=len(result["unread"]), include_history=1,
                           requested_by=run["requested_by"], status="later", day=absorb._today().isoformat(),
                           look={"ask": run["look"].get("ask", 0)})
-    rows, ask = _found(user, run, result), run["look"].get("ask")
+    rows, told, ask = _found(user, run, result), _changed(user, result), run["look"].get("ask")
     if not ask:
         rows = [row for row in rows if candidates.updating(row)]
-        if rows:
-            await briefing.send_look(user, run["id"], rows[:briefing.NOW_ITEMS], f"刚才看{_names(run['refs'])}的时候对出来的。")
+        if rows or told:
+            await briefing.send_look(user, run["id"], rows[:briefing.NOW_ITEMS], f"刚才看{_names(run['refs'])}的时候对出来的。", told)
         return
     shown = rows[:briefing.NOW_ITEMS]
     fresh = sum(not candidates.updating(row) for row in rows[briefing.NOW_ITEMS:])
-    await briefing.send_look(user, run["id"], shown, report(run, result, fresh))
+    await briefing.send_look(user, run["id"], shown, report(run, result, fresh), told)
 
 
 absorb.AFTER_LOOK = finish

@@ -529,6 +529,7 @@ class ReadingTests(TrackingCase):
         self.assertEqual(1, len(db.list_absorb_runs(project="719", statuses=("queued",))))
 
     def test_progress_is_asked_and_noted_once_agreed(self):
+        settings.update("memory_auto_update", "low", "admin", project="719")
         number = self.todo("温控接口协议发给郑老师")
         self.at(WEDNESDAY)
         ids, _ = candidates.queue("719", "file", [{"kind": "update_todo", "id": number, "field": "note", "value": "初稿写完了。",

@@ -713,12 +713,17 @@ def _same(field_name: str, old, new) -> bool:
     return ledger.normalize(old) == ledger.normalize(new)
 
 
-def _said_on(ref: str, locator: str, quote: str, pieces: list[Piece]) -> str:
-    """一份资料里各段日期不同（聊天）时，这句话是哪天说的：先找原话（中间省略了的，各截都要在），再看定位里写的哪天；
-    都对不上时按最早那天，免得拿旧话盖新记录。"""
-    mine = _joined([piece for piece in pieces if piece.ref == ref])     # 和模型看到的写法一样
+def _quoted(ref: str, quote: str, pieces: list[Piece]) -> list[Piece]:
+    """原话在哪几段（中间省略了的，各截都要在）。"""
     parts = [ledger.normalize(part) for part in re.split(r"…+|\.{3,}", quote)]
-    said = [piece for piece in mine if any(parts) and all(part in ledger.normalize(piece.text) for part in parts)] or mine
+    return [piece for piece in _joined([piece for piece in pieces if piece.ref == ref])      # 和模型看到的写法一样
+            if any(parts) and all(part in ledger.normalize(piece.text) for part in parts)]
+
+
+def _said_on(ref: str, locator: str, quote: str, pieces: list[Piece]) -> str:
+    """一份资料里各段日期不同（聊天）时，这句话是哪天说的：先找原话，再看定位里写的哪天；
+    都对不上时按最早那天，免得拿旧话盖新记录。"""
+    said = _quoted(ref, quote, pieces) or _joined([piece for piece in pieces if piece.ref == ref])
     named = [piece for piece in said if piece.date and piece.date in locator]
     return min((piece.date for piece in named or said), default="")
 
@@ -737,7 +742,8 @@ def _evidence(change: dict, dates: dict[str, str], pieces: list[Piece], *, loose
     if not ref:
         return None
     locator, quote = str(raw.get("locator") or "")[:120], str(raw.get("quote") or "")[:160]
-    return {"ref": ref, "locator": locator, "quote": quote, "date": _said_on(ref, locator, quote, pieces) or dates[ref]}
+    return {"ref": ref, "locator": locator, "quote": quote, "date": _said_on(ref, locator, quote, pieces) or dates[ref],
+            "exact": bool(_quoted(ref, quote, pieces))}
 
 
 def judge(project: str, changes: list, memory: Memory, dates: dict[str, str], today: date,

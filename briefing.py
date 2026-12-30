@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import PurePosixPath
 
 import access
+import autonomy
 import candidates
 import db
 import due_reminder
@@ -264,8 +265,9 @@ def _new_text(row: dict) -> tuple[str, str, str]:
             return f"{title}\n{said}", *(("发了，关掉", "还没发") if item["evidence"]["how"] == "draft" else ("关掉", "还没完"))
         return f"{title}\n看起来{_CLOSING[item['value']]}{f'，{basis}' if basis else ''}。可以关掉吗？", "关掉", "还没完"
     if conflict.get("old"):
-        return (f"{title}\n原来记的是「{_clean(conflict['old'], 60)}」，{basis or '新资料里的说法不一样'}。以新的为准吗？",
-                "以新的为准", "保持原样")
+        held = (_clean(wording.change_text(item)) if item.get("field") else         # conflict["old"] 带编号，是给核对用的，不拿来给人看
+                f"原来记的是「{_clean(item.get('entity_title') or re.sub(r'#T?[0-9]+', '', conflict['old']), 60)}」")
+        return f"{title}\n{held}，{basis or '新资料里的说法不一样'}。和原来说的不一样，以新的为准吗？", "以新的为准", "保持原样"
     if item.get("field") == "note":         # 正文里已经带了出处（candidates.queue）
         return f"{title}\n{'对方在催' if item.get('chasing') else '新进展'}：{_clean(item.get('value'), 200)}。要记上吗？", "记上", "不用"
     if row["op"] == "supersede":
@@ -297,7 +299,7 @@ def _show_new(entry: dict, change: dict | None, reader: Reader) -> Shown | None:
         text, done, *_ = _change_text(row)
     else:
         text, done = text.partition("\n")[0], _NEW_DONE.get(row["status"], "这条没记成，原来的内容可能已经改过")
-    undo = row["status"] == "approved" and row["reviewer"] == reader.open_id and ledger.can_undo(row["target_type"], row["payload"])
+    undo = row["status"] == "approved" and row["reviewer"] in (reader.open_id, autonomy.ACTOR) and ledger.can_undo(row["target_type"], row["payload"])
     return Shown(text, done, (("撤回", "undo", "default", {}),) if undo else ())
 
 
@@ -496,7 +498,7 @@ def _slot(now: datetime, reader: Reader, rows: dict[str, dict]) -> tuple[str, in
         return AM, reader.limit if whole else reader.limit - reader.limit // 3
     if steady or now.hour < afternoon or PM in rows or int(rows[AM]["created_at"][11:13]) >= afternoon:
         return None
-    left = reader.limit - len(rows[AM]["items"])
+    left = reader.limit - sum(asks(entry) for entry in rows[AM]["items"])
     return (PM, left) if left > 0 else None
 
 
@@ -529,6 +531,9 @@ async def push(now: datetime | None = None) -> int:
             if not due:
                 continue
             slot, items, more = due
+            told = await asyncio.to_thread(changed_by_itself, user, now)
+            chased = {entry["id"] for entry in items if entry["kind"] == "chase"}      # 「对方在催」已经单列一件
+            items = [*items, *_told([row for row in told if row["id"] not in chased])]
             briefing_id = await asyncio.to_thread(db.add_briefing, open_id, now.date().isoformat(), slot, items, more,
                                                   now.strftime("%Y-%m-%d %H:%M:%S"))
             if not briefing_id or not items:        # 没有要紧的事也记一笔，这个时段不再查
@@ -536,6 +541,8 @@ async def push(now: datetime | None = None) -> int:
             try:
                 row = await asyncio.to_thread(db.get_briefing, briefing_id)
                 await notify.push(open_id, await asyncio.to_thread(card, row), kind="briefing")
+                await asyncio.to_thread(db.mark_candidates_pushed, [row["id"] for row in told],
+                                        now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
                 sent += 1
             except Exception:
                 await asyncio.to_thread(db.delete_briefing, briefing_id)     # 没记进发件箱：下一轮重来
@@ -554,6 +561,7 @@ async def push(now: datetime | None = None) -> int:
 NOW, LOOK = "now", "look"          # 当场问的、对话里让看资料看完发的，时段记成 now 加时间、look 加编号
 SAYS = "says"                      # 消息里只是说明的一段，不用点
 NOW_GAP = timedelta(minutes=30)    # 两条之间至少隔多久
+TOLD_ITEMS, TOLD_DAYS = 10, 7      # 自己改好的一条消息最多列几处、往回看几天
 READ_WAIT = timedelta(minutes=30)  # 正在读资料时最多等多久
 NOW_ITEMS = 10                     # 一条最多几件，多出来的等这一张点完再发
 
@@ -579,8 +587,22 @@ async def push_now(now: datetime | None = None) -> int:
     return sent
 
 
-def _entries(rows: list[dict]) -> list[dict]:
-    return [{"kind": "new", "id": row["id"], "key": f"new:{row['id']}"} for row in rows]
+def _entries(rows: list[dict], **extra) -> list[dict]:
+    return [{"kind": "new", "id": row["id"], "key": f"new:{row['id']}", **extra} for row in rows]
+
+
+def _told(rows: list[dict]) -> list[dict]:
+    """系统自己改好的（autonomy.py）：列在要问的后面，只是告诉一声，可以撤回。"""
+    more = len(rows) - TOLD_ITEMS
+    return _entries(rows[:TOLD_ITEMS], told=1) + (
+        [{"kind": SAYS, "text": f"另外还更新了 {more} 处。问我「你最近替我改了什么」，可以逐条看、逐条撤回。"}] if more > 0 else [])
+
+
+def changed_by_itself(user: dict, now: datetime) -> list[dict]:
+    """系统自己改的、还没告诉过这个人的。"""
+    since = (now - timedelta(days=TOLD_DAYS)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return [row for row in db.told_nobody(quiet.projects_of(user), since)
+            if access.can_review(user, row["project"], row["target_type"], row["payload"])]
 
 
 async def _send(open_id: str, slot: str, items: list[dict], now: datetime) -> bool:
@@ -597,11 +619,11 @@ async def _send(open_id: str, slot: str, items: list[dict], now: datetime) -> bo
     return True
 
 
-async def send_look(user: dict, run_id: int, rows: list[dict], said: str) -> bool:
-    """对话里让看的资料看完了（looking.py）：要定的逐条列出来，看了哪些写在最后。本人在等，不避开免打扰时段。"""
+async def send_look(user: dict, run_id: int, rows: list[dict], said: str, told: list[dict] = ()) -> bool:
+    """对话里让看的资料看完了（looking.py）：要定的逐条列出来，再列自己改好的（told），看了哪些写在最后。本人在等，不避开免打扰时段。"""
     now = datetime.now(timezone.utc).astimezone(db.SHANGHAI)
-    sent = await _send(user["open_id"], f"{LOOK}{run_id}", [*_entries(rows), {"kind": SAYS, "text": said}], now)
-    await asyncio.to_thread(db.mark_candidates_pushed, [row["id"] for row in rows], now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+    sent = await _send(user["open_id"], f"{LOOK}{run_id}", [*_entries(rows), *_told(told), {"kind": SAYS, "text": said}], now)
+    await asyncio.to_thread(db.mark_candidates_pushed, [row["id"] for row in (*rows, *told)], now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
     return sent
 
 
@@ -631,6 +653,11 @@ def _fresh(user: dict, now: datetime) -> list[dict]:
 
 
 # ── 卡片 ────────────────────────────────────────────────────
+
+def asks(entry: dict) -> bool:
+    """这一项是要人定的，不是说明，也不是告诉一声。"""
+    return entry["kind"] != SAYS and not entry.get("told")
+
 
 def _project_of(entry: dict) -> str:
     """一条消息里混着几个项目时，写明这件是哪个项目的。"""
@@ -678,6 +705,8 @@ def card(row: dict, *, opened: int | None = None) -> dict:
         if mixed and named[index]:
             text = text.replace("\n", f"（{named[index]}）\n", 1) if "\n" in text else f"{text}（{named[index]}）"
         rows = [shown.buttons, *([shown.more] if opened == index else [])]
+        if entry.get("told") and not (index and row["items"][index - 1].get("told")):
+            blocks.append(views.text("**这些已经改好了，不对就撤回：**"))
         blocks.append(views.text(text))
         for buttons in rows:
             made = [views.button(label, {"action": f"brief_{verb}", "b": row["id"], "i": index, **extra}, style)
@@ -685,23 +714,25 @@ def card(row: dict, *, opened: int | None = None) -> dict:
             blocks += [views.actions(made[at:at + BUTTONS_PER_ROW]) for at in range(0, len(made), BUTTONS_PER_ROW)]
         blocks.append(views.divider())
     if row["more"]:
-        blocks.append(views.text(f"另外还有 {row['more']} 件到期或逾期的没列。想看就问我「还有哪些到期了」。"))
+        blocks.append(views.text(f"另外还有 {row['more']} 件快到期或已经逾期的没列。想看就问我「还有哪些到期了」。"))
     if not row["slot"].startswith(NOW) and (filed := _filed(row)):
         blocks.append(views.text(filed))
-    projects = list(dict.fromkeys(filter(None, named)))
+    projects, told = list(dict.fromkeys(filter(None, named))), sum(bool(entry.get("told")) for entry in row["items"])
+    hello = "早上好" if int(row["created_at"][11:13]) < 12 else "下午好"
     about = f"{projects[0]} " if len(projects) == 1 else ""
     if row["slot"].startswith((NOW, LOOK)):
         if easy > 1:
             blocks.append(views.actions([views.button("都记下来" if easy == left else f"进展和改动都记下来（{easy} 处）",
                                                       {"action": "brief_all", "b": row["id"], "i": 0}, "primary")]))
-        looked, asked = row["slot"].startswith(LOOK), any(entry["kind"] != SAYS for entry in row["items"])
+        looked, asked = row["slot"].startswith(LOOK), any(map(asks, row["items"]))
         title = (f"{'看完了，' if looked else ''}{about}有 {left} 件事看起来可以关了" if left and not easy else
                  f"{'看完了' if looked else '读了新资料'}，{about}有 {left} 处要跟你对一下" if left else
-                 f"✅ {about}处理好了" if asked else "看完了，没有要更新的")
+                 f"✅ {about}处理好了" if asked else f"看完了，{about}更新了 {told} 处" if told else "看完了，没有要更新的")
         return views.card(title, blocks, tone="blue" if left else "green")
+    if not left and told and not any(map(asks, row["items"])):
+        return views.card(f"{hello}，{about}更新了 {told} 处", blocks, tone="blue")
     if not left:
         return views.card(f"✅ {about}{'今早' if row['slot'] == AM else '下午'}说的事都处理好了", blocks, tone="green")
-    hello = "早上好" if int(row["created_at"][11:13]) < 12 else "下午好"
     return views.card(f"{hello}，{about}有 {left} 件事", blocks, tone="blue")
 
 
@@ -880,8 +911,10 @@ def prompt_section(user: dict, chat_type: str) -> str:
         return ""
     parts = []
     since = (datetime.now(db.SHANGHAI).date() - timedelta(days=3)).isoformat()
-    if row := next((row for row in reversed(db.list_briefings(user["open_id"], since)) if row["items"]), None):
-        lines = [f"{number}. {text}" for number, entry in enumerate(row["items"], 1) if (text := _spoken(entry))]
+    if row := next((row for row in reversed(db.list_briefings(user["open_id"], since))
+                    if any(entry["kind"] != SAYS for entry in row["items"])), None):
+        lines = [f"{number}. {text}{'（已经改好，只是告诉用户一声）' if entry.get('told') else ''}"
+                 for number, entry in enumerate(row["items"], 1) if (text := _spoken(entry))]
         parts.append(f"{row['day']} 发给用户的消息，用户说「第 2 件」「早上那条」时指的是它：\n" + "\n".join(lines))
     waiting = len(db.list_candidates(projects=names, background=True))
     if waiting:

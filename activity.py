@@ -49,7 +49,7 @@ def timeline(project: str, rows: dict) -> list[dict]:
                             _RUN.get(row["status"], row["status"])))
     names = _people(rows["briefings"])
     for row in rows["briefings"]:
-        items = [entry for entry in row["items"] if entry["kind"] != briefing.SAYS and briefing._project_of(entry) in (project, "")]
+        items = [entry for entry in row["items"] if briefing.asks(entry) and briefing._project_of(entry) in (project, "")]
         if not items:
             continue
         kind = ("当场问" if row["slot"].startswith(briefing.NOW) else "看完资料问" if row["slot"].startswith(briefing.LOOK) else
@@ -67,7 +67,7 @@ def figures(project: str, rows: dict, days: int) -> list[dict]:
     staff = {user["open_id"] for user in access.project_staff(project)}
     sent = [row for row in rows["outbox"] if row["open_id"] in staff]
     workdays = max(1, sum((datetime.now(db.SHANGHAI) - timedelta(days=back)).weekday() < 5 for back in range(days)))
-    asked = sum(entry["kind"] != briefing.SAYS and briefing._project_of(entry) in (project, "")
+    asked = sum(briefing.asks(entry) and briefing._project_of(entry) in (project, "")
                 for row in rows["briefings"] for entry in row["items"])
     right = sum(row["status"] == "approved" for row in rows["closings"])
     wrong = sum(row["status"] == "ignored" for row in rows["closings"])

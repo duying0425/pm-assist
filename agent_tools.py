@@ -14,6 +14,7 @@ import access
 import activity
 import agent
 from agent import Ctx, ToolError, tool
+import autonomy
 import briefing
 import candidates
 import db
@@ -27,6 +28,7 @@ import people
 import quiet
 import reconcile
 import routing
+import settings
 import workspace
 
 FACT_TYPES = ledger.FACT_TYPES
@@ -888,7 +890,7 @@ def answer_unconfirmed(args, ctx):
 
 
 @tool("recent_changes",
-      "用户问「你最近替我改了什么」「这几天记了哪些」「这条是谁改的」时，用它列出最近写进去的改动："
+      "用户问「你最近替我改了什么」「这几天记了哪些」「这条是谁改的」时，用它列出最近写进去的改动：资料里读到后自动改的、"
       "用户自己说的和点了同意的。答复后系统会附一张卡片，可以逐条撤回。",
       {"days": {"type": "integer", "description": "往回看几天，默认 7，最多 60"}, "project": _PROJECT},
       offer=_speaking, limit=12000)
@@ -927,6 +929,31 @@ def undo_changes(args, ctx):
         ctx.settled += [row["id"]] if result["ok"] else []
     _trace(ctx, f"undo_changes → {sum(item['ok'] for item in results)} 条")
     return {"results": results}
+
+
+@tool("memory_auto_update",
+      "「记忆自动更新」这一项设置：读资料、会议时发现已经记着的事有变化，哪些直接改、哪些先发卡片问用户。用户问现在是哪一档、"
+      "各档什么意思时，不填 level 查看；用户说「调到高」「以后进展你自己记就行」「还是每条都先问我」时，填 level 改过去。"
+      "low 每条都先问；medium 进展、日期、负责人直接改，关闭先问；high 原文明说已经完成的也直接关。只照用户说的改，不要自己提议后就改。",
+      {"level": {"type": "string", "enum": list(autonomy.NAMES), "description": "要改成哪一档；只是查看时不填"}, "project": _PROJECT},
+      mode="ask", parallel=False, offer=_speaking, limit=3000)
+def memory_auto_update(args, ctx):
+    user, allowed = _current_user(ctx), _unconfirmed_projects(ctx, ctx.user)
+    project = (args.get("project") or "").strip() or (ctx.project if ctx.project in allowed else allowed[0] if len(allowed) == 1 else "")
+    if project not in allowed:
+        raise ToolError("no_permission", "这个项目不能设置。" if project else "请说明是哪个项目。", "可以设置的项目：" + "、".join(allowed))
+    before = autonomy.level(project)
+    if chosen := args.get("level"):
+        if ctx.material:
+            raise ToolError("no_permission", "这一轮读过文件或会议，不能代用户改设置。", "请用户下一句单独说一次。")
+        if not access.can_manage_project(user, project):
+            raise ToolError("no_permission", "只有项目的 PM 或管理员能改这项设置。")
+        settings.update(autonomy.LEVEL.key, chosen, user["open_id"], project=project)
+    now = autonomy.level(project)
+    _trace(ctx, f"memory_auto_update({project}) → {before}{f' 改为 {now}' if now != before else ''}")
+    return {"project": project, "name": autonomy.LEVEL.label, "now": autonomy.NAMES[now], "before": autonomy.NAMES[before],
+            "levels": {autonomy.NAMES[key]: text for key, text in autonomy.MEANS.items()}, "always": autonomy.ALWAYS,
+            "note": "用平常话说现在是哪一档、这一档会怎么做；改了的说一句从哪档改到哪档，以后随时能改回来。只影响以后读到的。"}
 
 
 @tool("file_meeting",

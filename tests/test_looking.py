@@ -33,6 +33,7 @@ def new(title, ref, quote):
 class LookingCase(TrackingCase):
     def setUp(self):
         super().setUp()
+        settings.update("memory_auto_update", "low", "admin", project="719")         # 每条都先问；直接改的见 test_autonomy.py
         self.at(WEDNESDAY)
         clock = patch.object(briefing, "datetime", wraps=datetime)
         clock.start().now.side_effect = lambda tz=None: self.now.astimezone(tz)

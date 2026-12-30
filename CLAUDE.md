@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.38.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.39.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -134,6 +134,7 @@ pm-assist/
 ├── due_reminder.py  # 到期提醒（v1.31.0）：工作日早上每个 PM 一张卡，列逾期、今天和下一个工作日到期的待办，卡上可完成、改期、作废、撤回（不调模型）
 ├── quiet.py         # 无感支持（v1.32.0）的开关和判断：哪些项目、哪些人只收一条消息，按档案成熟度每天问几件，消息里不出现的内部用词 JARGON
 ├── briefing.py      # 定时消息（v1.32.0）：各功能用 register 交来想问的事（到期待办、未确认的新事、未归项目的会议、建档问题），排序、限量、合成一条；读资料、会议时看到已经记着的事有变化，当场发卡片问（push_now）；看完资料的那张卡（send_look）；按钮、撤回、对话里的提示；对话里记下的改动用平常说法画成卡（changes_card，v1.34.0）
+├── autonomy.py      # 记忆自动更新（v1.39.0）：读到已经记着的事有变化时，按低、中、高三档决定直接改还是先问（`by_itself`，`candidates.queue` 调）；直接改的记在 `system:quiet` 名下
 ├── looking.py       # 带着记忆看资料（v1.38.0）：对话里让看一批（工具 look_through）或读过某份文件以后，排一次资料吸收，读完发卡片逐条问；不写台账
 ├── office.py        # Word、Excel、PowerPoint、PDF 里的文字（v1.37.0）：资料吸收和对话读文件共用，经 `workspace.extract_text`
 ├── activity.py      # 后台运行记录（v1.35.0）：把读资料、每周整理、发出的消息、自动记上的、自动归的会议拼成时间表，和看效果的几个数（后台「日志」页，只给管理员）；对话工具 recent_changes 用同一批记录
@@ -331,7 +332,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 **due_reminders**（v1.31.0）：`id / open_id / day / items（JSON：[{id, due, mine}]，发卡时列了哪些和当时的截止日期）/ older（逾期太久只报条数的）/ changes（JSON：{待办编号: {field, old, new}}，卡上改过什么，撤回用）/ created_at`，每人每天一行（`UNIQUE(open_id, day)`），当天没有要提的也记一行（items 为空），之后不再查。
 
-**briefings**（v1.32.0）：`id / open_id / day / slot(am|pm) / items（JSON：[{kind, id, key, …}]，key 相同算同一件事）/ more（没列出来的到期待办件数）/ changes（JSON：{第几件: {field, old, new}}，撤回用）/ created_at（北京时间）`，每人每天每个时段一行（`UNIQUE(open_id, day, slot)`），没有要说的也记一行。当场问的那条 slot 是 `now` 加时分（v1.33.0），看完资料的是 `look` 加 `absorb_runs` 编号（v1.38.0）；items 里 `kind=says` 的只是一段说明，不用点。问过几次、早上问过没有都从这里往回看 60 天。
+**briefings**（v1.32.0）：`id / open_id / day / slot(am|pm) / items（JSON：[{kind, id, key, …}]，key 相同算同一件事）/ more（没列出来的到期待办件数）/ changes（JSON：{第几件: {field, old, new}}，撤回用）/ created_at（北京时间）`，每人每天每个时段一行（`UNIQUE(open_id, day, slot)`），没有要说的也记一行。当场问的那条 slot 是 `now` 加时分（v1.33.0），看完资料的是 `look` 加 `absorb_runs` 编号（v1.38.0）；items 里 `kind=says` 的只是一段说明，不用点；带 `told` 的是系统自己改好、告诉一声的（v1.39.0），都不算问人的件数（`briefing.asks`）。问过几次、早上问过没有都从这里往回看 60 天。
 
 **workspace_files**（v1.33.0）：`project / path / size / mtime / seen_at（北京时间，这个版本第一次被看到的时间；首次登记时已有的留空，按 mtime 算）`，无感支持项目里所有类型文件的登记，只有名字和时间。换了位置的文件沿用原来的时间；一次少了三成以上当作目录临时读不到，不删登记。
 
@@ -357,7 +358,7 @@ name / description / aliases（逗号分隔）/ created_by / active / updated_at
 
 v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8`、`agent_seconds=540`、`agent_result_chars=450000`。`model_context_tokens` 仍按模型窗口配置，缺省 128000。显式设置优先。飞书入口的外层超时取实际 `agent_seconds + 30`，每次同意继续时重新读取预算。
 
-**candidates**（无感支持的项目：带出处的「可以关了」指纹加上依据，同一件事一次只等一个回答，答过「还没完」有新依据才再问；1.38.0 以前进展类由 `system:quiet` 直接入库，现在都等人点。温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(内部 C 编号，卡片不显示) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed|reverted) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）、`candidate_chat_direct`（按项目，默认 `off`；`new_todo` 时 PM 私聊里亲口要加的新待办由本人直接入库，卡片上可撤回；打开了无感支持的项目不看这一项，见 `candidates.direct_changes`）。无感支持的项目里，还没确认的事换了一天、换了一处又被提到时，`payload.again` 记下是哪天哪里（`reconcile.note_again`），`payload.seen_at` 是记下的时间，有效期从它重新算。
+**candidates**（无感支持的项目：带出处的「可以关了」指纹加上依据，同一件事一次只等一个回答，答过「还没完」有新依据才再问；对已有条目的改动按 `autonomy.by_itself` 决定要不要由 `system:quiet` 直接入库（v1.39.0），直接改的 `pushed_at` 是告诉人的时间。温故知新待审队列，规格见 `docs/项目自动化/温故知新.md` 第 4 节）：`id(内部 C 编号，卡片不显示) / project / origin(chat|meeting) / origin_ref(chat_id 或 M 编号) / op(add|update) / target_type(todo|fact|schedule) / target_id / payload(JSON，ledger 校验后的建议) / reason / fingerprint / status(pending|approved|ignored|expired|failed|reverted) / requested_by / batch(对话卡批次，后台来源为空) / pushed_at / reviewer / reviewed_at / error / created_at / updated_at`，时间列 UTC。`(project, fingerprint, batch)` 唯一：后台来源同一指纹任何状态都不再入队，对话卡只合并仍待审的同一变更。会议行动项指纹用会议号 + 负责人 + 截止 + 正文（`meeting_items.id` 重建索引会变）。设置项：`candidate_push_gap_hours`（默认 4）、`candidate_quiet_hours`（默认 `21-8`）、`candidate_ttl_days`（默认 30）、`candidate_chat_direct`（按项目，默认 `off`；`new_todo` 时 PM 私聊里亲口要加的新待办由本人直接入库，卡片上可撤回；打开了无感支持的项目不看这一项，见 `candidates.direct_changes`）。无感支持的项目里，还没确认的事换了一天、换了一处又被提到时，`payload.again` 记下是哪天哪里（`reconcile.note_again`），`payload.seen_at` 是记下的时间，有效期从它重新算。
 
 **source_items**（温故知新资料登记，规格见 `docs/项目自动化/温故知新.md` 第 10 节）：`id / project / kind(file，以后 meeting|intake|chat 共用) / ref(工作区相对路径) / author(open_id) / size / mtime / hash(sha256) / segments(JSON [[指纹12位, 有效字数], …]) / source_date(资料日期) / status(active|deleted|excluded|skipped|error) / error / absorbed_hash / absorbed_segments / absorbed_at / extractor_version / first_seen_at / changed_at / scanned_at`，时间列 UTC。`(project, kind, ref)` 唯一。待吸收 = `status=active` 且有段落指纹不在 `absorbed_segments` 中，没有单独状态；`absorbed_*` 由 2b 吸收后写入。
 

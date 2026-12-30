@@ -245,10 +245,28 @@ def _undo_people(project: str, info: dict, actor: str) -> None:
         stakeholders.change(link["id"], {"active": False})
 
 
+_WHO = {       # 按平常话问，说清楚这个角色管什么
+    "客户接口人": "{0} 的客户那边，平时跟你对接的是谁？",
+    "客户决策人": "{0} 的客户那边，最后拍板的是谁？",
+    "技术负责人": "{0} 的技术方案由谁负责？",
+    "项目经理": "{0} 的项目经理是谁？",
+    "核心成员": "{0} 主要是哪几个人在做？",
+    "供应商接口": "{0} 的供应商那边，平时跟你对接的是谁？",
+    "顾问": "{0} 请了哪位顾问或专家？",
+    "发起人": "{0} 是谁提出来、拍板要做的？",
+}
+
+
+def _who(project: str, role: str) -> str:
+    if not quiet.enabled(project):
+        return f"{role}是谁？可以写几个人，用顿号分开。"
+    return (_WHO[role].format(project) if role in _WHO else f"{project} 的{role}是谁？") + "有几个人的话，用顿号分开。"
+
+
 step("people_core", subject="project", label="关键干系人", weight=3, essential=True, check=_check_people,
      hint=lambda project: f"告诉我{'、'.join(_core_people(project)[0])}是谁，或在后台「项目」页登记",
      questions=lambda project: [
-         Ask(f"people:{role}", f"{role}是谁？可以写几个人，用顿号分开。", "short",
+         Ask(f"people:{role}", _who(project, role), "short",
              reason="登记后，会议和资料里提到的人才能对上号") for role in _core_people(project)[0]],
      answer=_link_people)
 

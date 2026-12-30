@@ -28,6 +28,7 @@ from pathlib import PurePosixPath
 from typing import Callable
 
 import access
+import autonomy
 import db
 import ledger
 import notify
@@ -121,7 +122,7 @@ def _display(item: dict) -> dict:
     evidence = item.get("evidence")
     if isinstance(evidence, dict) and evidence.get("ref"):
         extra["evidence"] = {key: _shown(evidence.get(key), 120 if key == "quote" else 200)
-                             for key in ("ref", "locator", "date", "quote", "how", "to") if evidence.get(key)}
+                             for key in ("ref", "locator", "date", "quote", "how", "to", "exact") if evidence.get(key)}
     if item.get("chasing"):         # 对方在催（briefing.py 排进定时消息）
         extra["chasing"] = True
     conflict = item.get("conflict")
@@ -254,6 +255,8 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
             continue
         if candidate_id:
             ids.append(candidate_id)
+            if silent and autonomy.by_itself(db.get_candidate(candidate_id)):       # 按「记忆自动更新」选的档
+                auto_approve([candidate_id], autonomy.ACTOR)
     return ids, dropped
 
 

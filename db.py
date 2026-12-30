@@ -3791,6 +3791,24 @@ def list_candidates(*, projects: list[str] | None = None, status: str | None = "
         return [_candidate_row(row) for row in conn.execute(sql, params).fetchall()]
 
 
+def decided_on(target_type: str, target_id: int) -> list[dict]:
+    """对这一条做过决定的建议（同意的、不要的），新的在前。"""
+    with closing(get_conn()) as conn:
+        return [_candidate_row(row) for row in conn.execute(
+            "SELECT * FROM candidates WHERE target_type=? AND target_id=? AND status IN ('approved', 'ignored')"
+            " ORDER BY reviewed_at DESC, id DESC", (target_type, target_id))]
+
+
+def told_nobody(projects: list[str], since: str) -> list[dict]:
+    """系统自己改的（reviewer 是 system:quiet）、还没告诉过人的，旧的在前。"""
+    if not projects:
+        return []
+    with closing(get_conn()) as conn:
+        return [_candidate_row(row) for row in conn.execute(
+            f"SELECT * FROM candidates WHERE project IN ({','.join('?' * len(projects))}) AND status='approved'"
+            " AND reviewer='system:quiet' AND pushed_at IS NULL AND reviewed_at>=? ORDER BY reviewed_at, id", (*projects, since))]
+
+
 def latest_candidate_batch(origin_ref: str) -> str:
     with closing(get_conn()) as conn:
         row = conn.execute(

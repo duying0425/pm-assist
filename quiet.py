@@ -17,8 +17,8 @@ GROUP = "无感支持"
 MODE = settings.define(
     "quiet_support", group=GROUP, label="无感支持", kind="bool", default=False, per_project=True,
     description="打开后，这个项目不再单独发早报、待审建议、建档问题、到期提醒和会议登记回执，改为工作日早上（和下午）"
-                "发一条定时消息，只列要紧的事，直接点按钮或回一句就行。后台读资料、会议时，已经记着的事有变化就发卡片问，"
-                "点了才改；读到的新事先记着，关键时才问；"
+                "发一条定时消息，只列要紧的事，直接点按钮或回一句就行。后台读资料、会议时，已经记着的事有变化，按「记忆自动更新」的档位"
+                "直接改或先问；读到的新事先记着，关键时才问；"
                 "PM 私聊里亲口说的直接记下，可以撤回；会议按参会人直接归项目，拿不准的在定时消息里问。")
 AFTERNOON_HOUR = settings.define(
     "quiet_afternoon_hour", group=GROUP, label="下午那条几点起发", kind="int", default=15, minimum=10, maximum=20,
