@@ -561,6 +561,7 @@ async def push(now: datetime | None = None) -> int:
 NOW, LOOK = "now", "look"          # 当场问的、对话里让看资料看完发的，时段记成 now 加时间、look 加编号
 SAYS = "says"                      # 消息里只是说明的一段，不用点
 NOW_GAP = timedelta(minutes=30)    # 两条之间至少隔多久
+LEFT_OUT = 25                      # 没单独列出来的到期待办，最多写几件的名字
 TOLD_ITEMS, TOLD_DAYS = 10, 7      # 自己改好的一条消息最多列几处、往回看几天
 READ_WAIT = timedelta(minutes=30)  # 正在读资料时最多等多久
 NOW_ITEMS = 10                     # 一条最多几件，多出来的等这一张点完再发
@@ -685,6 +686,25 @@ def _filed(row: dict) -> str:
     return f"顺带说一声：会议{said}。不对就直接跟我说。"
 
 
+def _left_out(row: dict, reader: Reader) -> str:
+    """件数有限、没单独列出来的到期待办：逾期的、今天到期的写出名字，后面几天的只说几件。按现在的状态算，处理过的不再提。"""
+    reader.projects = reader.projects or quiet.projects_of(reader.user)
+    shown = {entry["id"] for entry in row["items"] if entry["kind"] == "todo"} | {
+        found["target_id"] for found in db.get_candidates([entry["id"] for entry in row["items"] if entry["kind"] in ("new", "chase")])
+        if found["target_type"] == "todo"}
+    groups: dict[str, list[str]] = {}
+    for found in _find_due(reader):
+        if found.entry["id"] not in shown and (todo := db.get_todo(found.entry["id"])):
+            due = date.fromisoformat(found.entry["due"])
+            said = "已经逾期" if due < reader.day else due_reminder.when(due, reader.day)
+            groups.setdefault(said, []).append(_clean(todo["title"], 40) + (f"（{todo['due_date'][5:]}）" if due < reader.day else ""))
+    now = {said: titles for said, titles in groups.items() if said in ("已经逾期", "今天到期")}
+    lines = [f"另外 {len(titles)} 件{said}：\n" + "\n".join(f"· {title}" for title in titles[:LEFT_OUT])
+             + (f"\n还有 {len(titles) - LEFT_OUT} 件" if len(titles) > LEFT_OUT else "") for said, titles in now.items()]
+    lines += [f"另外还有 {len(titles)} 件{said}。" for said, titles in groups.items() if said not in now]
+    return "\n".join([*lines, "哪件做完了、要改到哪天，直接跟我说就行。"]) if lines else ""
+
+
 def card(row: dict, *, opened: int | None = None) -> dict:
     """一条定时消息，按库里现在的状态画。opened：点了「换个日子」、要展开的那件。"""
     reader = Reader(db.get_user(row["open_id"]) or {"open_id": row["open_id"]}, date.fromisoformat(row["day"]))
@@ -713,8 +733,8 @@ def card(row: dict, *, opened: int | None = None) -> dict:
                     for label, verb, style, extra in buttons]
             blocks += [views.actions(made[at:at + BUTTONS_PER_ROW]) for at in range(0, len(made), BUTTONS_PER_ROW)]
         blocks.append(views.divider())
-    if row["more"]:
-        blocks.append(views.text(f"另外还有 {row['more']} 件快到期或已经逾期的没列。想看就问我「还有哪些到期了」。"))
+    if row["more"] and (left_out := _left_out(row, reader)):
+        blocks.append(views.text(left_out))
     if not row["slot"].startswith(NOW) and (filed := _filed(row)):
         blocks.append(views.text(filed))
     projects, told = list(dict.fromkeys(filter(None, named))), sum(bool(entry.get("told")) for entry in row["items"])

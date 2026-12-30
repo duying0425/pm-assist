@@ -155,11 +155,28 @@ class PickTests(BriefingCase):
                 keys = [entry["key"] for items in rows.values() for entry in items]
                 self.assertEqual(len(keys), len(set(keys)))         # 下午不重复早上问过的
 
-    def test_what_is_left_out_is_only_counted(self):
+    def test_what_is_left_out_says_when_it_is_due(self):
         for number in range(7):
             self.todo(f"待办{number}")
+        late, ahead = self.todo("早该办的", "2026-12-24"), [self.todo(f"明天的{number}", "2026-12-30") for number in range(2)]
         self.push()
-        self.assertIn("另外还有 3 件快到期或已经逾期的没列", self.lines(self.cards()[0])[-1])
+        text = self.lines(self.cards()[0])[-1]
+        self.assertIn("另外 4 件今天到期：\n· 待办", text)
+        self.assertIn("另外还有 2 件明天到期。", text)
+        self.assertNotIn("明天的0", text)
+        self.assertNotIn("逾期", text)               # 逾期的已经单独列出来了
+        for number in ahead:
+            db.update_todo(number, status="done")
+        row = db.list_briefings("pm", "2026-12-29")[0]
+        self.assertNotIn("明天到期", str(briefing.card(row)))
+        db.update_todo(late, status="done")
+
+    def test_only_what_is_due_tomorrow_is_not_called_late(self):
+        for number in range(8):
+            self.todo(f"明天的{number}", "2026-12-30")
+        self.push()
+        text = self.lines(self.cards()[0])[-1]
+        self.assertEqual("另外还有 4 件明天到期。\n哪件做完了、要改到哪天，直接跟我说就行。", text)
 
     def test_unanswered_twice_then_once_a_week(self):
         self.todo("一直没动的", "2026-12-24")
