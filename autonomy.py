@@ -4,7 +4,7 @@
 
 * 低：每条都先问。
 * 中：进展、日期、负责人、优先级直接改；关闭、解除先问。
-* 高：文件里明说已经完成、已经解除的，也直接关。聊天、录音、会议里口头说的不算：「先把样件给寄了」多半是打算。
+* 高：文件里明说这件事已经完成、已经解除的，也直接关；只有几个词一样、批次对不上的先问（_about）。聊天、录音、会议里口头说的不算：「先把样件给寄了」多半是打算。
 
 不分档都守的：说法矛盾的、被新结论取代的先问；日期、负责人、优先级现在的值是本人亲口说的、亲手改的，资料说法不同时先问，
 查不出是谁写的也当成本人写的；本人答过「还没完」的先问；每周整理猜的（origin=review）不自动写；新提到的事不归这里管，照旧先记着。
@@ -18,6 +18,7 @@ import db
 import ledger
 import quiet
 import settings
+import similarity
 
 ACTOR = "system:quiet"
 LOW, MEDIUM, HIGH = "low", "medium", "high"
@@ -25,7 +26,7 @@ NAMES = {LOW: "低", MEDIUM: "中", HIGH: "高"}
 MEANS = {
     LOW: "每条更新都先发卡片问你，点了才改",
     MEDIUM: "有新进展、改日期、换负责人、改优先级的直接改；关闭待办、解除风险先问你",
-    HIGH: "中档直接改的都直接改；文件里明说已经完成、已经解除，或者微信里已经把文件发给对方的，也直接关掉；聊天和录音里口头说的、拿不准的先问你",
+    HIGH: "中档直接改的都直接改；文件里明说这件事已经完成、已经解除，或者微信里已经把文件发给对方的，也直接关掉；聊天和录音里口头说的、拿不准的先问你",
 }
 ALWAYS = ("三档都一样：直接改了什么都会告诉你，每条都能撤回；你亲口说过、亲手改过的日期、负责人和优先级，资料里说法不同时先问你；"
           "说法互相矛盾的先问你；新提到的事先记着，关键时才问。")
@@ -35,6 +36,7 @@ LEVEL = settings.define(
     description=f"读资料、会议时发现已经记着的事有变化，哪些直接改、哪些先问。{ALWAYS}在对话里说「记忆自动更新调到高」也能改。"
                 "只对打开了无感支持的项目生效。")
 
+ABOUT = 0.7                                 # 标题的字词有几成在那句话里，才算说的就是这件事
 FROM = ("file", "meeting", "track")         # 资料、会议、对照工作区文件；每周整理的不算
 VALUES = ("due_date", "owner", "priority")
 _OVER = re.compile(r"已经?(?:[发交寄]|提交|交付|完成|解决|解除|消除|关闭|验收|签|定稿|到货)|(?:发出|寄出|提交|交付|完成|解决|解除|消除|关闭|搞定)了|"
@@ -62,7 +64,7 @@ def by_itself(row: dict) -> bool:
         return bool(item.get("chasing")) or _moved_on(str(item["value"]), str(item["evidence"].get("quote") or ""))
     if item["field"] in VALUES:
         return _not_the_users(row, str(record.get(item["field"]) or ""))
-    return (chosen == HIGH and item["value"] in ("done", "resolved") and row["origin"] != "meeting" and _plainly_over(item["evidence"], record["title"])
+    return (chosen == HIGH and item["value"] in ("done", "resolved") and row["origin"] != "meeting" and _plainly_over(item["evidence"], record["title"], row["project"])
             and not _said_not_yet(row))
 
 
@@ -86,17 +88,22 @@ def _moved_on(value: str, quote: str) -> bool:
     return not _FORM.search(quote) and not _STILL.search(value)
 
 
-def _pairs(text: str) -> set[str]:
-    text = ledger.normalize(text)
-    return {text[i:i + 2] for i in range(len(text) - 1)}
+def _about(title: str, said: str, project: str = "") -> bool:
+    """这句话说的就是标题这件事：标题的字词大半都在里面，批次、型号也对得上。只有一两个词一样的不算，「样件图纸已完成」
+    不是「寄样件」做完了。"""
+    title = title.replace(project, "") if project else title
+    whole, common = set(similarity.grams(title)), similarity.grams(said)
+    return (bool(whole) and sum(gram in common for gram in whole) >= ABOUT * len(whole)
+            and similarity.marks(title) <= similarity.marks(said))
 
 
-def _plainly_over(evidence: dict, title: str) -> bool:
+def _plainly_over(evidence: dict, title: str, project: str = "") -> bool:
     """微信里把文件发给了对方；或者文件里找得到这句话，说的就是这件事、已经完了，不是口头话、格式话。"""
     quote = str(evidence.get("quote") or "")
-    return evidence.get("how") == "sent" or bool(_pairs(title) & _pairs(_OVER.sub("，", quote))) and bool(
-        evidence.get("exact") and not evidence.get("spoken") and not evidence.get("how") and _OVER.search(quote)
-        and not _NOT_YET.search(quote) and not _FORM.search(quote))
+    return evidence.get("how") == "sent" or bool(
+        evidence.get("exact") and not evidence.get("spoken") and not evidence.get("how")
+        and not _NOT_YET.search(quote) and not _FORM.search(quote)
+        and any(_OVER.search(said) and _about(title, said, project) for said in re.split(r"[。；;！!\n]", quote)))
 
 
 def _said_not_yet(row: dict) -> bool:

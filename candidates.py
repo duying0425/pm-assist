@@ -237,7 +237,7 @@ def submit_turn(chat_id: str, project: str, requested_by: str, proposals: list[d
 
 
 def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = False,
-          origin_ref: str = "") -> tuple[list[int], list[str]]:
+          origin_ref: str = "", hold: bool = False) -> tuple[list[int], list[str]]:
     """Queue a background source's proposals for a project now (absorption calls this after reading).
 
     Returns (new candidate ids, reasons for the ones not queued). A change seen before in any state is not
@@ -245,7 +245,9 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
     a run somebody asked for: changes that expired or failed before anyone decided are proposed again.
 
     New todos and facts are reconciled first (reconcile.screen): one that repeats a live entry only refreshes its
-    check time, one that repeats a recently closed entry or an earlier suggestion is not queued."""
+    check time, one that repeats a recently closed entry or an earlier suggestion is not queued.
+
+    `hold`: nothing is applied yet; the caller checks the lot first and then calls apply_quietly (recheck.py)."""
     screened = reconcile.screen(project, proposals, revive=revive)
     ids, dropped, silent = [], screened.repeats(), quiet.enabled(project)
     for item in screened.proposals:
@@ -259,9 +261,16 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
             continue
         if candidate_id:
             ids.append(candidate_id)
-            if silent and autonomy.by_itself(db.get_candidate(candidate_id)):       # 按「记忆自动更新」选的档
-                auto_approve([candidate_id], autonomy.ACTOR)
+            if silent and not hold:
+                apply_quietly([candidate_id])
     return ids, dropped
+
+
+def apply_quietly(ids: list[int]) -> None:
+    """按「记忆自动更新」选的档，能不问就改的直接改好。"""
+    for candidate_id in ids:
+        if autonomy.by_itself(db.get_candidate(candidate_id)):
+            auto_approve([candidate_id], autonomy.ACTOR)
 
 
 def evidence_name(evidence: dict) -> str:
