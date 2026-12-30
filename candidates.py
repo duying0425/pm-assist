@@ -285,6 +285,17 @@ def evidence_name(evidence: dict) -> str:
     return f"{name}{day[5:10]}" if day else name
 
 
+def _with_later(payload: dict) -> dict:
+    """要记的话后来有了不一样的说法（recheck.py）：点了记下来，把后来的说法一起写进去，不只留旧的。"""
+    later = payload.get("later")
+    if not later or not (payload["kind"].startswith("new_") or payload.get("field") == "note"):
+        return {}
+    said = f"后来{evidence_name(later)}里说「{later['quote']}」"
+    if payload.get("field") == "note":
+        return {"value": f"{str(payload['value'])[:190]}；{said}"}
+    return {"body": "\n".join(filter(None, (payload.get("body"), said)))}
+
+
 def collect() -> int:
     """Run every collector for every active project; returns how many new changes were queued."""
     added = 0
@@ -366,7 +377,8 @@ def _decide(candidate_id: int, actor: str, *, approve: bool, allowed: Callable[[
                 return {"ok": True, "status": "ignored", "message": f"已忽略{_label(candidate)}"}
             conn.execute("SAVEPOINT candidate_apply")
             try:
-                change = ledger.from_proposal({**candidate["payload"], **(amend or {})}, candidate["project"])
+                amend = {**_with_later(candidate["payload"]), **(amend or {})}
+                change = ledger.from_proposal({**candidate["payload"], **amend}, candidate["project"])
                 target_id = ledger.apply(change, project=candidate["project"], actor=actor, conn=conn)
             except (ValueError, workspace.WorkspaceError) as exc:
                 conn.execute("ROLLBACK TO candidate_apply")

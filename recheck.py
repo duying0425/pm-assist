@@ -7,8 +7,8 @@
 - 已有：台账、提过的建议（含说过不要的）、会议里定下的，和它最像的几条。
 - 更晚：日期比它的依据晚的资料里，最相关的几段。这次一起读的直接用，别的从登记过的里挑最近的打开。
 
-重复的、过时的、原话里看不出来的收回（建议记为过期，写明原因）。原话只说了一半的，只记那一半；一半过时的、两份说法相反的留着，
-把后来的说法一起记下（``later``），问的时候告诉人。会直接改的（autonomy.py），除了对过没问题的都先问。
+重复的、过时的、原话里看不出来的收回（建议记为过期，写明原因）。一半是推出来的，只记有依据的那一半；一半过时的、两份说法相反的留着，
+带上后来的说法（``later``）：问的时候告诉人，点了记下来就一起写进去（candidates.py）。会直接改的（autonomy.py），除了对过没问题的都先问。
 
 判断要指得出是哪一条、哪一段，日期由代码核对，指不出来的不算；没有像的、没有更晚的资料时不调模型。调用失败就当没对过，照旧先记着。
 收回的事以后别的日子又被提到，还会回来（reconcile.note_again）。
@@ -33,10 +33,12 @@ import workspace
 
 log = logging.getLogger(__name__)
 
-PAGE, MAX_TOKENS = 14, 5000         # 一次调用最多对几条，输出上限（quiet.output_limit 再放宽）
+PAGE, MAX_TOKENS = 14, 7000         # 一次调用最多对几条，输出上限（quiet.output_limit 再放宽）
 CALLS = 4                           # 读资料时最多给它留几次
 RECORDS, PASSAGES, PER_FILE = 5, 6, 2       # 每条最多给看几条已有的、几段更晚的，同一份资料最多几段
 NEAR, SAME = 0.25, 0.15             # 字词对上几成才给看；说是重复的，依据的话在那一条里至少对上几成
+USUAL = 0.1                         # 一成以上的记录里都有的字词（产品名、项目名）对上了不算数
+WRITTEN = 0.5                       # 说是推出来的，在同一份资料的某一段里对上这么多，就是有依据
 LATER_FILES, LATER_CHARS = 80, 1_500_000    # 这次没一起读的、更晚的资料，最多打开几份、多少字
 WINDOW, AROUND = 220, 150           # 一段最多多少字；原话前后各看多少字
 MEETING_DAYS = 30
@@ -49,8 +51,8 @@ SYSTEM = """你替项目经理把关。助手刚从资料里读出下面几条�
 
 每一条写着要记什么、依据的原话、原话前后的文字和资料日期；A1、A2……是和它最像的已有记录（「已忽略」是用户说过不要记的），B1、B2……是日期更晚的资料里最相关的几段。每条按下面的先后看，前一步能定就不往下看：
 1. 原话和前后的文字说没说这件事。basis 照抄最能说明的几个字（不超过 20 字）。看不出来，或者说的是背景、举例、模板、别的事：none。
-2. A 里有没有同一件事。换了说法、换了角度、详略不同，但要办的是同一件事、说的是同一个结论，而且没有新的进展、日期或负责人：repeat。用户说过不要记的，换个角度再提，也是 repeat。对象、批次、日期不同的（A 样和 B 样，第一批和第二批）是两件事。
-3. B 和 A 里有没有后来的说法。已经做完、取消、落实、改了时间、换了做法：stale。一半过时，一半还对：part。两份说法相反，看不出是谁取代谁：differ。只是没再提到，或者把同样的话又说了一遍，都不算。谁先谁后看那一条、那一段自己写的日期。
+2. A 里有没有同一件事：先找出和它最像的那一条，想清楚差在哪里。换了说法、换了角度、详略不同，但要办的是同一件事、说的是同一个结论，而且没有新的进展、日期或负责人：repeat。用户说过不要记的，换个角度再提，也是 repeat。对象、批次、日期不同的（A 样和 B 样，第一批和第二批）是两件事。
+3. B 和 A 里有没有后来的说法。要记的话现在已经不成立（做完了、取消了、落实了、改了时间、换了做法）：stale。里面有几点，只有一点不成立：part。两份说法相反，看不出是谁取代谁：differ。只是没再提到，或者把同样的话又说了一遍，都不算。谁先谁后看那一条、那一段自己写的日期。
 4. 标题（改动看改成什么）里有一半是原话和前后的文字没说、推出来的：half，fix 写去掉这一半以后的标题（或改动），有依据的照原样留着，不超过 60 字。只看标题，「说明」里的细节可能出自同一份资料的别处，不用管。
 5. 都不是：keep。
 
@@ -89,6 +91,8 @@ class Item:
     records: list[Record] = field(default_factory=list)
     passages: list[Passage] = field(default_factory=list)
     around: str = ""            # 原话前后的文字
+    whole: list = field(default_factory=list)           # 依据的那份资料（absorb.Piece）
+    usual: set[str] = field(default_factory=set)        # 到处都有的字词
 
 
 def _flat(text: object) -> str:
@@ -186,8 +190,17 @@ def _windows(text: str) -> Iterable[str]:
 
 
 def _dated(text: str, day: str) -> str:
-    """这一段是哪天的说法。决议台账、变更履历里每条写着自己的日期，文件哪天存的不算数。"""
-    return max((found for found in _DATE.findall(text) if found <= day), default=day)
+    """文字里写着的日期，几个里取最晚的；写着以后的日期是计划，不算。"""
+    return max((found for found in _DATE.findall(text) if found <= day), default="")
+
+
+def _passages(pieces: Iterable) -> Iterable[Passage]:
+    """切成一段一段，各自是哪天的说法：段里写着的；没写的看上面的小标题；都没有才用文件的日期。
+    决议台账、变更履历里每条写着自己的日期，文件哪天存的不算数。聊天用消息自己的日期。"""
+    for piece in pieces:
+        under = piece.locator.split(" / ", 1)[-1]          # 有几级标题时，最上面的大标题管整份资料，不看
+        for text in _windows(piece.text):
+            yield Passage(piece.ref, piece.date if piece.chat else _dated(text, piece.date) or _dated(under, piece.date) or piece.date, text)
 
 
 def _later(scope, project: str, read: list, since: str) -> Iterable:
@@ -217,10 +230,10 @@ def _said(payload: dict) -> list[set[str]]:
             _pairs(payload["evidence"].get("quote"))]
 
 
-def _around(read: list, evidence: dict) -> str:
+def _around(whole: list, evidence: dict) -> str:
     """原话前后的文字：原话只截了一小段，看不看得出这件事要连着前后看。"""
     quote = str(evidence.get("quote") or "").strip()
-    for piece in (piece for material in read if material.item["ref"] == evidence["ref"] for piece in material.pieces):
+    for piece in whole:
         if len(quote) > 5 and (at := piece.text.find(quote[:30])) >= 0:
             return " ".join(piece.text[max(0, at - AROUND):at + len(quote) + AROUND].split())
     return ""
@@ -231,21 +244,24 @@ def prepare(scope, project: str, rows: list[dict], read: list, now: datetime) ->
     rows = sorted((row for row in rows if row["status"] == "pending" and row["payload"].get("kind") in CHECKED
                    and not row["payload"].get("conflict") and (row["payload"].get("evidence") or {}).get("ref")),
                   key=lambda row: str(row["payload"]["evidence"].get("date") or ""), reverse=True)
-    items = [Item(row, _said(row["payload"]), around=_around(read, row["payload"]["evidence"])) for row in rows]
+    texts = {material.item["ref"]: material.pieces for material in read}
+    items = [Item(row, _said(row["payload"]), whole=texts.get(row["payload"]["evidence"]["ref"], [])) for row in rows]
     if not items:
         return []
+    for item in items:
+        item.around = _around(item.whole, item.row["payload"]["evidence"])
     wanted = set().union(*(part for item in items for part in item.said))
-    records, passages = _Pool(wanted), _Pool(wanted)
+    records, passages = _Pool(wanted.union(*(_pairs(item.around) for item in items))), _Pool(wanted)
     for record in _records(project, now):
         records.add(record, record.text)
+    usual = {term for term, seen in records.seen.items() if seen > max(3, USUAL * records.total)}
     dates = [str(row["payload"]["evidence"].get("date") or "") for row in rows]
     if any(dates):
-        for piece in _later(scope, project, read, min(filter(None, dates))):
-            for text in _windows(piece.text):
-                passages.add(Passage(piece.ref, piece.date if piece.chat else _dated(text, piece.date), text), text)
+        for passage in _passages(_later(scope, project, read, min(filter(None, dates)))):
+            passages.add(passage, passage.text)
     order = {row["id"]: number for number, row in enumerate(rows)}
     for number, (item, day) in enumerate(zip(items, dates)):
-        payload = item.row["payload"]
+        payload, item.usual = item.row["payload"], usual
         if payload["kind"] in ("new_todo", "new_fact"):
             item.records = [record for _, record, _ in records.ranked(item.said, lambda record: record.kind != "candidate"
                             or order.get(record.number, -1) < number and record.number != item.row["id"])[:RECORDS]]
@@ -308,9 +324,27 @@ def _source(payload: dict) -> str:
 
 
 def _tells(answer: dict, item: Item, record: Record) -> bool:
-    """它说已经记过的那一条，真的说到这件事：依据的话（没抄就看标题）在那一条里对得上。"""
-    said = _pairs(answer.get("basis")) or item.said[0]
+    """它说已经记过的那一条，真的说到这件事：依据的话（没抄就看标题）在那一条里对得上，只对上产品名不算。"""
+    said = (_pairs(answer.get("basis")) or item.said[0]) - item.usual
     return len(said & _pairs(record.text)) >= max(SAME * len(said), 1)
+
+
+def _narrowed(item: Item, fix: str) -> dict | None:
+    """只留有依据的那一半：标题（或进展）换成 fix，说明里说到去掉那一半的句子也去掉。去掉的话在同一份资料里写着，就不是推出来的，不动。"""
+    payload = item.row["payload"]
+    new = payload["kind"].startswith("new_")
+    if not fix or not new and payload.get("field") != "note":
+        return None
+    source = "" if new else _source(payload)
+    lost = _pairs(str(payload.get("title" if new else "value") or "").removesuffix(source)) - _pairs(fix)
+
+    def about(text: str) -> bool:
+        return len(lost & _pairs(text)) >= WRITTEN * len(lost)
+    if not lost or any(about(text) for piece in item.whole for text in _windows(piece.text)):
+        return None
+    if not new:
+        return {**payload, "value": fix + source}
+    return {**payload, "title": fix, "body": "".join(text for text in re.split(r"(?<=[。；;\n])", str(payload.get("body") or "")) if not about(text)).strip()}
 
 
 def _settle(project: str, items: list[Item], answers: dict[int, dict], out: Checked, now: datetime) -> None:
@@ -336,10 +370,10 @@ def _settle(project: str, items: list[Item], answers: dict[int, dict], out: Chec
             out.withdrawn[row["id"]] = f"后来的说法不同：{why}（{cited.ref if isinstance(cited, Passage) else cited.line[:40]}）"
         elif verdict in _ASK:
             out.ask.add(row["id"])
-            fix = " ".join(str(answer.get("fix") or "").split())[:60].rstrip("。；;，, ")
-            if verdict == "half" and fix and (new or row["payload"].get("field") == "note"):
-                changed[row["id"]] = {**row["payload"], **({"title": fix} if new else {"value": fix + _source(row["payload"])})}
-            elif verdict != "half" and isinstance(cited, Passage):
+            if verdict == "half":
+                if narrowed := _narrowed(item, " ".join(str(answer.get("fix") or "").split())[:60].rstrip("。；;，, ")):
+                    changed[row["id"]] = narrowed
+            elif isinstance(cited, Passage):
                 changed[row["id"]] = {**row["payload"], "later": {"ref": cited.ref, "date": cited.date, "quote": _saying(cited, item)}}
         elif not new and _flat(answer.get("basis")) not in _flat(f"{row['payload']['evidence'].get('quote')}{item.around}"):
             out.ask.add(row["id"])                                              # 说有依据，抄出来的话却找不到
