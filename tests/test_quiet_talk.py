@@ -175,6 +175,8 @@ class EmptyClaimTests(TalkCase):
         turn = self.say("王海是客户那边的接口人", reply(self.SAID), reply(self.SAID))
         self.assertEqual(2, self.api.await_count)                                  # 只退一次
         self.assertTrue(turn.reply.startswith("**提示：** 这次什么都没有改，也没有发新的卡片。"))
+        self.assertIn("都没有做成", turn.reply)
+        self.assertTrue(quiet.plain(turn.reply.split("\n\n")[0]))
         self.assertTrue(turn.reply.endswith(self.SAID))
         self.assertFalse(turn.followups)
         self.assertIn(chat.NOTHING_DONE, self.trace())                              # 下一轮不会把自己的话当真

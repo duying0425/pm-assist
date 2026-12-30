@@ -111,7 +111,9 @@ def sanitize_execution_claims(text: str, will_send_card: bool = False, *, plain:
         return text
     if plain:
         return ("**提示：** 下面说到的还没有记，点一下卡片才会记下来。\n\n" if will_send_card else
-                "**提示：** 这次什么都没有改，也没有发新的卡片。要记的话，直接跟我说「记一下……」。\n\n") + text
+                "**提示：** 这次什么都没有改，也没有发新的卡片。"
+                + ("下面说记下了、改好了或发了卡片的，都没有做成。" if claims.this_turn(text) else "")
+                + "要记的话，直接跟我说「记一下……」。\n\n") + text
     if will_send_card:
         return "**提示：** 下面提到的内容还没入库，已作为待审建议发卡片，点「入库」后才会写进台账。\n\n" + text
     return ("**提示：** AI 提及了可记录的信息，但本次没有生成待审建议，台账未改动。"
