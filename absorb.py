@@ -38,6 +38,7 @@ import ledger
 import notify
 import office
 import quiet
+import recheck
 import reconcile
 import settings
 import sources
@@ -1110,12 +1111,13 @@ class BatchResult:
 async def read_batch(project: str, batch: list[Piece], *, origin: str, author: str, today: date, now: datetime,
                      model_call: ModelCall, record_call: Callable[[dict, int], None], origin_ref: str = "",
                      keep: Callable[[dict], bool] | None = None, run_label: str = "",
-                     dedupe_calls: int = 1) -> BatchResult:
+                     dedupe_calls: int = 1, hold: bool = False) -> BatchResult:
     """带着台账读一批资料，变更进待审队列：一次模型调用 → 判断 → 重要度门槛 → 对账去重 → 入队 → 印证的记上核对时间。
 
     资料吸收和会议 AI 建议共用。对账（reconcile.run）把新增的待办、事项和已有的比一遍，像的最多再用 dedupe_calls
     次模型调用判断是新的、并入已有还是重复；用掉的次数在 BatchResult.calls 里。record_call(用量, 字符数) 每次调用后立即记账；keep 可再筛一遍
-    （比如会议的新增待办已由行动项收集，不重复建议）。冲突回源不在这里做，调用方拿 conflicts 去办。"""
+    （比如会议的新增待办已由行动项收集，不重复建议）。冲突回源不在这里做，调用方拿 conflicts 去办。hold：先都记着，
+    不直接改，调用方读完全部再对一遍（recheck.py）。"""
     material_text = "\n".join(piece.text for piece in batch)
     memory = await asyncio.to_thread(memory_context, project, material_text, today=today)
     memory.author = author
@@ -1160,7 +1162,7 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
     for table, numbers in checked.verified.items():
         judged.verified[table] += numbers
     ids, rejected = await asyncio.to_thread(candidates.queue, project, origin, checked.proposals,
-                                            origin_ref=origin_ref)
+                                            origin_ref=origin_ref, hold=hold)
     result.ids = ids
     result.dropped += len(judged.dropped) + len(checked.dropped) + len(rejected)
     if checked.links:   # 会议行动项就是已有待办：关联过去；关联的是在用待办的，已算进印证
@@ -1201,6 +1203,8 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
 
     scope = await asyncio.to_thread(workspace.service_scope, project)
     left, enough = await asyncio.to_thread(usage_left, project, now), None
+    total, again = left["calls"], quiet.enabled(project)        # again：读完再对一遍（recheck.py），给它留一次
+    left["calls"] -= 1 if again and total > 1 else 0
     if run["look"]:
         left["calls"] = min(left["calls"], await asyncio.to_thread(look_calls, project, run["planned_chars"]))
         enough = min(left["chars"], left["calls"] * BIG_BATCH)
@@ -1221,7 +1225,7 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
         calls_left -= 1
         result = await read_batch(project, batch, origin=ORIGIN, author=author, today=today, now=now,
                                   model_call=model_call, record_call=record_call,
-                                  run_label=f"run={run['id']}", dedupe_calls=1 if calls_left > 0 else 0)
+                                  run_label=f"run={run['id']}", dedupe_calls=1 if calls_left > 0 else 0, hold=again)
         calls_left -= result.calls
         if result.error:
             if result.retry and len(batch) > 1 and calls_left >= 2:
@@ -1239,7 +1243,15 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
             by_ref[piece.ref].done.add(piece.sha)
         for ref in {piece.ref for piece in batch}:
             await asyncio.to_thread(save_absorbed, project, by_ref[ref], now)
+    if again and new_ids:
+        checked = await recheck.run(scope, project, new_ids, materials, calls_left=total - stats["calls"], now=now,
+                                    model_call=model_call, record_call=record_call)
+        new_ids = [number for number in new_ids if number not in checked.withdrawn]
+        stats["proposed"] -= len(checked.withdrawn)
+        stats["dropped"] += len(checked.withdrawn)
+        await asyncio.to_thread(candidates.apply_quietly, [number for number in new_ids if number not in checked.ask])
     if conflicts:
+        calls_left = total - stats["calls"] if again else calls_left
         resolved = await resolve_conflicts(scope, project, conflicts, calls_left=calls_left, model_call=model_call,
                                            record_call=record_call)
         ids, rejected = await asyncio.to_thread(candidates.queue, project, ORIGIN, resolved)

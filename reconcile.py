@@ -121,7 +121,8 @@ def closed_since(now: datetime) -> str | None:
     return (now.astimezone() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S") if days > 0 else None
 
 
-def _known(project: str, now: datetime, *, revive: bool = False) -> list[Known]:
+def known_entries(project: str, now: datetime, *, revive: bool = False) -> list[Known]:
+    """新提的要和哪些比：在用的和近期关闭的台账条目，提过还没入库的建议。"""
     since_closed = closed_since(now)
     found = []
     for table, listed in (("todos", db.list_todos(status=None, project=project)),
@@ -205,7 +206,7 @@ def check(project: str, proposals: list[dict], *, now: datetime | None = None, r
     batch = _within(proposals, dropped if dropped is not None else []) if merge_batch else list(proposals)
     if not any(item.get("kind") in _ADDS for item in batch):
         return [Verdict(item, "other") for item in batch]
-    known = _known(project, now, revive=revive)
+    known = known_entries(project, now, revive=revive)
     index = similarity.Index(list(enumerate(item.title for item in known)))
     return [_verdict(item, index, known) for item in batch]
 
@@ -266,7 +267,7 @@ async def run(project: str, proposals: list[dict], *,
     decisions = {}
     if unsure and model_call and calls_left > 0:
         decisions = await _ask(unsure, model_call, record_call or (lambda usage: None),
-                               SYSTEM + (REFUSED if quiet.enabled(project) else ""))
+                               SYSTEM + (REFUSED if quiet.enabled(project) else ""), quiet.output_limit(project, MAX_TOKENS))
         out.calls = 1
     for number, (proposal, near) in enumerate(unsure, 1):
         _apply(out, proposal, near, decisions.get(number, {}))
@@ -343,7 +344,8 @@ def screen(project: str, proposals: list[dict], *, now: datetime | None = None, 
     return out
 
 
-async def _ask(unsure: list[tuple[dict, list[Known]]], model_call, record_call, system: str = SYSTEM) -> dict[int, dict]:
+async def _ask(unsure: list[tuple[dict, list[Known]]], model_call, record_call, system: str = SYSTEM,
+               limit: int = MAX_TOKENS) -> dict[int, dict]:
     import absorb   # absorb 经 candidates 引用本模块，这里晚一点再引
     lines = []
     for number, (proposal, near) in enumerate(unsure, 1):
@@ -354,7 +356,7 @@ async def _ask(unsure: list[tuple[dict, list[Known]]], model_call, record_call, 
     messages = [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(lines)}]
     usage: dict = {}
     try:
-        content, usage = await model_call(messages, MAX_TOKENS)
+        content, usage = await model_call(messages, limit)
         results = absorb.parse_json(content).get("results") or []
     except absorb.AbsorbModelError as exc:
         usage, results = exc.usage, []

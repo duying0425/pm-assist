@@ -48,7 +48,7 @@ class RuleTests(LevelCase):
                 self.level(level)
                 got = []
                 for field, value, quote in (("note", f"{level}写完了", "写完了"), ("due_date", "2027-01-08", "8 号给"), ("status", "done", DONE)):
-                    row = self.suggest(self.todo(f"{level}{field}寄样件的事"), field, value, quote=quote)
+                    row = self.suggest(self.todo("寄样件"), field, value, quote=quote)
                     got += [field] if row["status"] == "approved" else []
                 self.assertEqual(wrote, got)
 
@@ -82,6 +82,13 @@ class RuleTests(LevelCase):
             with self.subTest(quote):
                 self.assertEqual("pending", self.suggest(self.todo(f"事情：{quote}"), "status", "done", quote=quote)["status"])
         self.assertEqual("pending", self.suggest(self.todo("约实验室排期"), "status", "done", quote="样机验收已完成")["status"])     # 说的不是这件事
+        for title, quote, closed in (("寄样件", "样件已经寄出", True), ("提交报价单", "报价单昨天已提交", True),
+                                     ("提交 B 样报价单", "2. B样报价单已提交；C 样还在做", False), ("提交 B 样报价单", "A 样还在做。B样报价单已提交", False),
+                                     ("提交 B 样报价单", "周一：B样报价单已提交", True), ("寄样件", "样件图纸已完成", False),
+                                     ("编制《显示屏对支架的要求》", "支架设计已完成", False), ("寄第 2 批样件", "样件已经寄出", False),
+                                     ("寄第 2 批样件", "第 1 批样件已经寄出", False), ("寄 719 样件", "样件已经寄出", True)):
+            with self.subTest(title=title, quote=quote):
+                self.assertEqual("approved" if closed else "pending", self.suggest(self.todo(title), "status", "done", quote=quote)["status"])
         for how, closed in (("sent", True), ("got", False), ("done", False), ("draft", False)):
             with self.subTest(how):
                 row = self.suggest(self.todo(f"{how}的文件"), "status", "done", quote="已提交.docx", origin="track", how=how)
@@ -91,11 +98,10 @@ class RuleTests(LevelCase):
     def test_what_was_only_said_is_asked(self):
         """聊天、录音、会议里口头说做完了的，高档也先问；同一句话写在文件里就直接关。"""
         self.level("high")
-        for number, (path, text) in enumerate((("聊天.md", "**张工** 2026-12-30 09:05\n收到\n\n**我** 2026-12-30 09:06\n样件已经寄出\n"),
-                                               ("录音.md", "## 00:01:24 张工\n样件已经寄出\n\n## 00:01:30 李工\n好\n"),
-                                               ("周报.md", "# 周报\n样件已经寄出"))):
+        for path, text in (("聊天.md", "**张工** 2026-12-30 09:05\n收到\n\n**我** 2026-12-30 09:06\n样件已经寄出\n"),
+                           ("录音.md", "## 00:01:24 张工\n样件已经寄出\n\n## 00:01:30 李工\n好\n"), ("周报.md", "# 周报\n样件已经寄出")):
             with self.subTest(path):
-                todo = self.todo(f"第 {number} 批样件寄出")
+                todo = self.todo("寄样件")
                 self.file(path, text)
                 self.through(update(todo, "status", "done", path, DONE), paths=[path])
                 self.assertEqual("done" if path == "周报.md" else "open", db.get_todo(todo)["status"])
