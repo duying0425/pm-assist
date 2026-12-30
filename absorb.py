@@ -32,6 +32,7 @@ from typing import Awaitable, Callable
 import access
 import candidates
 import db
+import fact_kinds
 import gates
 import ledger
 import notify
@@ -550,6 +551,9 @@ def parse_json(content: str) -> dict:
     return value
 
 
+_ALL_TYPES = ("type 取 risk（风险）、issue（问题）、blocker（阻塞）、dependency（依赖）、milestone（里程碑，due_date 写计划日期）、decision（决策）、"
+              "process（流程）、knowledge（项目层面的约定：交付边界、对客户的承诺、验收标准，不是技术细节）、client（客户）、org（组织）")
+
 _EXTRACT_TEMPLATE = """你是项目经理的台账助手，做「带着记忆读新资料」：把新资料和已有记忆（台账）对照，只输出资料给台账带来的变更。
 
 台账是项目经理管项目用的：要做的事和谁来做、定下来的决定、风险和问题、关键日期、相关的人。资料本身一直留在工作区，对话里随时能查，不要把资料内容搬进台账。
@@ -564,7 +568,7 @@ _EXTRACT_TEMPLATE = """你是项目经理的台账助手，做「带着记忆读
 
 只输出一个 JSON 对象：{{"changes": [...]}}，没有变更时输出 {{"changes": []}}，不要输出其他文字。每条 change 是下面之一：
 - {{"op":"new_todo","title","body","owner","due_date","priority"}}：资料里明确要做的事（承诺、行动项、分工），记忆里还没有
-- {{"op":"new_fact","type","title","body","owner","due_date","priority"}}：type 取 risk（风险）、issue（问题）、blocker（阻塞）、dependency（依赖）、milestone（里程碑，due_date 写计划日期）、decision（决策）、process（流程）、knowledge（项目层面的约定：交付边界、对客户的承诺、验收标准，不是技术细节）、client（客户）、org（组织）
+- {{"op":"new_fact","type","title","body","owner","due_date","priority"}}：{types}
 - {{"op":"update","id":"T12 或 F3","field":"owner|priority|due_date|status","value"}}：已有条目的字段有了新值。status：待办 open/done/cancelled，事项 active/resolved/archived
 - {{"op":"note","id":"T12 或 F3","value"}}：已有条目有了新进展，value 写一句进展（不超过 100 字）
 - {{"op":"supersede","id":"F3","type","title","body","owner","due_date","priority"}}：新的决策或结论取代了已有事项（旧条目会归档）
@@ -598,12 +602,18 @@ ENDING_RULE = """
 - 第 7 条的条数只算新增的。已有条目的变化（日期、负责人、状态、进展、被新结论取代）看到就提，不要因为条数省掉，最多 {updates} 条。"""
 
 
+_NEW_TODO = "资料里明确要做的事（承诺、行动项、分工），记忆里还没有"
+
+
 def extract_system(project: str | None = None, *, scale: int = 1) -> str:
     """提取的系统提示：范围清单、条数上限和重要性下限来自后台「资料吸收」设置，格式和安全规则固定在这里。
     scale：这一批比平常大几倍，条数上限跟着放宽。"""
     text = _EXTRACT_TEMPLATE.format(include="\n".join(f"- {line}" for line in EXTRACT_INCLUDE.get(project=project)),
                                     exclude="\n".join(f"- {line}" for line in EXTRACT_EXCLUDE.get(project=project)),
-                                    max_changes=MAX_CHANGES.get() * scale)
+                                    max_changes=MAX_CHANGES.get() * scale,
+                                    types=fact_kinds.TYPES_FOR_MODEL if fact_kinds.on(project) else _ALL_TYPES)
+    if fact_kinds.on(project):
+        text = text.replace(_NEW_TODO, _NEW_TODO + "；是为记忆里哪条事项做的，加 \"for\":\"F12\"，说不准的不加", 1)
     floor = MIN_IMPORTANCE.get(project=project)
     return (text + ("\n9. " + IMPORTANCE_RULE.format(floor=floor) if floor else "")
             + (ENDING_RULE.replace("{updates}", str(MAX_UPDATES)) if quiet.enabled(project) else ""))
@@ -772,6 +782,9 @@ def judge(project: str, changes: list, memory: Memory, dates: dict[str, str], to
                     and evidence["date"] and evidence["date"] < month_ago):
                 out.dropped.append("过期的旧行动项")
                 continue
+            if op == "new_todo" and fact_kinds.on(project) and (ref := _entry_ref(change.get("for"))) and ref[0] == "F":
+                fact = _record("F", ref[1], memory, project)
+                fields.update(fact_kinds.link(fact) if fact else {})
             out.proposals.append({**base, "kind": op, **fields})
             continue
         if op in ("new_person", "update_person"):

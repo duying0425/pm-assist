@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import access
 import db
+import fact_kinds
 import ledger
 import people
 import workspace
@@ -119,19 +120,26 @@ _TODO_FIELDS = {"title": {"type": "string", "maxLength": 200}, "body": {"type": 
                 "owner": {"type": "string", "maxLength": 80}, "due_date": _DATE}
 
 
+def _links(args: dict, project: str, conn) -> dict:
+    """待办为哪条事项做的（source_fact_id）、属于哪个里程碑（plan_id）；0 表示去掉。只认同一个项目的。"""
+    fields = {}
+    for key, label in (("source_fact_id", "风险"), ("plan_id", "里程碑")):
+        if args.get(key):
+            fact = db.get_fact(args[key], conn=conn)
+            if not fact or fact.get("project") != project:
+                raise OpError("not_found", f"找不到{label} #{args[key]}")
+        if key in args:
+            fields[key] = args[key] or None
+    return fields
+
+
 @op("todo.add", "新建待办，可挂到一条来源事项（source_fact_id）或里程碑（plan_id）。",
     {**_TODO_FIELDS, "source_fact_id": {"type": "integer"}, "plan_id": {"type": "integer"},
      "project": {"type": "string", "description": "项目名。命令里默认当前项目。"}},
     required=("title",), mode="write", allow=staff)
 def todo_add(args, principal, conn):
     project = write_project(principal, args.get("project", ""))
-    fields = ledger.clean_edit("todo", args, creating=True)
-    for key, label in (("source_fact_id", "风险"), ("plan_id", "里程碑")):
-        if args.get(key):
-            fact = db.get_fact(args[key], conn=conn)
-            if not fact or fact.get("project") != project:
-                raise OpError("not_found", f"找不到{label} #{args[key]}")
-            fields[key] = args[key]
+    fields = {**ledger.clean_edit("todo", args, creating=True), **_links(args, project, conn)}
     similar = ledger.near("todo", fields["title"], project)
     todo_id = db.add_todo(project=project, source="manual", conn=conn, **fields)
     return _with_similar({"id": todo_id, "ref": f"#T{todo_id}", "project": project,
@@ -172,14 +180,15 @@ def todo_merge(args, principal, conn):
     return _merge("todo", args, principal, conn)
 
 
-@op("todo.update", "修改待办的标题、正文、优先级、负责人、截止日期或状态（open、done、cancelled）。",
-    {"id": {"type": "integer"}, **_TODO_FIELDS,
+@op("todo.update", "修改待办的标题、正文、优先级、负责人、截止日期、状态（open、done、cancelled），"
+    "或它挂在哪条来源事项（source_fact_id）、里程碑（plan_id）下面，填 0 去掉。",
+    {"id": {"type": "integer"}, **_TODO_FIELDS, "source_fact_id": {"type": "integer"}, "plan_id": {"type": "integer"},
      "status": {"type": "string", "enum": list(ledger.STATUSES["todo"])}, "project": _SAME_PROJECT},
     required=("id",), mode="write", allow=staff)
 def todo_update(args, principal, conn):
     record = item("todo", args["id"], principal)
     _same_project(record, args)
-    fields = ledger.clean_edit("todo", args)
+    fields = {**ledger.clean_edit("todo", args), **_links(args, record["project"], conn)}
     if not fields:
         raise OpError("invalid_argument", "没有要修改的字段。")
     db.update_todo(record["id"], conn=conn, **fields)
@@ -247,6 +256,7 @@ _FACT_FIELDS = {"type": {"type": "string", "enum": ledger.FACT_TYPES},
 def fact_add(args, principal, conn):
     project = write_project(principal, args.get("project", ""))
     fields = ledger.clean_edit("fact", args, creating=True)
+    fields["type"] = fact_kinds.entry_type(fields["type"], project)
     similar = ledger.near("fact", fields["title"], project, fact_type=fields["type"])
     fact_id = db.add_fact(fields.pop("type"), fields.pop("title"), fields.pop("body", ""), project=project,
                           source="manual", conn=conn, **fields)

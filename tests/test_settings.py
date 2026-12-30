@@ -29,7 +29,7 @@ EXPECTED = {
     "nightly_review_mode", "review_input_chars", "review_max_changes", "report_keep_days",
     "review_max_tokens", "review_timeout", "session_idle_hours", "todo_open_limit", "todo_done_limit",
     "todo_done_days", "pending_ttl",
-    "candidate_push_gap_hours", "candidate_quiet_hours", "candidate_ttl_days", "candidate_chat_direct",
+    "memory_five_kinds", "candidate_push_gap_hours", "candidate_quiet_hours", "candidate_ttl_days", "candidate_chat_direct",
     "due_reminder", "due_reminder_hour", "due_reminder_late_days",
     "quiet_support", "quiet_afternoon_hour", "quiet_items_building", "quiet_items_filling", "quiet_items_steady",
     "track_minutes", "track_daily_calls", "track_read_gap_hours", "memory_auto_update",

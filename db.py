@@ -1860,7 +1860,7 @@ def get_todo(todo_id: int, *, conn=None) -> dict | None:
 
 
 def update_todo(todo_id: int, *, conn=None, **kwargs):
-    allowed = {"title", "body", "status", "priority", "owner", "due_date"}
+    allowed = {"title", "body", "status", "priority", "owner", "due_date", "source_fact_id", "plan_id"}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if not fields:
         return
@@ -2091,13 +2091,15 @@ def query_todos(project: str | None = None, *, ids: list[int] | None = None, sta
             f"SELECT * FROM todos {where} ORDER BY {_TODO_SORTS.get(sort, _TODO_SORTS['priority'])} LIMIT ?",
             (*params, limit)).fetchall()]
         linked = {r[k] for r in rows for k in ("source_fact_id", "plan_id") if r[k]}
-        titles = {}
+        titles, types = {}, {}
         if linked:
-            titles = {r["id"]: r["title"] for r in conn.execute(
-                f"SELECT id, title FROM facts WHERE id IN ({','.join('?' * len(linked))})", list(linked))}
+            for r in conn.execute(f"SELECT id, title, type FROM facts WHERE id IN ({','.join('?' * len(linked))})",
+                                  list(linked)):
+                titles[r["id"]], types[r["id"]] = r["title"], r["type"]
     for row in rows:
         if row["source_fact_id"]:
             row["source_fact_title"] = titles.get(row["source_fact_id"], "")
+            row["source_fact_type"] = types.get(row["source_fact_id"], "")
         if row["plan_id"]:
             row["plan_title"] = titles.get(row["plan_id"], "")
     return {"total": total, "items": rows}

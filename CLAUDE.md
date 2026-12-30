@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.39.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.40.0`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -130,6 +130,7 @@ pm-assist/
 ├── file_changes.py  # 项目文件的改动记录：提交、确认卡、写入、备份、撤回、中断恢复；逐次确认和直接写入同一条路
 ├── workspace_write.py # 往 NAS 写文件的唯一一处：可写挂载核对、原子替换、移到回收目录
 ├── ledger.py        # 台账写入目标注册表（todo/fact/schedule）：AI 提议变更的唯一校验与写入路径
+├── fact_kinds.py    # 事项归成五类（v1.40.0）：类名、说明和归法只在这里写；待办说到哪条事项（`board`、`link_from_text`）；设置 `memory_five_kinds`
 ├── candidates.py    # 温故知新待审队列：对话建议与会议行动项入队、统一审核卡、推送节奏、/inbox、过期
 ├── due_reminder.py  # 到期提醒（v1.31.0）：工作日早上每个 PM 一张卡，列逾期、今天和下一个工作日到期的待办，卡上可完成、改期、作废、撤回（不调模型）
 ├── quiet.py         # 无感支持（v1.32.0）的开关和判断：哪些项目、哪些人只收一条消息，按档案成熟度每天问几件，消息里不出现的内部用词 JARGON
@@ -256,6 +257,8 @@ created_at / updated_at
 | knowledge | scope |
 | report | system（内部，不对外展示） |
 
+**后台显示和新记时归成五类**（v1.40.0，`fact_kinds.KINDS`）：风险问题 = risk、issue、blocker；依赖 = dependency；里程碑 = milestone；决策 = decision；项目知识 = knowledge、process（以前记的 team、client、org 也在这里显示）。旧条目不改。打开 `memory_five_kinds` 的项目，新记的只存 risk、dependency、milestone、decision、knowledge、process（`fact_kinds.entry_type`，AI 建议在 `ledger`、人手和外部接口在 `fact.add`）；没打开的照旧存 11 种。process 不并进 knowledge：它在 decision 维度，成员和群聊查不到。查询参数仍认全部 11 种。
+
 **AI 上下文时间信息**：`fmt_risks` / `fmt_schedule` / `fmt_generic` 均输出 `记录:YYYY-MM-DD`，有更新时追加 `更新:YYYY-MM-DD`，AI 可据此判断信息时效性。
 
 ### Layer 3：待办事项 `todos` 表
@@ -269,14 +272,14 @@ priority        TEXT    -- high | medium | low
 owner           TEXT
 due_date        TEXT
 project         TEXT    -- 默认 yadi
-source_fact_id  INTEGER -- 来自哪个 risk/issue/blocker（FK facts.id，可为空）
+source_fact_id  INTEGER -- 为哪条事项做的（FK facts.id，可为空；多数是风险，也可以是决策、项目知识）
 plan_id         INTEGER -- 挂到哪个里程碑（FK facts.id type=milestone，可为空）
 source          TEXT    -- manual | ai
 last_verified_at TEXT    -- 被资料印证的时间（2b，UTC；印证不改 updated_at）
 created_at / updated_at
 ```
 
-**关联关系**：`source_fact_id` → 追溯源头风险；`plan_id` → 挂载到一级里程碑；两者均为空 → 独立待办。
+**关联关系**：`source_fact_id` → 追溯源头风险；`plan_id` → 挂载到一级里程碑；两者均为空 → 独立待办。后台「项目记忆」页对两者都空的，再看标题和备注里写到的事项编号（`fact_kinds.board`），只用来显示，不写回。
 
 **AI 上下文**：注入未完成 todo（最多30条）+ 近14天已完成（最多10条），均带时间和追溯信息。
 
@@ -502,7 +505,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 ### Web 后台权限（v1.9.8）
 - 数据接口每次按库里的账号判断（`web_admin.staff_user`：active 的 pm 或 super_admin；`web_admin.active_admin`：active 的 super_admin），会话 cookie 只证明登录过，停用或降级后下一次请求即 403。`/api/me` 返回库里的角色和 `projects`。
-- 管理员看全部项目；PM 只看、只改自己负责的项目（`access.projects_of`，含另外加入的项目）：知识库、待办、项目档案（含项目背景）、用户列表、概览统计。点名别的项目或改别的项目的条目返回 403。
+- 管理员看全部项目；PM 只看、只改自己负责的项目（`access.projects_of`，含另外加入的项目）：项目记忆（待办和事项，`GET /admin/api/memory`）、项目档案（含项目背景）、用户列表、概览统计。点名别的项目或改别的项目的条目返回 403。
 - 新建事项、待办时项目必填，经 `access.check_project` 检查（「默认」和关闭的项目返回 400）；条目所属的项目不能在后台改（传了不同的 `project` 返回 400）。
 - 部门、全局、客户范围的预设 PM 只读；应用日志、组织、配置、新建项目、改用户只给管理员。改用户检查角色、状态和项目，不能在后台改自己的角色或状态。
 - 工作区设置（v1.29.0）只给管理员；AI 的文件改动记录给项目的 PM 和管理员，查看、同意、拒绝、撤回都走 `file.*` 操作。
@@ -823,6 +826,8 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 待审建议 | AI 提出、等人确认的台账变更：新增待办、新增事项（风险、里程碑、决策等）、改已有条目、定时任务。点「入库」前不算数 | `candidates` 表，卡片20 |
 | 收件箱 | `/inbox`，列出本人可审的全部待审建议 | `candidates.command` / `inbox_card` |
 | 待办 | 已入库的台账待办，带 #T 编号，`/todo list` 查看 | `todos` 表 |
+| 项目记忆 | 后台把待办和事项放在一起的那一页，原来的「知识库」和「待办」两页 | `static/admin.html`，`fact_kinds.board` |
+| 风险问题 / 依赖 / 里程碑 / 决策 / 项目知识 | 后台事项的五类。决策是几个做法里选定的、以后可能会改；项目知识是谁负责什么、范围、流程这类固定情况。飞书卡片仍用原来的细分名称 | `fact_kinds.KINDS` |
 | 行动项 | 会议纪要里的一条分工。先作为待审建议送审，入库后成为待办，并回填 `meeting_items.todo_id` | `meeting_items(kind=action)` |
 | 到期提醒 | 工作日早上按截止日期列出待办的那张卡；和用户自己建的「定时任务」是两回事 | `due_reminder.py`，卡片26 |
 | 今天的事 | 用无感支持的人收到的那条定时消息。里面只说事情本身，不出现这张表里的其他叫法和编号（`quiet.JARGON`） | `briefing.py`，卡片27 |

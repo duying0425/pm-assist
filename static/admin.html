@@ -79,6 +79,37 @@ tr:hover td{background:#fafafa}
 .modal-body{padding:20px}
 .modal-footer{padding:12px 20px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end}
 
+/* 项目记忆 */
+.mem-chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.mem-chip{gap:6px}
+.mem-chip small{font-size:12px;font-weight:400}
+.mem-chip[aria-pressed="true"]{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
+.mem-wrap{overflow-x:auto}
+.mem-wrap table{min-width:900px}
+.mem-line{display:flex;gap:8px;align-items:flex-start}
+.mem-line.nested{padding-left:12px}
+.mem-line svg{flex:none;margin-top:2px}
+.mem-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mem-link{background:none;border:none;padding:0;font:inherit;font-weight:500;line-height:1.4;color:inherit;text-align:left;cursor:pointer}
+.mem-link:hover{color:var(--primary)}
+.mem-sub{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.mem-body{color:#475569;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.mem-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:12px;background:#f8fafc;border-radius:8px;padding:12px 14px;margin:16px 0}
+.mem-facts dt{font-size:12px;color:var(--muted)}
+.mem-facts dd{margin-top:2px;font-weight:500}
+.mem-sec{display:flex;align-items:center;gap:8px;margin:0 0 8px}
+.mem-sec h3{font-size:13px;font-weight:600}
+.mem-list{list-style:none;border:1px solid var(--border);border-radius:8px}
+.mem-list li{display:flex;align-items:center;gap:10px;padding:9px 12px}
+.mem-list li+li{border-top:1px solid var(--border)}
+.mem-kinds{border:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px;margin-bottom:14px}
+.mem-kinds legend{font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px}
+.mem-kinds label{display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;cursor:pointer}
+.mem-kinds label.on{border-color:var(--primary);background:#eff6ff}
+.mem-kinds input{margin-top:3px;flex:none}
+.mem-kinds small{display:block;font-size:12px;color:#475569;line-height:1.4}
+.fg .hint{font-size:12px;color:var(--muted);margin-top:4px}
+
 /* Form */
 .fg{margin-bottom:14px}
 .fg label{display:block;font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);margin-bottom:4px}
@@ -112,8 +143,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
 
 <nav class="tab-nav">
   <button class="tab-btn active" data-tab="stats"       onclick="showTab('stats')">概览</button>
-  <button class="tab-btn"        data-tab="facts"       onclick="showTab('facts')">知识库</button>
-  <button class="tab-btn"        data-tab="todos"       onclick="showTab('todos')">待办</button>
+  <button class="tab-btn"        data-tab="memory"      onclick="showTab('memory')">项目记忆</button>
   <button class="tab-btn"        data-tab="projects"    onclick="showTab('projects')">项目</button>
   <button class="tab-btn"        data-tab="users"       onclick="showTab('users')">用户</button>
   <button class="tab-btn"        data-tab="keys"        onclick="showTab('keys')">密钥</button>
@@ -130,66 +160,30 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
     <div id="stats-content" style="color:var(--muted)">加载中…</div>
   </div>
 
-  <!-- 知识库 -->
-  <div id="tab-facts" class="tab-content" style="display:none">
+  <!-- 项目记忆：待办和事项合在一页，底下仍是 todos、facts 两张表 -->
+  <div id="tab-memory" class="tab-content" style="display:none">
+    <div id="memory-chips" class="mem-chips" role="group" aria-label="按类型看"></div>
     <div class="toolbar">
-      <select id="facts-type" onchange="loadFacts()">
-        <option value="">全部类型</option>
-        <option value="risk">风险</option><option value="issue">问题</option>
-        <option value="blocker">阻塞</option><option value="dependency">依赖</option>
-        <option value="milestone">里程碑</option><option value="decision">决策</option>
-        <option value="process">流程</option><option value="team">人员</option>
-        <option value="client">客户</option><option value="knowledge">知识</option>
-      </select>
-      <select id="facts-status" onchange="loadFacts()">
-        <option value="active">进行中</option>
-        <option value="">全部状态</option>
-        <option value="resolved">已解决</option>
-        <option value="archived">已归档</option>
-      </select>
-      <select id="facts-project" class="project-filter" onchange="loadFacts()">
-        <option value="">全部项目</option>
-      </select>
-      <span id="facts-count" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
-      <button class="btn btn-primary" onclick="openAddFact()">＋ 新增</button>
-    </div>
-    <div class="table-wrap">
-      <table>
-        <thead><tr>
-          <th style="width:46px">#</th><th style="width:76px">类型</th>
-          <th>标题</th><th style="width:80px">负责人</th>
-          <th style="width:66px">优先级</th><th style="width:76px">状态</th>
-          <th style="width:90px">更新</th><th style="width:110px">操作</th>
-        </tr></thead>
-        <tbody id="facts-tbody"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <!-- 待办 -->
-  <div id="tab-todos" class="tab-content" style="display:none">
-    <div class="toolbar">
-      <select id="todos-status" onchange="loadTodos()">
+      <select id="memory-status" aria-label="状态" onchange="renderMemory()">
         <option value="open">进行中</option>
+        <option value="closed">已了结</option>
         <option value="">全部状态</option>
-        <option value="done">已完成</option>
-        <option value="cancelled">已取消</option>
       </select>
-      <select id="todos-project" class="project-filter" onchange="loadTodos()">
+      <select id="memory-project" class="project-filter" aria-label="项目" onchange="loadMemory()">
         <option value="">全部项目</option>
       </select>
-      <span id="todos-count" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
-      <button class="btn btn-primary" onclick="openAddTodo()">＋ 新增</button>
+      <span id="memory-count" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
+      <button class="btn btn-primary" onclick="openAddEntry()">＋ 新增</button>
     </div>
-    <div class="table-wrap">
+    <div class="table-wrap mem-wrap">
       <table>
         <thead><tr>
-          <th style="width:60px">#</th><th>标题</th>
-          <th style="width:80px">负责人</th><th style="width:66px">优先级</th>
-          <th style="width:90px">截止日期</th><th style="width:76px">状态</th>
-          <th style="width:110px">操作</th>
+          <th style="width:9%">类型</th><th style="width:46%">内容</th>
+          <th style="width:9%">负责人</th><th style="width:7%">优先级</th>
+          <th style="width:9%">截止日期</th><th style="width:9%">更新</th>
+          <th style="width:11%">操作</th>
         </tr></thead>
-        <tbody id="todos-tbody"></tbody>
+        <tbody id="memory-tbody"></tbody>
       </table>
     </div>
   </div>
@@ -414,13 +408,14 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
 
 <!-- Modal -->
 <div id="modal-overlay" onclick="closeModalBg(event)">
-  <div class="modal-box">
+  <div class="modal-box" id="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-header">
       <span id="modal-title">编辑</span>
-      <button class="modal-close" onclick="closeModal()">×</button>
+      <button class="modal-close" aria-label="关闭" onclick="closeModal()">×</button>
     </div>
     <div class="modal-body" id="modal-body"></div>
     <div class="modal-footer">
+      <span id="modal-actions" style="display:contents"></span>
       <button class="btn" id="modal-cancel" onclick="closeModal()">取消</button>
       <button class="btn btn-primary" id="modal-submit" onclick="submitModal()">保存</button>
     </div>
@@ -429,7 +424,6 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
 
 <script>
 // ── Constants ─────────────────────────────────────────────
-const TYPE_ZH = {risk:'风险',issue:'问题',blocker:'阻塞',dependency:'依赖',milestone:'里程碑',decision:'决策',process:'流程',team:'人员',client:'客户',org:'组织',knowledge:'知识'};
 const PRIO_ZH = {high:'高',medium:'中',low:'低'};
 const STATUS_ZH = {active:'进行中',resolved:'已解决',archived:'已归档'};
 const TODO_STATUS_ZH = {open:'进行中',done:'已完成',cancelled:'已取消'};
@@ -438,16 +432,15 @@ const CONF_ZH = {universal:'铁律',common:'通常',assumed:'推测'};
 const ROLE_ZH = {super_admin:'管理员',pm:'项目经理',member:'成员',pending:'待审批'};
 const USER_STATUS_ZH = {active:'已激活',pending:'待审批',rejected:'已拒绝',inactive:'已停用'};
 
-const TYPE_S = {risk:['#fee2e2','#991b1b'],issue:['#fef3c7','#92400e'],blocker:['#ede9fe','#5b21b6'],dependency:['#dbeafe','#1e40af'],milestone:['#d1fae5','#065f46'],decision:['#e0f2fe','#0369a1'],process:['#e0e7ff','#3730a3'],team:['#fce7f3','#9d174d'],client:['#fefce8','#713f12'],org:['#f1f5f9','#475569'],knowledge:['#f0fdf4','#166534']};
+const KIND_S = {todo:['#dbeafe','#1e40af'],risk:['#fee2e2','#991b1b'],dependency:['#fef3c7','#92400e'],milestone:['#d1fae5','#065f46'],decision:['#ede9fe','#5b21b6'],knowledge:['#f1f5f9','#475569']};
 const PRIO_S = {high:['#fee2e2','#991b1b'],medium:['#fef9c3','#854d0e'],low:['#f0fdf4','#166534']};
-const FSTAT_S = {active:['#d1fae5','#065f46'],resolved:['#dbeafe','#1e40af'],archived:['#f1f5f9','#64748b']};
 const TSTAT_S = {open:['#dbeafe','#1e40af'],done:['#d1fae5','#065f46'],cancelled:['#f1f5f9','#64748b']};
 const USTAT_S = {active:['#d1fae5','#065f46'],pending:['#fef3c7','#92400e'],rejected:['#fee2e2','#991b1b'],inactive:['#f1f5f9','#64748b']};
 const CONF_S = {universal:['#fee2e2','#991b1b'],common:['#dbeafe','#1e40af'],assumed:['#f1f5f9','#64748b']};
 const SCOPE_S = {global:['#ede9fe','#5b21b6'],dept:['#dbeafe','#1e40af'],project:['#d1fae5','#065f46'],client:['#fef3c7','#92400e']};
 
 // ── State ─────────────────────────────────────────────────
-let projects=[], lastFacts=[], lastTodos=[], lastUsers=[], lastAssumptions=[], modalCb=null;
+let projects=[], lastMemory={kinds:[],items:[]}, lastUsers=[], lastAssumptions=[], modalCb=null;
 let currentTab='stats', _noPush=false;
 let currentUser={};
 
@@ -464,9 +457,8 @@ async function api(method,path,data){
 const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 const escA=s=>String(s??'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
 function bdg(text,bg,fg='#1f2937'){return`<span style="background:${bg};color:${fg};padding:1px 7px;border-radius:4px;font-size:11px;font-weight:600;white-space:nowrap">${esc(text)}</span>`;}
-function tbdg(t){const[bg,fg]=TYPE_S[t]||['#f1f5f9','#374151'];return bdg(TYPE_ZH[t]||t,bg,fg);}
+function kbdg(k){const[bg,fg]=KIND_S[k.name]||['#f1f5f9','#374151'];return bdg(k.label,bg,fg);}
 function pbdg(p){if(!p)return'—';const[bg,fg]=PRIO_S[p]||['#f1f5f9','#374151'];return bdg(PRIO_ZH[p]||p,bg,fg);}
-function fsbdg(s){const[bg,fg]=FSTAT_S[s]||['#f1f5f9','#374151'];return bdg(STATUS_ZH[s]||s,bg,fg);}
 function tsbdg(s){const[bg,fg]=TSTAT_S[s]||['#f1f5f9','#374151'];return bdg(TODO_STATUS_ZH[s]||s,bg,fg);}
 function usbdg(s){const[bg,fg]=USTAT_S[s]||['#f1f5f9','#374151'];return bdg(USER_STATUS_ZH[s]||s,bg,fg);}
 function cfbdg(c){const[bg,fg]=CONF_S[c]||['#f1f5f9','#374151'];return bdg(CONF_ZH[c]||c,bg,fg);}
@@ -495,8 +487,7 @@ async function showTab(name, push=true){
   stopAutoRefresh();
   if(push) history.pushState({tab:name}, '', '?tab='+name);
   if(name==='stats') await loadStats();
-  else if(name==='facts') await loadFacts();
-  else if(name==='todos') await loadTodos();
+  else if(name==='memory') await loadMemory();
   else if(name==='users') await loadUsers();
   else if(name==='projects') await loadProjects();
   else if(name==='org') await loadOrg();
@@ -511,7 +502,6 @@ async function loadStats(){
   const[stats,projs]=await Promise.all([api('GET','/stats'),api('GET','/projects')]);
   projects=projs;
   updateProjSelects();
-  const fm=Object.fromEntries(stats.facts.map(r=>[r.type,r.cnt]));
   const tm=Object.fromEntries(stats.todos.map(r=>[r.status,r.cnt]));
   const um={};for(const r of stats.users){if(!um[r.role])um[r.role]={};um[r.role][r.status]=r.cnt;}
   const active=['super_admin','pm','member'].reduce((s,r)=>s+(um[r]?.active||0),0);
@@ -520,13 +510,12 @@ async function loadStats(){
   document.getElementById('stats-content').innerHTML=`
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-val">${stats.project_count}</div><div class="stat-lbl">${isAdmin()?'活跃项目':'我负责的项目'}</div></div>
-      <div class="stat-card"><div class="stat-val">${ftotal}</div><div class="stat-lbl">知识库条目</div></div>
-      <div class="stat-card"><div class="stat-val">${tm.open||0}</div><div class="stat-lbl">待办进行中</div></div>
+      <div class="stat-card"><div class="stat-val">${ftotal+(tm.open||0)}</div><div class="stat-lbl">项目记忆<span style="font-size:11px;color:var(--muted);display:block">其中待办 ${tm.open||0} 条</span></div></div>
       <div class="stat-card" style="${pending?'border-color:#f59e0b':''}"><div class="stat-val">${active}</div><div class="stat-lbl">活跃用户${pending?` <span style="color:#d97706;font-size:12px">(${pending}待审)</span>`:''}</div></div>
       ${stats.conv_chat_count==null?'':`<div class="stat-card"><div class="stat-val">${stats.conv_chat_count||0}</div><div class="stat-lbl">活跃会话<span style="font-size:11px;color:var(--muted);display:block">${stats.conv_msg_count||0} 条消息</span></div></div>`}
     </div>
     <div class="mini-grid">
-      <div class="mini-card"><h4>知识库分布</h4>${Object.entries(TYPE_ZH).filter(([t])=>fm[t]).map(([t])=>`<div class="mini-row">${tbdg(t)}<span>${fm[t]} 条</span></div>`).join('')||'<span style="color:var(--muted)">暂无</span>'}</div>
+      <div class="mini-card"><h4>项目记忆分布</h4>${stats.kinds.filter(k=>k.cnt).map(k=>`<div class="mini-row">${kbdg(k)}<span>${k.cnt} 条</span></div>`).join('')||'<span style="color:var(--muted)">暂无</span>'}</div>
       <div class="mini-card"><h4>待办统计</h4>${['open','done','cancelled'].map(s=>`<div class="mini-row">${tsbdg(s)}<span>${tm[s]||0} 条</span></div>`).join('')}</div>
       <div class="mini-card"><h4>最近 AI 洗盘</h4><div style="color:var(--muted);font-size:13px;margin-bottom:10px">${esc(stats.last_review)}</div><div class="mini-row"><span>模式</span><strong>${stats.review_mode==='direct_cleanup'?'直接清洗':'仅报告'}</strong></div>${currentUser.role==='super_admin'?`<div style="display:flex;gap:6px;margin-top:10px"><button class="btn btn-sm ${stats.review_mode==='report_only'?'btn-primary':''}" onclick="setReviewMode('report_only')">仅报告</button><button class="btn btn-sm ${stats.review_mode==='direct_cleanup'?'btn-primary':''}" onclick="setReviewMode('direct_cleanup')">直接清洗</button></div>`:''}</div>
     </div>`;
@@ -536,93 +525,154 @@ async function setReviewMode(mode){
   loadStats();
 }
 
-// ── Facts ─────────────────────────────────────────────────
-async function loadFacts(){
-  const p=new URLSearchParams({type:document.getElementById('facts-type')?.value||'',status:document.getElementById('facts-status')?.value||'active',project:document.getElementById('facts-project')?.value||''});
-  lastFacts=await api('GET',`/facts?${p}`);
-  document.getElementById('facts-count').textContent=lastFacts.length+' 条';
-  const tb=document.getElementById('facts-tbody');
-  if(!lastFacts.length){tb.innerHTML='<tr><td colspan="8" class="empty">暂无数据</td></tr>';return;}
-  tb.innerHTML=lastFacts.map(f=>`<tr>
-    <td class="id">#${f.id}</td>
-    <td>${tbdg(f.type)}</td>
-    <td><div class="title-cell">${esc(f.title)}</div>${f.body&&f.body!==f.title?`<div class="body-preview">${esc(f.body.slice(0,60))}${f.body.length>60?'…':''}</div>`:''}</td>
-    <td>${esc(f.owner||'—')}</td>
-    <td>${pbdg(f.priority)}</td>
-    <td>${fsbdg(f.status)}</td>
-    <td class="date">${fd(f.updated_at)}</td>
-    <td><div class="actions"><button class="btn btn-sm" onclick="editFact(${f.id})">编辑</button>${f.status!=='archived'?`<button class="btn btn-sm btn-danger-ghost" onclick="archiveFact(${f.id})">归档</button>`:''}</div></td>
-  </tr>`).join('');
+// ── 项目记忆 ──────────────────────────────────────────────
+// 待办（T）和事项（F）合在一起看；改的时候各走各的接口。五类的名字和说明由服务端给（fact_kinds.py）。
+const RANK={high:0,medium:1,low:2};
+let memIndex=new Map(), memKind='', memForm=null, memPicked=false;
+const isTodo=it=>it.kind==='todo';
+const isOpen=it=>it.status===(isTodo(it)?'open':'active');
+const memFind=ref=>memIndex.get(ref);
+const kindOf=name=>lastMemory.kinds.find(k=>k.name===name)||{name,label:name,hint:''};
+const memState=it=>(isTodo(it)?TODO_STATUS_ZH:STATUS_ZH)[it.status]||it.status;
+const memOrder=(a,b)=>(RANK[a.priority]??3)-(RANK[b.priority]??3)||String(b.updated_at).localeCompare(String(a.updated_at));
+const memPath=it=>(isTodo(it)?'/todos/':'/facts/')+it.id;
+
+async function loadMemory(){
+  const project=document.getElementById('memory-project').value;
+  lastMemory=await api('GET','/memory?'+new URLSearchParams({project}));
+  memIndex=new Map(lastMemory.items.map(it=>[it.ref,it]));
+  renderMemory();
 }
-function openAddFact(){
-  const def=projects.find(p=>p.active)?.name||'';
-  openModal('新增知识库条目',factForm({project:def,status:'active'}),async()=>{await api('POST','/facts',collectFact());loadFacts();});
+function pickKind(name){memKind=name;renderMemory();}
+function renderMemory(){
+  const status=document.getElementById('memory-status').value;
+  const base=lastMemory.items.filter(it=>!status||isOpen(it)===(status==='open'));
+  const chip=(name,label,count)=>`<button type="button" class="btn mem-chip" aria-pressed="${memKind===name}" onclick="pickKind('${name}')">${esc(label)}<small>${count}</small></button>`;
+  document.getElementById('memory-chips').innerHTML=chip('','全部',base.length)+lastMemory.kinds.map(k=>chip(k.name,k.label,base.filter(it=>it.kind===k.name).length)).join('');
+  const shown=base.filter(it=>!memKind||it.kind===memKind).sort(memOrder);
+  document.getElementById('memory-count').textContent=shown.length+' 条';
+  // 看全部时，待办排在它对应的事项下面；对应几条的只排一次，跟着第一条
+  const refs=new Set(shown.map(it=>it.ref)), under={};
+  if(!memKind)for(const it of shown){const on=isTodo(it)&&it.facts.find(ref=>refs.has(ref));if(on)(under[on]=under[on]||[]).push(it);}
+  const nested=new Set(Object.values(under).flat().map(it=>it.ref));
+  document.getElementById('memory-tbody').innerHTML=shown.filter(it=>!nested.has(it.ref)).map(it=>
+    memRow(it,false)+(under[it.ref]||[]).map(t=>memRow(t,true)).join('')).join('')||'<tr><td colspan="7" class="empty">没有符合条件的内容</td></tr>';
 }
-function editFact(id){
-  const f=lastFacts.find(x=>x.id===id);if(!f)return;
-  if(!_noPush) history.pushState({tab:'facts',edit:id}, '', `?tab=facts&edit=${id}`);
-  openModal('编辑条目 #'+id,factForm(f),async()=>{const d=collectFact();delete d.project;await api('PATCH',`/facts/${id}`,d);loadFacts();});
+function memRow(it,nested){
+  const todo=isTodo(it), todos=(it.todos||[]).map(memFind), left=todos.filter(isOpen).length;
+  let sub=it.body&&it.body!==it.title?it.body:'';
+  if(todo&&!nested&&it.facts.length)sub='为了'+it.facts.map(ref=>`「${memFind(ref).title}」`).join('');
+  else if(!todo&&memKind&&todos.length)sub=(left?`${left} 条待办没做完`:'')+(todos.length>left?`${left?'，':''}${todos.length-left} 条待办已了结`:'');
+  return`<tr>
+    <td>${kbdg(kindOf(it.kind))}</td>
+    <td><div class="mem-line${nested?' nested':''}">${nested?'<svg aria-hidden="true" width="12" height="14" viewBox="0 0 12 14" fill="none" stroke="#94a3b8" stroke-width="1.5"><path d="M2 0v8h9"/></svg>':''}<div style="min-width:0">
+      <div class="mem-head"><button type="button" class="mem-link" onclick="openEntry('${it.ref}')">${esc(it.title)}</button>${isOpen(it)?'':bdg(memState(it),'#f1f5f9','#475569')}</div>
+      ${sub?`<div class="mem-sub">${esc(sub)}</div>`:''}</div></div></td>
+    <td>${esc(it.owner||'—')}</td>
+    <td>${pbdg(it.priority)}</td>
+    <td class="date">${fd(it.due_date)}</td>
+    <td class="date">${fd(it.updated_at)}</td>
+    <td><div class="actions"><button class="btn btn-sm" onclick="editEntry('${it.ref}')">编辑</button>${!isOpen(it)?'':todo
+      ?`<button class="btn btn-sm btn-success-ghost" onclick="setEntry('${it.ref}','done')">完成</button>`
+      :`<button class="btn btn-sm btn-danger-ghost" onclick="setEntry('${it.ref}','archived')">归档</button>`}</div></td>
+  </tr>`;
 }
-async function archiveFact(id){if(!confirm('确认归档此条目？'))return;await api('DELETE',`/facts/${id}`);loadFacts();}
-function factForm(f={}){
-  const types=Object.entries(TYPE_ZH);
-  return`<div class="form-row">
-    <div class="fg"><label>类型</label><select id="f-type">${types.map(([v,l])=>`<option value="${v}"${f.type===v?' selected':''}>${l}</option>`).join('')}</select></div>
-    <div class="fg"><label>优先级</label><select id="f-priority"><option value="">—</option>${['high','medium','low'].map(p=>`<option value="${p}"${f.priority===p?' selected':''}>${PRIO_ZH[p]}</option>`).join('')}</select></div>
-  </div>
-  <div class="fg"><label>标题</label><input id="f-title" value="${escA(f.title||'')}"></div>
-  <div class="fg"><label>内容</label><textarea id="f-body">${esc(f.body||'')}</textarea></div>
+
+// 改状态：在详情里点的，改完留在详情（detail 是正在看的那条）
+async function setEntry(ref,status,detail=''){
+  if(status==='archived'&&!confirm('确认归档此条目？'))return;
+  await api('PATCH',memPath(memFind(ref)),{status});
+  await loadMemory();
+  if(detail)openEntry(detail,true);
+}
+
+// 详情：一条事项和为它做的待办，或者一条待办和它是为了什么
+function openEntry(ref,again=false){
+  const it=memFind(ref);if(!it)return;
+  if(!_noPush&&!again)history.pushState({tab:'memory',open:ref},'',`?tab=memory&open=${ref}`);
+  const todo=isTodo(it), todos=(it.todos||[]).map(memFind).sort((a,b)=>isOpen(b)-isOpen(a)||memOrder(a,b)), left=todos.filter(isOpen).length;
+  const field=(name,value)=>`<div><dt>${name}</dt><dd>${esc(value||'—')}</dd></div>`;
+  const act=(label,cls,status)=>`<button type="button" class="btn ${cls}" onclick="setEntry('${ref}','${status}','${ref}')">${label}</button>`;
+  openModal(it.title,`
+    <div class="mem-head" style="margin-bottom:10px">${kbdg(kindOf(it.kind))}<span class="date">${esc(it.project)} · ${it.ref}</span></div>
+    <p class="mem-body">${esc(it.body||'没有更多说明。')}</p>
+    <dl class="mem-facts">${field('负责人',it.owner)}${field('优先级',PRIO_ZH[it.priority])}${field('截止日期',it.due_date)}${field('状态',memState(it))}</dl>
+    ${todo?(it.facts.length?`<div class="mem-sec"><h3>这条待办是为了</h3></div><ul class="mem-list">${it.facts.map(memFind).map(f=>`<li>${kbdg(kindOf(f.kind))}<button type="button" class="mem-link" onclick="openEntry('${f.ref}')">${esc(f.title)}</button></li>`).join('')}</ul>`:'')
+    :`<div class="mem-sec"><h3>为它做的待办</h3><span class="date">${todos.length?(left?`${left} 条没做完`:'都了结了'):'还没有'}</span>${isOpen(it)?`<button type="button" class="btn btn-sm" style="margin-left:auto" onclick="openAddEntry('${ref}')">＋ 加一条待办</button>`:''}</div>
+    ${todos.length?`<ul class="mem-list">${todos.map(t=>`<li><div style="flex:1;min-width:0"><button type="button" class="mem-link"${isOpen(t)?'':' style="color:var(--muted)"'} onclick="openEntry('${t.ref}')">${esc(t.title)}</button><div class="date">${esc([t.owner,t.due_date&&t.due_date+' 截止'].filter(Boolean).join(' · '))}</div></div>${isOpen(t)?`<button type="button" class="btn btn-sm btn-success-ghost" onclick="setEntry('${t.ref}','done','${ref}')">完成</button>`:bdg(memState(t),'#d1fae5','#065f46')}</li>`).join('')}</ul>`:''}`}`,
+    null,{actions:(!isOpen(it)?act('重新打开','',todo?'open':'active')
+      :todo?act('完成','btn-success-ghost','done')+act('不做了','btn-danger-ghost','cancelled')
+      :act('已解决','btn-success-ghost','resolved')+act('归档','btn-danger-ghost','archived'))
+      +`<button type="button" class="btn btn-primary" onclick="editEntry('${ref}','${ref}')">编辑</button>`});
+}
+
+// 表单：新增时先选类型。back 是从哪条的详情里点进来的，取消或保存后回到那条
+function openAddEntry(forRef=''){
+  const it=forRef&&memFind(forRef);
+  memForm={kind:it?'todo':memKind||'todo',link:forRef,project:it?it.project:document.getElementById('memory-project').value||defaultProject()};
+  memPicked=false;
+  memForm.priority=memForm.kind==='todo'?'medium':'';
+  openMemForm('新增',forRef);
+}
+// 没筛项目时默认自己的当前项目，不是名单里的第一个，免得记到别人的项目里
+function defaultProject(){
+  const names=projects.filter(p=>p.active).map(p=>p.name);
+  return(currentUser.projects||[]).find(name=>names.includes(name))||names[0]||'';
+}
+function editEntry(ref,back=''){
+  const it=memFind(ref);if(!it)return;
+  if(!_noPush)history.pushState({tab:'memory',edit:ref},'',`?tab=memory&edit=${ref}`);
+  memForm={...it,link:(it.facts||[])[0]||''};
+  memPicked=true;
+  openMemForm(`编辑${isTodo(it)?'待办':'事项'} ${ref}`,back);
+}
+function openMemForm(title,back){
+  openModal(title,memFormHtml(),saveMemForm,{back:back?()=>openEntry(back):null});
+}
+function memFormHtml(){
+  const f=memForm, todo=f.kind==='todo';
+  const kinds=f.ref?(todo?[]:lastMemory.kinds.filter(k=>k.name!=='todo')):lastMemory.kinds;
+  const links=todo?lastMemory.items.filter(it=>!isTodo(it)&&it.project===f.project&&(isOpen(it)||it.ref===f.link)):[];
+  return`${kinds.length?`<fieldset class="mem-kinds"><legend>类型</legend>${kinds.map(k=>`<label class="${k.name===f.kind?'on':''}"><input type="radio" name="m-kind" value="${k.name}"${k.name===f.kind?' checked':''} onchange="switchMemForm()"><span><strong>${esc(k.label)}</strong><small>${esc(k.hint)}</small></span></label>`).join('')}</fieldset>`:''}
+  <div class="fg"><label for="m-title">标题</label><input id="m-title" maxlength="200" value="${escA(f.title||'')}"></div>
+  <div class="fg"><label for="m-body">内容</label><textarea id="m-body">${esc(f.body||'')}</textarea></div>
+  ${todo?`<div class="fg"><label for="m-link">为哪件事做的（可以不选）</label><select id="m-link"><option value="">不关联</option>${lastMemory.kinds.map(k=>links.filter(it=>it.kind===k.name).map(it=>`<option value="${it.ref}"${it.ref===f.link?' selected':''}>${esc(k.label)}：${esc(it.title)}</option>`).join('')).join('')}</select>
+    ${f.by_text?`<div class="hint">内容里写了 ${f.facts.join('、')}，所以自动挂在下面。在这里另选一条就按选的来；不想关联，把编号从内容里删掉。</div>`:''}</div>`:''}
   <div class="form-row">
-    <div class="fg"><label>负责人</label><input id="f-owner" value="${escA(f.owner||'')}"></div>
-    <div class="fg"><label>截止日期</label><input id="f-due" type="date" value="${escA(f.due_date||'')}"></div>
+    <div class="fg"><label for="m-owner">负责人</label><input id="m-owner" maxlength="80" value="${escA(f.owner||'')}"></div>
+    <div class="fg"><label for="m-due">截止日期</label><input id="m-due" type="date" value="${escA(f.due_date||'')}"></div>
   </div>
   <div class="form-row">
-    <div class="fg"><label>状态</label><select id="f-status">${['active','resolved','archived'].map(s=>`<option value="${s}"${f.status===s?' selected':''}>${STATUS_ZH[s]}</option>`).join('')}</select></div>
-    <div class="fg"><label>项目</label><select id="f-project"${f.id?' disabled title="条目所属的项目不能在这里改"':''}>${projOpts(f.project)}</select></div>
+    <div class="fg"><label for="m-priority">优先级</label><select id="m-priority" onchange="memPicked=true">${(todo&&f.priority?[]:['']).concat('high','medium','low').map(p=>`<option value="${p}"${(f.priority||'')===p?' selected':''}>${PRIO_ZH[p]||'不设'}</option>`).join('')}</select></div>
+    <div class="fg"><label for="m-project">项目</label><select id="m-project"${f.ref?' disabled title="所属的项目不能在这里改"':' onchange="switchMemForm()"'}>${projOpts(f.project)}</select></div>
   </div>`;
 }
-function collectFact(){return{type:document.getElementById('f-type').value,title:document.getElementById('f-title').value.trim(),body:document.getElementById('f-body').value.trim(),priority:document.getElementById('f-priority').value,status:document.getElementById('f-status').value,owner:document.getElementById('f-owner').value.trim(),due_date:document.getElementById('f-due').value,project:document.getElementById('f-project').value};}
-
-// ── Todos ─────────────────────────────────────────────────
-async function loadTodos(){
-  const p=new URLSearchParams({status:document.getElementById('todos-status')?.value||'open',project:document.getElementById('todos-project')?.value||''});
-  lastTodos=await api('GET',`/todos?${p}`);
-  document.getElementById('todos-count').textContent=lastTodos.length+' 条';
-  const tb=document.getElementById('todos-tbody');
-  if(!lastTodos.length){tb.innerHTML='<tr><td colspan="7" class="empty">暂无数据</td></tr>';return;}
-  tb.innerHTML=lastTodos.map(t=>`<tr>
-    <td class="id">#T${t.id}</td>
-    <td><div class="title-cell">${esc(t.title)}</div>${t.source_fact_id?`<div class="body-preview">← risk #${t.source_fact_id}</div>`:''}</td>
-    <td>${esc(t.owner||'—')}</td>
-    <td>${pbdg(t.priority)}</td>
-    <td class="date">${fd(t.due_date)}</td>
-    <td>${tsbdg(t.status)}</td>
-    <td><div class="actions"><button class="btn btn-sm" onclick="editTodo(${t.id})">编辑</button>${t.status==='open'?`<button class="btn btn-sm btn-success-ghost" onclick="doneTodo(${t.id})">完成</button>`:''}</div></td>
-  </tr>`).join('');
+function collectMemForm(){
+  const v=id=>document.getElementById(id)?.value??'';
+  return{kind:document.querySelector('[name="m-kind"]:checked')?.value||memForm.kind,title:v('m-title').trim(),body:v('m-body').trim(),
+    link:document.getElementById('m-link')?v('m-link'):memForm.link,owner:v('m-owner').trim(),due_date:v('m-due'),priority:v('m-priority'),project:v('m-project')};
 }
-function openAddTodo(){
-  const def=projects.find(p=>p.active)?.name||'';
-  openModal('新增待办',todoForm({status:'open',priority:'medium',project:def}),async()=>{await api('POST','/todos',collectTodo());loadTodos();});
+// 换类型、换项目：已经填的留着，只重画表单
+function switchMemForm(){
+  const now=collectMemForm(), from=memForm.kind;
+  memForm={...memForm,...now};
+  if(!memPicked)memForm.priority=now.kind==='todo'?'medium':'';
+  document.getElementById('modal-body').innerHTML=memFormHtml();
+  document.getElementById(from!==now.kind?'m-title':'m-project').focus();
 }
-function editTodo(id){
-  const t=lastTodos.find(x=>x.id===id);if(!t)return;
-  if(!_noPush) history.pushState({tab:'todos',edit:id}, '', `?tab=todos&edit=${id}`);
-  openModal('编辑待办 #T'+id,todoForm(t),async()=>{const d=collectTodo();delete d.project;await api('PATCH',`/todos/${id}`,d);loadTodos();});
+async function saveMemForm(){
+  const now=collectMemForm(), old=memForm, todo=now.kind==='todo';
+  const data={title:now.title,body:now.body,owner:now.owner,due_date:now.due_date,priority:now.priority};
+  if(todo&&(!old.ref||now.link!==old.link)){   // 没动过关联就不写：按编号认出来的保持原样
+    const fact=now.link&&memFind(now.link), milestone=fact&&fact.kind==='milestone';
+    if(milestone)Object.assign(data,{source_fact_id:0,plan_id:fact.id});
+    else if(old.ref||fact)Object.assign(data,{source_fact_id:fact?fact.id:0},fact&&old.source_fact_id&&old.plan_id?{}:{plan_id:0});  // 另外还挂着里程碑的，里程碑不动
+  }
+  if(!todo&&now.kind!==old.kind||!old.ref&&!todo)data.type=now.kind;   // 改别的字段时不动原来的细分类型
+  if(old.ref)await api('PATCH',memPath(old),data);
+  else await api('POST',todo?'/todos':'/facts',{...data,project:now.project});
+  await loadMemory();
 }
-async function doneTodo(id){await api('PATCH',`/todos/${id}`,{status:'done'});loadTodos();}
-function todoForm(t={}){return`
-  <div class="fg"><label>标题</label><input id="t-title" value="${escA(t.title||'')}"></div>
-  <div class="fg"><label>备注</label><textarea id="t-body">${esc(t.body||'')}</textarea></div>
-  <div class="form-row">
-    <div class="fg"><label>负责人</label><input id="t-owner" value="${escA(t.owner||'')}"></div>
-    <div class="fg"><label>截止日期</label><input id="t-due" type="date" value="${escA(t.due_date||'')}"></div>
-  </div>
-  <div class="form-row">
-    <div class="fg"><label>优先级</label><select id="t-priority">${['high','medium','low'].map(p=>`<option value="${p}"${t.priority===p?' selected':''}>${PRIO_ZH[p]}</option>`).join('')}</select></div>
-    <div class="fg"><label>状态</label><select id="t-status">${['open','done','cancelled'].map(s=>`<option value="${s}"${t.status===s?' selected':''}>${TODO_STATUS_ZH[s]}</option>`).join('')}</select></div>
-  </div>
-  <div class="fg"><label>项目</label><select id="t-project"${t.id?' disabled title="待办所属的项目不能在这里改"':''}>${projOpts(t.project)}</select></div>`;}
-function collectTodo(){return{title:document.getElementById('t-title').value.trim(),body:document.getElementById('t-body').value.trim(),owner:document.getElementById('t-owner').value.trim(),due_date:document.getElementById('t-due').value,priority:document.getElementById('t-priority').value,status:document.getElementById('t-status').value,project:document.getElementById('t-project').value};}
 
 // ── Users ─────────────────────────────────────────────────
 async function loadUsers(){
@@ -745,19 +795,26 @@ function assumptionForm(a={}){
 function collectAssumption(){return{scope:document.getElementById('a-scope').value,scope_ref:document.getElementById('a-ref').value.trim(),confidence:document.getElementById('a-conf').value,title:document.getElementById('a-title').value.trim(),body:document.getElementById('a-body').value.trim()};}
 
 // ── Modal ─────────────────────────────────────────────────
-function openModal(title,html,cb){
+let modalBack=null;
+// actions：底部自己的按钮；back：关掉（取消、保存）以后回到哪里
+function openModal(title,html,cb,{actions='',back=null}={}){
   document.getElementById('modal-title').textContent=title;
   document.getElementById('modal-body').innerHTML=html;
-  modalCb=cb;
+  document.getElementById('modal-actions').innerHTML=actions;
+  modalCb=cb;modalBack=back;
   document.getElementById('modal-submit').style.display=cb?'':'none';  // 只读弹窗不显示「保存」
   document.getElementById('modal-cancel').textContent=cb?'取消':'关闭';
+  document.getElementById('modal-cancel').style.display=actions?'none':'';
   document.getElementById('modal-overlay').classList.add('open');
-  setTimeout(()=>document.querySelector('#modal-body input,#modal-body select')?.focus(),80);
+  document.getElementById('modal-box').scrollTop=0;
+  setTimeout(()=>document.querySelector(actions?'.modal-close':'#modal-body input:not([type=radio]),#modal-body select')?.focus(),80);
 }
 function closeModal(){
+  const back=modalBack, p=new URLSearchParams(location.search);
   document.getElementById('modal-overlay').classList.remove('open');
-  modalCb=null;
-  if(!_noPush && new URLSearchParams(location.search).get('edit'))
+  modalCb=modalBack=null;
+  if(back)return back();
+  if(!_noPush && (p.get('edit')||p.get('open')))
     history.pushState({tab:currentTab}, '', '?tab='+currentTab);
 }
 function closeModalBg(e){if(e.target===document.getElementById('modal-overlay'))closeModal();}
@@ -1579,20 +1636,28 @@ function stopAutoRefresh(){
   if(cb)cb.checked=false;
 }
 
-// ── Popstate（浏览器前进/后退）─────────────────────────────
-window.addEventListener('popstate', async () => {
-  const p=new URLSearchParams(location.search);
-  const tab=p.get('tab')||'stats';
-  const editId=parseInt(p.get('edit')||'0');
-  document.getElementById('modal-overlay').classList.remove('open');
-  modalCb=null;
-  _noPush=true;
-  await showTab(tab, false);
-  if(editId){
-    if(tab==='facts') editFact(editId);
-    else if(tab==='todos') editTodo(editId);
-    else if(tab==='assumptions') editAssumption(editId);
+// ── 地址 ──────────────────────────────────────────────────
+// 知识库、待办两页合并以前的链接（飞书卡片里的 ?tab=facts&edit=12、?tab=todos&edit=31）照样能打开
+function route(){
+  const p=new URLSearchParams(location.search), old={facts:'F',todos:'T'}[p.get('tab')], edit=p.get('edit')||'';
+  if(old)return{tab:'memory',edit:edit&&old+parseInt(edit),open:'',kind:old==='T'&&!edit?'todo':''};
+  return{tab:p.get('tab')||'stats',edit,open:p.get('open')||''};
+}
+async function follow({tab,edit,open,kind}){
+  if(kind)memKind=kind;
+  await showTab(tab,false);
+  if(tab==='memory'&&(edit||open)&&!memFind(edit||open)){   // 上次选了别的项目
+    document.getElementById('memory-project').value='';await loadMemory();
   }
+  if(tab==='memory'&&edit)editEntry(edit);
+  else if(tab==='memory'&&open)openEntry(open);
+  else if(tab==='assumptions'&&edit)editAssumption(parseInt(edit));
+}
+window.addEventListener('popstate', async () => {   // 浏览器前进、后退
+  document.getElementById('modal-overlay').classList.remove('open');
+  modalCb=modalBack=null;
+  _noPush=true;
+  await follow(route());
   _noPush=false;
 });
 
@@ -1603,19 +1668,13 @@ async function init(){
   document.getElementById('header-user').textContent=`${me.name}（${me.role==='super_admin'?'管理员':'PM · '+((me.projects||[]).join('、')||'未加入项目')}）`;
   document.getElementById('header-version').textContent=`v${ver.version}`;
   if(me.role!=='super_admin') for(const t of ['settings','org','logs']) document.querySelector(`[data-tab="${t}"]`).style.display='none';
-  const p=new URLSearchParams(window.location.search);
-  const tab=p.get('tab')||'stats';
-  const editId=parseInt(p.get('edit')||'0');
+  const to=route();
   // 非 stats tab 需先加载项目列表供表单下拉使用（stats 会在 loadStats 里加载）
-  if(tab!=='stats'){projects=await api('GET','/projects');updateProjSelects();}
+  if(to.tab!=='stats'){projects=await api('GET','/projects');updateProjSelects();}
   _noPush=true;
-  await showTab(tab, false);
-  history.replaceState({tab, edit:editId||undefined}, '', p.get('tab')?location.search:`?tab=${tab}`);
-  if(editId){
-    if(tab==='facts') editFact(editId);
-    else if(tab==='todos') editTodo(editId);
-    else if(tab==='assumptions') editAssumption(editId);
-  }
+  await follow(to);
+  if(new URLSearchParams(location.search).get('tab')!==to.tab)
+    history.replaceState({tab:to.tab}, '', `?tab=${to.tab}${to.edit?'&edit='+to.edit:''}`);
   _noPush=false;
 }
 init();

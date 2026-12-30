@@ -8,7 +8,7 @@ import httpx
 
 import access
 import views
-from wording import PRIO_ICON as _PRIO_ICON, PRIO_ZH as _PRIO_ZH2, TYPE_TAG as _TYPE_TAG
+from wording import PRIO_ICON as _PRIO_ICON, PRIO_ZH as _PRIO_ZH2, RISK_TYPES, TYPE_TAG as _TYPE_TAG
 
 _token_cache: dict = {"value": None, "expires_at": 0}
 log = logging.getLogger(__name__)
@@ -658,7 +658,8 @@ def build_todo_list_card(rows: list) -> dict:
 
         src_parts = []
         if r.get("source_fact_id"):
-            src_parts.append(f"← risk#{r['source_fact_id']}")
+            risk = (r.get("source_fact_type") or "risk") in RISK_TYPES
+            src_parts.append(f"← {'risk' if risk else ''}#{r['source_fact_id']}")
         if r.get("plan_id"):
             src_parts.append(f"← milestone#{r['plan_id']}")
         src_str = ("  " + "  ".join(src_parts)) if src_parts else ""
@@ -714,7 +715,8 @@ def build_todo_show_card(todo: dict, source_fact: dict | None, plan_fact: dict |
         f"**创建**  {todo['created_at'][:16]}　　**更新**  {todo['updated_at'][:16]}",
     ]
     if source_fact:
-        meta_lines.append(f"**关联风险**  #{todo['source_fact_id']}《{source_fact['title'][:30]}》")
+        label = "关联风险" if source_fact["type"] in RISK_TYPES else "关联事项"
+        meta_lines.append(f"**{label}**  #{todo['source_fact_id']}《{source_fact['title'][:30]}》")
     if plan_fact:
         meta_lines.append(f"**挂载里程碑**  #{todo['plan_id']}《{plan_fact['title'][:30]}》")
 

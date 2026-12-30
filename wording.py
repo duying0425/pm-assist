@@ -17,6 +17,7 @@ TYPE_LABELS = {
     "process": "流程",
     "knowledge": "知识",
 }
+RISK_TYPES = ("risk", "issue", "blocker", "dependency")
 PRIO_ICON = {"high": "🔴", "medium": "🟡", "low": "🟢"}
 FIELD_LABELS = {"owner": "负责人", "priority": "优先级", "due_date": "截止", "status": "状态", "note": "追加进展"}
 STATUS_LABELS = {"open": "未完成", "done": "已完成", "cancelled": "已取消", "active": "在用", "resolved": "已解决",
@@ -73,7 +74,7 @@ def suggestion_group(item: dict) -> str:
     if kind in ("new_person", "update_person"):
         return "person"
     ftype = item.get("type", "knowledge")
-    if ftype in ("risk", "issue", "blocker", "dependency"):
+    if ftype in RISK_TYPES:
         return "risk_fact"
     if ftype == "milestone":
         return "schedule_fact"

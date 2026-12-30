@@ -30,6 +30,7 @@ from openai import OpenAIError
 
 import access
 import db
+import fact_kinds
 import marks
 import memory
 import onboarding
@@ -720,6 +721,8 @@ def build_system(ctx: Ctx, *, role_text: str, sender_info: str, assumptions: dic
     if ctx.role == "pm":
         sections.append(AGENT_RULES.replace(_WRITE_RULE, write_rule(ctx)))
         sections.append(LEDGER_RULES)
+        if fact_kinds.on(ctx.project):
+            sections.append(fact_kinds.CHAT_RULE)
         files = file_rules(ctx)
         if files:
             sections.append(files)

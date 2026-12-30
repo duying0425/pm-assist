@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -12,6 +13,7 @@ import activity
 import web_auth
 import adoption
 import db
+import fact_kinds
 import onboarding
 import ops
 import people
@@ -147,7 +149,11 @@ def api_version(session: dict = Depends(require_auth)):
 def api_stats(user: dict = Depends(staff_user)):
     """PM 只统计自己负责的项目，会话数是全局的，不给 PM。"""
     allowed = visible_projects(user)
-    return db.get_system_stats(None if allowed is None else sorted(allowed))
+    stats = db.get_system_stats(None if allowed is None else sorted(allowed))
+    counts = Counter({fact_kinds.TODO.name: sum(row["cnt"] for row in stats["todos"] if row["status"] == "open")})
+    for row in stats["facts"]:
+        counts[fact_kinds.of(row["type"]).name] += row["cnt"]
+    return {**stats, "kinds": [{**kind, "cnt": counts[kind["name"]]} for kind in fact_kinds.described()]}
 
 
 # ── Settings ──────────────────────────────────────────────────
@@ -374,6 +380,14 @@ def api_my_memories(user: dict = Depends(staff_user)):
 @router.delete("/api/me/memories/{memory_id}")
 def api_forget_memory(memory_id: str, user: dict = Depends(staff_user)):
     return _op("memory.forget", {"id": memory_id}, user)
+
+
+@router.get("/api/memory")
+def api_project_memory(project: str = Query(default=""), user: dict = Depends(staff_user)):
+    """「项目记忆」页：待办和事项合在一起，各状态都给，页面自己筛；两边仍分开存、分开改（/api/todos、/api/facts）。"""
+    return {"kinds": fact_kinds.described(),
+            "items": fact_kinds.board(_listed("fact.query", user, project=project),
+                                      _listed("todo.query", user, project=project))}
 
 
 @router.get("/api/facts")
