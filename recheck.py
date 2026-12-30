@@ -52,7 +52,7 @@ SYSTEM = """你替项目经理把关。助手刚从资料里读出下面几条�
 每一条写着要记什么、依据的原话、原话前后的文字和资料日期；A1、A2……是和它最像的已有记录（「已忽略」是用户说过不要记的），B1、B2……是日期更晚的资料里最相关的几段。每条按下面的先后看，前一步能定就不往下看：
 1. 原话和前后的文字说没说这件事。basis 照抄最能说明的几个字（不超过 20 字）。看不出来，或者说的是背景、举例、模板、别的事：none。
 2. A 里有没有同一件事：先找出和它最像的那一条，想清楚差在哪里。换了说法、换了角度、详略不同，但要办的是同一件事、说的是同一个结论，而且没有新的进展、日期或负责人：repeat。用户说过不要记的，换个角度再提，也是 repeat。对象、批次、日期不同的（A 样和 B 样，第一批和第二批）是两件事。
-3. B 和 A 里有没有后来的说法。要记的话现在已经不成立（做完了、取消了、落实了、改了时间、换了做法）：stale。里面有几点，只有一点不成立：part。两份说法相反，看不出是谁取代谁：differ。只是没再提到，或者把同样的话又说了一遍，都不算。谁先谁后看那一条、那一段自己写的日期。
+3. B 和 A 里有没有后来的说法。要记的话现在已经不成立：stale，要做的事是做完了、取消了、改了时间，结论、说法是被推翻了、换了做法。里面有几点，只有一点不成立：part。两份说法相反，看不出是谁取代谁：differ。part、differ 的 fix 照抄那一段里不一样的那半句（不超过 40 字），不要抄和原话一样的部分。结论后来被采纳、写进文件、落实了，说明它成立，不算过时；只是没再提到，或者把同样的话又说了一遍，都不算。谁先谁后看那一条、那一段自己写的日期。
 4. 标题（改动看改成什么）里有一半是原话和前后的文字没说、推出来的：half，fix 写去掉这一半以后的标题（或改动），有依据的照原样留着，不超过 60 字。只看标题，「说明」里的细节可能出自同一份资料的别处，不用管。
 5. 都不是：keep。
 
@@ -310,8 +310,10 @@ async def _ask(project: str, items: list[Item], model_call, record_call) -> dict
     return {row["i"]: row for row in results or [] if isinstance(row, dict) and isinstance(row.get("i"), int)}
 
 
-def _saying(passage: Passage, item: Item) -> str:
-    """这一段里说到这件事的那一句，问的时候给人看。"""
+def _saying(passage: Passage, item: Item, copied: str) -> str:
+    """这一段里不一样的那半句，问的时候给人看：模型照抄出来、那一段里真有的；对不上的取说到这件事的那一句。"""
+    if len(_flat(copied)) > 3 and _flat(copied) in _flat(passage.text):
+        return copied.strip(" |。；;")[:80]
     query = set().union(*item.said)
     sentences = [text for text in re.split(r"(?<=[。；;！!？?])|(?<=\|)|\n", passage.text) if len(text.strip()) > 3] or [passage.text]
     return max(sentences, key=lambda text: len(_pairs(text) & query) * (1.3 if _TURN.search(text) else 1)).strip(" |。；;")[:80]
@@ -370,11 +372,12 @@ def _settle(project: str, items: list[Item], answers: dict[int, dict], out: Chec
             out.withdrawn[row["id"]] = f"后来的说法不同：{why}（{cited.ref if isinstance(cited, Passage) else cited.line[:40]}）"
         elif verdict in _ASK:
             out.ask.add(row["id"])
+            fix = " ".join(str(answer.get("fix") or "").split())
             if verdict == "half":
-                if narrowed := _narrowed(item, " ".join(str(answer.get("fix") or "").split())[:60].rstrip("。；;，, ")):
+                if narrowed := _narrowed(item, fix[:60].rstrip("。；;，, ")):
                     changed[row["id"]] = narrowed
             elif isinstance(cited, Passage):
-                changed[row["id"]] = {**row["payload"], "later": {"ref": cited.ref, "date": cited.date, "quote": _saying(cited, item)}}
+                changed[row["id"]] = {**row["payload"], "later": {"ref": cited.ref, "date": cited.date, "quote": _saying(cited, item, fix)}}
         elif not new and _flat(answer.get("basis")) not in _flat(f"{row['payload']['evidence'].get('quote')}{item.around}"):
             out.ask.add(row["id"])                                              # 说有依据，抄出来的话却找不到
     stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")

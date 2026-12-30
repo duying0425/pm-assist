@@ -125,6 +125,14 @@ class HalfTests(RecheckCase):
         self.assertIn("改到下周一", briefing.unconfirmed(row)["later_material"])
         self.assertTrue(quiet.plain(briefing._new_text(row)[0]))
 
+    def test_the_part_that_differs_is_quoted(self):
+        """后来的一行里前半和原话一样，要告诉人的是不一样的后半；抄出来的话那一段里没有的，不用。"""
+        said = {"title": "技术要求删去振动指标", "evidence": {"quote": "振动指标全文删去"}}
+        item = recheck.Item({"payload": said}, recheck._said(said))
+        row = recheck.Passage(LATE, "2026-12-29", "| 振动指标全文删去 | 部分落实：总体方案里还留着 |")
+        self.assertEqual("部分落实：总体方案里还留着", recheck._saying(row, item, "部分落实：总体方案里还留着。"))
+        self.assertEqual("振动指标全文删去", recheck._saying(row, item, "总体方案已经改好"))
+
     def test_what_was_said_later_is_written_with_it(self):
         """点了记下来，后来的说法一起写进去；撤回时一起去掉。"""
         number = self.todo("温控样件送检", created="2026-12-20 08:00:00")
