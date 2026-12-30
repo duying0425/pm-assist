@@ -1192,8 +1192,9 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
 
     scope = await asyncio.to_thread(workspace.service_scope, project)
     left, enough = await asyncio.to_thread(usage_left, project, now), None
-    total, again = left["calls"], quiet.enabled(project)        # again：读完再对一遍（recheck.py），给它留一次
-    left["calls"] -= 1 if again and total > 1 else 0
+    total, again = left["calls"], quiet.enabled(project)        # again：读完再对一遍（recheck.py），给它留几次
+    if again:
+        left["calls"] = max(1, total - min(recheck.CALLS, math.ceil(len(run["refs"]) / recheck.PAGE))) if total else 0
     if run["look"]:
         left["calls"] = min(left["calls"], await asyncio.to_thread(look_calls, project, run["planned_chars"]))
         enough = min(left["chars"], left["calls"] * BIG_BATCH)
