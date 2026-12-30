@@ -38,7 +38,7 @@ CALLS = 4                           # 读资料时最多给它留几次
 RECORDS, PASSAGES, PER_FILE = 5, 6, 2       # 每条最多给看几条已有的、几段更晚的，同一份资料最多几段
 NEAR, SAME = 0.25, 0.15             # 字词对上几成才给看；说是重复的，依据的话在那一条里至少对上几成
 USUAL = 0.1                         # 一成以上的记录里都有的字词（产品名、项目名）对上了不算数
-WRITTEN = 0.5                       # 说是推出来的，在同一份资料的某一段里对上这么多，就是有依据
+WRITTEN = 0.25                      # 说是推出来的，在同一份资料的某一段里对上这么多，就是有依据
 LATER_FILES, LATER_CHARS = 80, 1_500_000    # 这次没一起读的、更晚的资料，最多打开几份、多少字
 WINDOW, AROUND = 220, 150           # 一段最多多少字；原话前后各看多少字
 MEETING_DAYS = 30
@@ -53,7 +53,7 @@ SYSTEM = """你替项目经理把关。助手刚从资料里读出下面几条�
 1. 原话和前后的文字说没说这件事。basis 照抄最能说明的几个字（不超过 20 字）。看不出来，或者说的是背景、举例、模板、别的事：none。
 2. A 里有没有同一件事：先找出和它最像的那一条，想清楚差在哪里。换了说法、换了角度、详略不同，但要办的是同一件事、说的是同一个结论，而且没有新的进展、日期或负责人：repeat。用户说过不要记的，换个角度再提，也是 repeat。对象、批次、日期不同的（A 样和 B 样，第一批和第二批）是两件事。
 3. B 和 A 里有没有后来的说法。要记的话现在已经不成立：stale，要做的事是做完了、取消了、改了时间，结论、说法是被推翻了、换了做法。里面有几点，只有一点不成立：part。两份说法相反，看不出是谁取代谁：differ。part、differ 的 fix 照抄那一段里不一样的那半句（不超过 40 字），不要抄和原话一样的部分。结论后来被采纳、写进文件、落实了，说明它成立，不算过时；只是没再提到，或者把同样的话又说了一遍，都不算。谁先谁后看那一条、那一段自己写的日期。
-4. 标题（改动看改成什么）里有一半是原话和前后的文字没说、推出来的：half，fix 写去掉这一半以后的标题（或改动），有依据的照原样留着，不超过 60 字。只看标题，「说明」里的细节可能出自同一份资料的别处，不用管。
+4. 标题（改动看改成什么）里有一半是原话和前后的文字没说、推出来的：half，fix 只写去掉这一半以后的标题（或改成什么），有依据的照原样留着，不超过 60 字。只看标题，「说明」里的细节可能出自同一份资料的别处，不用管。
 5. 都不是：keep。
 
 repeat、stale、part、differ 的 n 写说明这一点的那一条或那一段，那一条要真的说了这件事。why 写理由，不超过 30 字。
@@ -100,8 +100,9 @@ def _flat(text: object) -> str:
 
 
 def _pairs(text: object) -> set[str]:
-    text = _flat(text)
-    return {text[i:i + 2] for i in range(len(text) - 1)}
+    """挨着的两个字算一个；连着的英文、数字当一个字，产品名、型号对上了只算一次。"""
+    units = re.findall(r"[a-z0-9]+|[^\W_]", ledger.normalize(text))
+    return {a + b for a, b in zip(units, units[1:])} | {unit for unit in units if len(unit) > 1}
 
 
 class _Pool:
@@ -331,6 +332,11 @@ def _tells(answer: dict, item: Item, record: Record) -> bool:
     return len(said & _pairs(record.text)) >= max(SAME * len(said), 1)
 
 
+def _bare(fix: str) -> str:
+    """模型有时把题目里「给「……」记上进展：」这样的开头也抄上。"""
+    return re.sub(r"^(?:给「.*」记[^：:]{0,6}|待办|事项)[：:]\s*", "", fix).partition(" · 说明：")[0][:60].rstrip("。；;，, ")
+
+
 def _narrowed(item: Item, fix: str) -> dict | None:
     """只留有依据的那一半：标题（或进展）换成 fix，说明里说到去掉那一半的句子也去掉。去掉的话在同一份资料里写着，就不是推出来的，不动。"""
     payload = item.row["payload"]
@@ -340,9 +346,9 @@ def _narrowed(item: Item, fix: str) -> dict | None:
     source = "" if new else _source(payload)
     lost = _pairs(str(payload.get("title" if new else "value") or "").removesuffix(source)) - _pairs(fix)
 
-    def about(text: str) -> bool:
-        return len(lost & _pairs(text)) >= WRITTEN * len(lost)
-    if not lost or any(about(text) for piece in item.whole for text in _windows(piece.text)):
+    def about(text: str, share: float = 0.5) -> bool:
+        return len(lost & _pairs(text)) >= share * len(lost)
+    if not lost or any(about(text, WRITTEN) for piece in item.whole for text in _windows(piece.text)):
         return None
     if not new:
         return {**payload, "value": fix + source}
@@ -374,7 +380,7 @@ def _settle(project: str, items: list[Item], answers: dict[int, dict], out: Chec
             out.ask.add(row["id"])
             fix = " ".join(str(answer.get("fix") or "").split())
             if verdict == "half":
-                if narrowed := _narrowed(item, fix[:60].rstrip("。；;，, ")):
+                if narrowed := _narrowed(item, _bare(fix)):
                     changed[row["id"]] = narrowed
             elif isinstance(cited, Passage):
                 changed[row["id"]] = {**row["payload"], "later": {"ref": cited.ref, "date": cited.date, "quote": _saying(cited, item, fix)}}

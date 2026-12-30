@@ -271,7 +271,7 @@ class UpdateTests(RecheckCase):
         out, evidence = recheck.Checked(), {"ref": OLD, "date": "2026-12-24", "quote": "约在周五"}
         number = self.todo("温控样件送检", created="2026-12-20 08:00:00")
         ids, _ = candidates.queue("719", "file", [{"kind": "update_todo", "id": number, "field": "note", "value": "约在周五，客户也来", "evidence": evidence}], hold=True)
-        recheck._settle("719", [recheck.Item(db.get_candidate(ids[0]), [])], {1: {"verdict": "half", "fix": "约在周五"}}, out, self.now)
+        recheck._settle("719", [recheck.Item(db.get_candidate(ids[0]), [])], {1: {"verdict": "half", "fix": "给「温控样件送检」记上进展：约在周五。"}}, out, self.now)
         self.assertEqual({ids[0]}, out.ask)
         self.assertEqual("约在周五（《2026-12-24_计划》12-24）", db.get_candidate(ids[0])["payload"]["value"])
 
@@ -301,6 +301,10 @@ class ShownTests(RecheckCase):
 
     def test_a_date_years_away_says_which_year(self):
         self.assertEqual(["2028-12-31", "01-06", "12-20"], [briefing._due(day) for day in ("2028-12-31", "2027-01-06", "2026-12-20")])
+
+    def test_a_product_name_counts_once(self):
+        self.assertEqual({"novaos", "novaos的", "的告", "告警"}, recheck._pairs("NovaOS 的告警"))
+        self.assertEqual({"10", "10微", "微秒"}, recheck._pairs("10 微秒"))
 
     def test_long_text_is_cut_by_lines(self):
         parts = list(recheck._windows("第一行\n\n" + "长" * 500 + "\n最后一行"))
