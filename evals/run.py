@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 from datetime import date, datetime
 import json
 import math
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 from statistics import median
 import sys
 import tempfile
@@ -184,11 +186,20 @@ def seed_profile():
 
 
 def seed_quiet():
-    """打开无感支持：本人亲口说的直接记，答复用平常的说法。"""
+    """打开无感支持：本人亲口说的直接记，答复用平常的说法。另种入一家外部单位的两个人，还没登记项目角色。"""
     settings.update("quiet_support", "1", "eval-admin", project="719")
+    school = db.add_org_unit("company", "启明大学")
+    for name in ("周明", "钱宇"):
+        db.add_org_unit("person", name, parent_id=school)
 
 
 SEED_EXTRAS = {"profile": seed_profile, "quiet": seed_quiet}
+
+
+def copy_db(source: str, target: str):
+    """Copy the evaluation ledger, so a case that writes directly starts every run from the same state."""
+    with contextlib.closing(sqlite3.connect(source)) as src, contextlib.closing(sqlite3.connect(target)) as dst:
+        src.backup(dst)
 
 
 def fixture_paths() -> list[str]:
@@ -227,8 +238,8 @@ async def run_turn(chat: str, text: str, captured: list, who: dict | None = None
         "meta": json.loads(turn.get("args") or "{}"), "seconds": round(time.monotonic() - started, 1),
         "cards": [c["kind"] for c in captured if c["kind"] != "answer"],
         "writes": [after[key] - before[key] for key in ("todos", "facts")],
-        "pending": [c["payload"] for c in candidates.chat_batch(chat)
-                    if c["status"] == "pending" and c["batch"] != batch_before]}
+        **{key: [c["payload"] for c in candidates.chat_batch(chat) if c["status"] == status and c["batch"] != batch_before]
+           for key, status in (("pending", "pending"), ("recorded", "approved"))}}
 
 
 def efficiency(expect: dict, turn: dict) -> dict:
@@ -380,8 +391,13 @@ async def main_async(args):
         for need in sorted({need for case in cases for need in case.get("needs", [])}):
             SEED_EXTRAS[need]()
         model = main.ai_client._model()
+        seeded = str(Path(tmp) / "seeded.sqlite")
+        if any("quiet" in case.get("needs", []) for case in cases):
+            copy_db(db.DB_PATH, seeded)
         for case in cases:
             for run in range(1, args.repeat + 1):
+                if "quiet" in case.get("needs", []):  # 直接写入的题，上一遍记下的不能留给下一遍
+                    copy_db(seeded, db.DB_PATH)
                 result = await run_case(case, run, captured, date.fromisoformat(spec["today"]))
                 results.append(result)
                 save()

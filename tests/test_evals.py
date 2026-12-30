@@ -55,6 +55,24 @@ class MeetingEvalTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("影响力", member)
             self.assertEqual("member", db.get_user(run.SPEAKERS["member"]["open_id"])["role"])
 
+    def test_direct_write_cases_start_from_the_seeded_ledger(self):
+        """直接写入的题跑多遍时，上一遍记下的不留给下一遍，不然后面几遍会答「已经记着了」。"""
+        with patch.object(db, "DB_PATH"), patch.multiple(
+            workspace, NAS_FILESYSTEM=workspace.NAS_FILESYSTEM, CATALOG=workspace.CATALOG,
+            mount_state=workspace.mount_state,
+        ):
+            run.seed(self.tmp)
+            run.SEED_EXTRAS["quiet"]()
+            self.assertTrue(run.settings.get("quiet_support", project="719"))
+            seeded = str(self.tmp / "seeded.sqlite")
+            run.copy_db(db.DB_PATH, seeded)
+            before = db.ledger_counts()
+            db.add_todo("上一遍记下的", project="719")
+            self.assertNotEqual(before, db.ledger_counts())
+            run.copy_db(seeded, db.DB_PATH)
+            self.assertEqual(before, db.ledger_counts())
+            self.assertIn("钱宇", {row["name"] for row in db.list_org_units("person")})
+
     def test_check_counts_results_and_detects_transcript_requests(self):
         calls = [
             {"tool": "find_meetings", "args": '{"in_transcript": true}', "chars": 70, "status": "ok"},
