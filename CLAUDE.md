@@ -123,7 +123,7 @@ pm-assist/
 ├── people.py         # 人员与组织查询、姓名规范化与索引（normalize_name、NameIndex），组织结构改动（/admin org 命令和后台「组织」页共用）
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
-├── claims.py        # 答复里说「记下了」「发了卡片」的认法（v1.41.1）：这一轮什么都没做却这么说的，`agent.run_loop` 退回去让它补交或改口一次，仍不改的 `chat.run` 在答复前写明什么都没改，并记进轨迹
+├── claims.py        # 答复里说「记下了」「发了卡片」的认法（v1.41.1）：这一轮什么都没做却这么说的，`agent.run_loop` 退回去让它补交或改口一次，仍不改的 `chat.run` 在答复前写明什么都没改，并记进轨迹；认法对着真实模型的说法写，样本在 `tests/test_quiet_talk.py`，漏认的先补样本
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
 ├── ops.py           # 操作层框架：@op 声明、Principal（调用人与入口）、查询范围、写入项目判断、op_log 审计（docs/架构/操作层.md）
 ├── ops_ledger.py    # 台账操作：todo.query/show/add/update、fact.query/show/add/update/delete，命令、对话、Web、卡片共用
@@ -475,7 +475,7 @@ v1.8.2 前台预算默认值为 `agent_max_rounds=30`、`agent_calls_per_round=8
 
 **已有项目接入（冷启动 P5e）**：`adoption.assess` 只查库，把项目分成 A、B、C、D、E 五类（`adoption._ORDER` 依次匹配，阈值都是设置项）。项目级设置 `onboarding_existing_mode`：off（默认）什么都不做，shadow 只在后台「接入评估」显示，on 才由 `adoption.deliver` 随早报发接入卡；台账多的 B、C 类默认也读几份资料查漏，接入时资料读不了的接好后自动接着做（`results.blocked`）；改回 off 或 shadow 时 `onboarding.register_hold` 让这个项目的发卡、提问和起草都停住。现有台账只经体检卡上人逐条选的改动，写入走 `candidates.decide`，可用 `candidates.undo`（`ledger.Target.undo`）撤回。说明见 `docs/项目自动化/冷启动.md`「P5e 已完成的内容」。
 
-**无感支持的项目里怎么记**（v1.34.0）：本人在私聊主对话里亲口说的（`Ctx.from_user`），待办、事项、档案、已有人员的角色都直接写入，走 `candidates.submit_turn(direct=True)`，和点「入库」一样留记录、能撤回。这一轮调过 `material=True` 的工具（读文件、搜正文、查会议、读会议、子任务）之后提的，不算亲口说的，先发卡问（`Ctx.material`）；新的返回别人写的内容的工具要带上这个标记。人员和组织、定时任务照旧要点。对还没确认的事表态用 `answer_unconfirmed`（N 编号，只在本人说话的这一轮给，读过资料的这一轮不收），会议归属用 `file_meeting`。查最近改了什么用 `recent_changes`、撤回用 `undo_changes`（v1.35.0，同样只在本人说话的这一轮给，读过资料的这一轮不收）。相近的新增会退回给模型，确实是另一件的带 `is_new: true` 再提。卡片画法是 `briefing.changes_card`（`candidates.view` 按项目自动选），别处写好的提示用 `quiet.soften` 换成平常说法。
+**无感支持的项目里怎么记**（v1.34.0）：本人在私聊主对话里亲口说的（`Ctx.from_user`），待办、事项、档案、已有人员的角色都直接写入，走 `candidates.submit_turn(direct=True)`，和点「入库」一样留记录、能撤回。某一条能不能不点卡片就写入只在 `candidates.written_at_once` 判断（v1.41.1），工具告诉模型的话和实际写入都看它；同一句里有的写入、有的等点时，答复前写明只记下了一部分。这一轮调过 `material=True` 的工具（读文件、搜正文、查会议、读会议、子任务）之后提的，不算亲口说的，先发卡问（`Ctx.material`）；新的返回别人写的内容的工具要带上这个标记。人员和组织、定时任务照旧要点。对还没确认的事表态用 `answer_unconfirmed`（N 编号，只在本人说话的这一轮给，读过资料的这一轮不收），会议归属用 `file_meeting`。查最近改了什么用 `recent_changes`、撤回用 `undo_changes`（v1.35.0，同样只在本人说话的这一轮给，读过资料的这一轮不收）。相近的新增会退回给模型，确实是另一件的带 `is_new: true` 再提。卡片画法是 `briefing.changes_card`（`candidates.view` 按项目自动选），别处写好的提示用 `quiet.soften` 换成平常说法。
 
 **AI 建议格式**：模型调用 `propose_ledger_changes`（定时任务用 `schedule_task`，澄清用 `ask_user`），工具在服务端校验 ID 和字段，答复后弹出统一建议确认卡片 / 澄清卡片。旧的 `===SUGGESTIONS===`、`===CLARIFY===` 文本块仍兼容解析。
 

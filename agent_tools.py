@@ -773,6 +773,10 @@ def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[
     return [(index, clean) for index, clean in accepted if index not in dropped], similar
 
 
+def _item_name(clean: dict) -> str:
+    return str(clean.get("title") or clean.get("entity_title") or clean.get("name") or "这一条")[:40]
+
+
 @tool("propose_ledger_changes",
       "提交要记进台账的新增和改动，一次最多 10 项。只有调用了它才会记下来或发卡片，答复里说一声不算；多数要用户在卡片上点了才写入，"
       "直接写入的返回里的 note 会说明。新增前服务端会和已有条目比对：重复的退回并说明是哪条。"
@@ -843,12 +847,17 @@ def propose_ledger_changes(args, ctx):
         ctx.proposal_project = project
     _trace(ctx, f"propose_ledger_changes → 待确认 {len(accepted[:room])} 项，退回 {len(rejected)} 项")
     result = {"accepted": len(accepted[:room]), "rejected": rejected}
-    direct = [ledger.target_of(clean["kind"]) in allowed for clean in accepted[:room]]
+    speaker = _current_user(ctx)
+    direct = [bool(allowed) and candidates.written_at_once(speaker, project, ledger.target_of(clean["kind"]), clean)
+              for clean in accepted[:room]]
     if direct and quiet.enabled(project):
-        asked = ("卡片会在你的答复之后发出，用户点了才会记。答复里说要记的话点一下卡片，不要说已经记了。")
-        result["note"] = ("你的答复发出时这些就写进去了。用一句话说明记下了什么、改了什么，并说点错可以在卡片上撤回。" if all(direct) else
+        asked = "卡片会在你的答复之后发出，用户点了才会记。答复里说要记的话点一下卡片，不要说已经记了。"
+        named = lambda now: "、".join(f"「{_item_name(clean)}」" for clean, at_once in zip(accepted, direct) if at_once is now)
+        result["note"] = ("你的答复发出时这些就写进去了。用一句话说明记下了什么、改了什么，并说记错了可以在卡片上撤回，"
+                          "要改直接说一声（卡片上不能改内容）。" if all(direct) else
                           asked if not any(direct) else
-                          f"有 {sum(direct)} 项会直接写入，可以撤回；其余的要用户点一下，" + asked)
+                          f"你的答复发出时直接写进去的：{named(True)}，可以撤回。要用户点一下卡片才会记的：{named(False)}。"
+                          "答复里分开说：前面的说记下了，后面的说要记的话点一下卡片，不要说都记了。")
     elif direct and all(direct):
         result["note"] = "你的答复发出时这些就直接入库了，答复里说「已加入待办」，并提示可以在卡片上撤回。"
     elif direct:

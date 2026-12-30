@@ -104,12 +104,15 @@ def strip_suggestions(text: str) -> str:
 
 
 def sanitize_execution_claims(text: str, will_send_card: bool = False, *, plain: bool = False,
-                              nothing: bool = False) -> str:
+                              nothing: bool = False, some_written: bool = False) -> str:
     """模型说「已记录」但其实没写库时，在答复前面说清楚台账没改。plain：用平常的说法（无感支持的项目）。
-    nothing：这一轮什么都没做、也没有卡片要发，说「发了卡片」的也要说清楚。"""
+    nothing：这一轮什么都没做、也没有卡片要发，说「发了卡片」的也要说清楚。
+    some_written：有的已经直接写入，有的还等人点卡片。"""
     if not (claims.written(text, plain=plain) or nothing and claims.carded(text)):
         return text
     if plain:
+        if will_send_card and some_written:
+            return "**提示：** 只记下了一部分，其余的点一下卡片才会记下来。\n\n" + text
         return ("**提示：** 下面说到的还没有记，点一下卡片才会记下来。\n\n" if will_send_card else
                 "**提示：** 这次什么都没有改，也没有发新的卡片。"
                 + ("下面说记下了、改好了或发了卡片的，都没有做成。" if claims.this_turn(text) else "")
@@ -223,7 +226,7 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
     plain = chat_type == "p2p" and quiet.enabled(project)
     wrote = submitted.stored or settled or plain and result and (result.answered or result.memory_notes)
     reply_text = clean if wrote and not submitted.pending else sanitize_execution_claims(
-        clean, will_send_card=bool(submitted.pending), plain=plain,
+        clean, will_send_card=bool(submitted.pending), plain=plain, some_written=bool(wrote),
         nothing=nothing or bool(suggestions and staff and not submitted.ids and not (settled or clarify)))
     turn = Turn(reply=reply_text, private=bool(result and result.used_files), ok=bool(result))
 

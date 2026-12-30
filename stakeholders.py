@@ -252,6 +252,13 @@ def validate_change(op: str, raw: dict, project: str) -> dict:
                "side": fields["side"], "duty": fields["duty"], "influence": fields["influence"],
                "section": "profile"}
     if "unknown" in who:
+        import people
+
+        unit = next((node for node in people.Org().nodes.values() if node["type"] != "person"
+                     and ledger.normalize(node["name"]) == ledger.normalize(who["unknown"])), None)
+        if unit:
+            raise ValueError(f"「{unit['name']}」是组织结构里的{people.ORG_TYPES.get(unit['type'], '单位')}，不是人，不能登记角色。"
+                             "它在项目里负责什么，记成项目知识（new_fact，type=knowledge）；它的人各提一条 link_person，写明 side。")
         new = raw.get("new_person") if isinstance(raw.get("new_person"), dict) else None
         if not new:
             raise ValueError(f"组织结构和注册用户里都没有「{who['unknown']}」。确认是新人员时带 new_person"

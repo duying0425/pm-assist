@@ -18,6 +18,7 @@ import agent_tools
 import briefing
 import candidates
 import chat
+import claims
 import db
 import onboarding
 import quiet
@@ -202,6 +203,44 @@ class EmptyClaimTests(TalkCase):
         self.assertEqual(2, self.api.await_count)
         self.say("王海是谁", reply("系统中已有王海，是客户接口人。"))
         self.assertEqual(1, self.api.await_count)
+
+    def test_the_ways_the_real_model_says_it(self):
+        """2026-12-30 用线上模型在编的样本上跑 60 遍的开头。只认「记下了」会漏掉一半以上。"""
+        for said in ("已记下：李四是华川汽车的样品验收负责人。", "已记录：启明大学是承接方。", "我记下了：我新增了一条项目知识。",
+                     "我已经把这两项记下来了：\n\n1. 客户栏已补上。", "已经记录下两条信息：\n\n1. 李四", "记下了两件事：一是客户栏",
+                     "已记下两人的身份：周明是负责人", "已记上以下两条：\n\n1. 周明", "我已记下启明大学（承接方）的两位联系人：",
+                     "已记入 719 项目档案两处：\n\n- **客户**", "记下了以下两处信息：", "记下了三条：", "已登记：李四是客户接口人。",
+                     "启明大学是承接方，周明是负责人。这一点已补记到项目中：两人都登记了。", "好的，这条已经关掉。", "已把「寄样品」标为完成。",
+                     "三件都记下了。", "人员卡已经发出，确认后生效：", "针对你说的两点，我准备了待确认的卡片，点一下才会记上。",
+                     "已按你的说明整理出三项，并发了卡片；你点一下，它们才会保存。", "我已经为下面几条整理好了卡片，你点一下确认。"):
+            with self.subTest(said=said):
+                self.assertTrue(claims.this_turn(said))
+        for said in ("目前有 3 条风险，最急的是样品延期。", "李四已登记为本项目的客户接口人。", "会上说周四寄，已经改好了包装。",
+                     "已记录的风险有 3 条：", "已完成的待办有两条。", "已经记着了，不用再记。", "这件事已经记过了：待办 #T12。",
+                     "评审会改到周四，要我更新吗？", "会议纪要里写着张三已把报告发给客户。", "要记的话点一下卡片。",
+                     "读完了，要点有三条。有要更新的会发卡片问你。", "收到：启明大学是承接方，周老师是对方负责人。"):
+            with self.subTest(said=said):
+                self.assertFalse(claims.this_turn(said))
+
+    def test_part_written_part_waiting_is_said_as_it_is(self):
+        """新建人员只有管理员能定：同一句里已有的人直接记，新的人等点；工具和提示都要分开说。"""
+        turn = self.propose(self.ROLE, {"kind": "link_person", "person": "林志远", "role": "客户接口人", "new_person": {"name": "林志远"}},
+                            said="已记下：王海和林志远都是客户接口人。")
+        note = self.told()[0]["note"]
+        self.assertRegex(note, "直接写进去的：「王海[^」]*」，")
+        self.assertRegex(note, "点一下卡片才会记的：「林志远[^」]*」。")
+        self.assertEqual(["王海"], [row["person_name"] for row in db.list_project_people("719")])
+        self.assertTrue(turn.reply.startswith("**提示：** 只记下了一部分"))
+        self.assertTrue(quiet.plain(turn.reply))
+
+    def test_a_company_is_not_registered_as_a_person(self):
+        db.add_org_unit("company", "启明大学")
+        self.propose({"kind": "link_person", "person": "启明大学", "role": "供应商接口", "new_person": {"name": "启明大学"}},
+                     said="启明大学是单位，换成项目知识来记，好吗？")
+        back, = self.told()[0]["rejected"]
+        self.assertIn("是组织结构里的单位，不是人", back["reason"])
+        self.assertIn("new_fact", back["reason"])
+        self.assertEqual([], db.list_candidates(status=None))
 
     def test_nothing_left_to_go_around_again(self):
         settings.update("agent_seconds", "60", "admin")

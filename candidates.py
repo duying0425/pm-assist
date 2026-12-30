@@ -80,6 +80,12 @@ def direct_changes(project: str) -> frozenset:
     return _DIRECT_CHANGES.get(DIRECT.get(project=project), frozenset())
 
 
+def written_at_once(user: dict | None, project: str, target: tuple[str, str], payload: dict) -> bool:
+    """本人亲口说的这一条能不能不点卡片就写入：项目允许这类改动，本人也有权确认它（新建人员的只有管理员能定）。"""
+    return (target in direct_changes(project) and access.is_active_staff(user)
+            and access.can_review(user, project, target[0], payload))
+
+
 _collectors: dict[str, Callable[[str], list[dict]]] = {}
 
 
@@ -219,13 +225,11 @@ def submit_turn(chat_id: str, project: str, requested_by: str, proposals: list[d
                 ids.append(chosen)
     if not ids:
         return Submitted(None)
-    allowed = direct_changes(project) if direct else frozenset()
-    if allowed:
+    if direct:
         user = db.get_user(requested_by)
         for candidate in db.get_candidates(ids):
-            if (candidate["status"] == "pending" and (candidate["target_type"], candidate["op"]) in allowed
-                    and access.is_active_staff(user)
-                    and access.can_review(user, candidate["project"], candidate["target_type"], candidate["payload"])):
+            if candidate["status"] == "pending" and written_at_once(
+                    user, candidate["project"], (candidate["target_type"], candidate["op"]), candidate["payload"]):
                 review(candidate["id"], requested_by, approve=True)
     rows = db.get_candidates(ids)
     return Submitted(view(rows), stored=sum(c["status"] == "approved" for c in rows),

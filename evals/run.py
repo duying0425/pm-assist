@@ -392,11 +392,11 @@ async def main_async(args):
             SEED_EXTRAS[need]()
         model = main.ai_client._model()
         seeded = str(Path(tmp) / "seeded.sqlite")
-        if any("quiet" in case.get("needs", []) for case in cases):
+        if any(case.get("tag") == "record" for case in cases):
             copy_db(db.DB_PATH, seeded)
         for case in cases:
             for run in range(1, args.repeat + 1):
-                if "quiet" in case.get("needs", []):  # 直接写入的题，上一遍记下的不能留给下一遍
+                if case.get("tag") == "record":  # 要记东西的题：上一遍记下的、提过的不能留给下一遍
                     copy_db(seeded, db.DB_PATH)
                 result = await run_case(case, run, captured, date.fromisoformat(spec["today"]))
                 results.append(result)
