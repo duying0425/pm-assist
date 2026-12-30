@@ -1,4 +1,5 @@
 """待办、风险、里程碑列表卡：条数多时分页，每张都在飞书的上限以内；翻页按点按钮的人现在的权限重新查。"""
+import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -6,6 +7,7 @@ from support import db, main, setup_world
 
 import actions
 import bootstrap_cards
+import commands
 import feishu
 import ledger_cards
 import ops
@@ -132,6 +134,25 @@ class ListCardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(main.log, "ERROR"):
             await main._handle_bot_menu({"operator": {"operator_id": {"open_id": "pm"}}, "event_key": "view_todos"})
         self.assertEqual(main._MENU_FAILED, self.sent.await_args.args[1])
+
+    async def command(self, answers):
+        posted, answers = [], iter(answers)
+
+        async def post(receive_id, id_type, msg_type, body, *app, check):
+            posted.append((msg_type, body))
+            return next(answers)
+
+        with patch.object(main.feishu, "_post", post):
+            await main._dispatch_command(commands.parse("/todo list"), "oc_1", "p2p", dict(db.get_user("pm")))
+        return posted
+
+    async def test_a_command_whose_card_is_rejected_says_so(self):
+        self.todos(1)
+        posted = await self.command(["", "om_2"])
+        self.assertEqual("interactive", posted[0][0])
+        self.assertEqual(("text", main._COMMAND_FAILED), (posted[1][0], json.loads(posted[1][1])["text"]))
+        self.assertEqual(2, len(await self.command(["", ""])))      # 提示也发不出去时不再重试
+        self.assertEqual(1, len(await self.command(["om_1"])))
 
     async def test_a_menu_the_program_does_not_know_says_so(self):
         for who in ("admin", "pm"):

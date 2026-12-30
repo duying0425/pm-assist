@@ -294,7 +294,7 @@ async def _post(receive_id: str, id_type: str, msg_type: str, body: str, app_id:
 
 
 async def send_reply(chat_id: str, content: str | dict, app_id: str, app_secret: str):
-    """统一回复到会话（chat_id）。失败只记日志，不打断对话流程。"""
+    """统一回复到会话（chat_id），返回 message_id。飞书拒收时只记日志、返回空串，不打断对话流程。"""
     return await _post(chat_id, "chat_id", *_message(content), app_id, app_secret, check=False)
 
 
