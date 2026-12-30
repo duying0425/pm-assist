@@ -355,13 +355,17 @@ class SilenceTests(BriefingCase):
             asyncio.run(main._morning_review_and_report())
         self.assertEqual((1, 2), (len(self.cards()), len(self.cards("other-pm"))))
 
-    def test_service_notices_stay_in_the_web_list(self):
+    def test_service_notices_go_to_admins_only(self):
+        """管理员在飞书收到，自己用无感支持也一样；其他人不管用不用，只在网页通知里看到。"""
+        db.add_user_project("admin", "719")
+        self.assertTrue(quiet.person("admin"))
+        db.upsert_user("old-admin", name="离职的", role="super_admin", status="inactive")
         with patch.object(main.feishu, "get_tenant_token", AsyncMock()):
             asyncio.run(main._notify_service_status("PM Assist 服务已上线。"))
-        self.assertEqual([], self.cards())
-        self.assertTrue(self.cards("other-pm"))
-        self.assertEqual([("service", "web", "sent")],
-                         [(row["kind"], row["channel"], row["status"]) for row in db.list_outbox("pm")])
+        self.assertEqual([("admin", "PM Assist 服务已上线。")], [call.args for call in self.sent.await_args_list])
+        self.assertEqual({"admin": ["feishu"], "pm": ["web"], "other-pm": ["web"], "member": ["web"], "old-admin": []},
+                         {who: [row["channel"] for row in db.list_outbox(who)]
+                          for who in ("admin", "pm", "other-pm", "member", "old-admin")})
 
     def test_setup_questions_and_digests_go_through_the_one_message(self):
         settings.update("onboarding_mode", "on", "admin", project="719")

@@ -275,18 +275,17 @@ async def _run_due_schedules():
 
 
 async def _notify_service_status(message: str) -> None:
-    """服务上线、下线通知：经发件箱发给所有在用账号（并发，失败的由发件箱重试）。
-    用无感支持的人不推送，只留在网页通知里。"""
+    """服务上线、下线通知：飞书只推给在用的管理员（失败的由发件箱重试），用不用无感支持都推；
+    其他在用账号只记在网页通知里（2026-12-30 定）。"""
     try:
-        users = await asyncio.to_thread(db.list_users, status="active")
-        recipients = [user["open_id"] for user in users if user["open_id"]]
-        if not recipients:
-            return
-        # 在并发发送前预取 token，避免缓存过期时重复申请。
-        await feishu.get_tenant_token(FEISHU_APP_ID, FEISHU_APP_SECRET)
-        silent = {open_id for open_id in recipients if await asyncio.to_thread(quiet.person, open_id)}
-        ids = await notify.push_many([o for o in recipients if o not in silent], message, kind="service")
-        ids += await notify.push_many(silent, message, kind="service", channel="web")
+        users = [user for user in await asyncio.to_thread(db.list_users, status="active") if user["open_id"]]
+        admins = [user["open_id"] for user in users if access.is_active_admin(user)]
+        others = [user["open_id"] for user in users if not access.is_active_admin(user)]
+        if admins:
+            # 在并发发送前预取 token，避免缓存过期时重复申请。
+            await feishu.get_tenant_token(FEISHU_APP_ID, FEISHU_APP_SECRET)
+        ids = await notify.push_many(admins, message, kind="service")
+        ids += await notify.push_many(others, message, kind="service", channel="web")
         log.info("Service status notice %s queued for %d users", message, len(ids))
     except Exception:
         log.exception("Could not send service status notice: %s", message)
