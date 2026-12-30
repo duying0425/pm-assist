@@ -590,6 +590,7 @@ async def handle_message(event: dict):
 
 
 _MENU_FAILED = "刚才点的菜单没能给出结果，请稍后再试；一直不行请告诉管理员。"
+_COMMAND_FAILED = "刚才的命令有结果，但消息没发出来，请稍后再试；一直不行请告诉管理员。"
 
 
 async def _handle_bot_menu(event: dict):
@@ -1097,7 +1098,10 @@ async def _dispatch_command(parsed: commands.Parsed, chat_id: str, chat_type: st
         else:
             reply = await cmd.handler(inv)
     if reply is not None:
-        await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        sent = await feishu.send_reply(chat_id, reply, FEISHU_APP_ID, FEISHU_APP_SECRET)
+        if sent == "":      # 飞书拒收（卡片太大等）时没有消息编号：说一声，不要没有反应
+            await feishu.send_reply(chat_id, _COMMAND_FAILED, FEISHU_APP_ID, FEISHU_APP_SECRET)
+
 
 _THINKING_HEARTBEAT_SECONDS = 20
 
