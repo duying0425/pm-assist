@@ -74,8 +74,8 @@ class WithdrawTests(RecheckCase):
         _, shown = self.reads([new("温控样件下周送检", LATE, "温控样件要送检"), new("支架开模时间和模具厂定下来", LATE, "支架开模的事也要定"),
                               new("电源线束图纸", LATE, "电源线束另外找人画")], ("repeat", "A1"), ("repeat", "A1"), paths=[LATE])
         self.assertIn("A1 （在用）请郑老师安排温控样件送到实验室检测", shown)
-        self.assertIn("A1 （已忽略）显示屏支架开模", shown)
-        self.assertNotIn("电源线束", shown)                                       # 没有像的，不用对
+        self.assertIn("A1 （已忽略）显示屏支架开模 · 说明：支架要开模", shown)
+        self.assertNotIn("待办：电源线束", shown)                                 # 没有像的，不用对
         self.assertEqual(["expired", "expired", "pending"], [self.state(title)[0] for title in ("温控样件下周送检", "支架开模时间和模具厂定下来", "电源线束图纸")])
         self.assertTrue(db.get_todo(live)["last_verified_at"])
 
@@ -98,6 +98,40 @@ class WithdrawTests(RecheckCase):
         self.assertIn("原话里看不出这件事", self.state("温控样件外协加工")[1])
 
 
+    def test_refused_before_is_found_by_what_it_said(self):
+        """忽略过的事换了标题再提：标题对不上，当时的说明和原话对得上。"""
+        refused, _ = candidates.queue("719", "file", [{"kind": "new_fact", "type": "risk", "title": "台架还没有定下来", "body": "实机与台架要分开写结论",
+                                                       "evidence": {"ref": OLD, "date": "2026-12-24", "quote": "实机、台架的结论分开写"}}])
+        candidates.review(refused[0], "pm", approve=False)
+        self.file(LATE, "# 周报\n报告里实机与台架分开写")
+        _, shown = self.reads([new("区分两类测试的结论", LATE, "报告里实机与台架分开写")], ("repeat", "A1"), paths=[LATE])
+        self.assertIn("A1 （已忽略）台架还没有定下来 · 说明：实机与台架要分开写结论；实机、台架的结论分开写", shown)
+        self.assertEqual("expired", self.state("区分两类测试的结论")[0])
+
+
+class HalfTests(RecheckCase):
+    """留下来，但不照原样记的。"""
+
+    def setUp(self):
+        super().setUp()
+        self.file(OLD, "# 计划\n温控样件周五送检")
+        self.file(LATE, "# 周报\n温控样件送检改到下周一。其他照旧")
+
+    def test_what_a_later_file_says_is_told_when_asking(self):
+        (card,), _ = self.reads([new("温控样件送检", OLD, "温控样件周五送检")], ("differ", "B1"))
+        self.assertEqual("pending", self.state("温控样件送检")[0])
+        self.assertIn("不过《2026-12-29_周报》（12-29）里说「温控样件送检改到下周一」。要记成待办吗？", self.words(card))
+        row = next(row for row in db.list_candidates(projects=["719"]) if row["payload"].get("title") == "温控样件送检")
+        self.assertIn("改到下周一", briefing.unconfirmed(row)["later_material"])
+        self.assertTrue(quiet.plain(briefing._new_text(row)[0]))
+
+    def test_only_what_the_quote_says_is_kept(self):
+        self.start(OLD, LATE)
+        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检")]},
+                           {"results": [{"i": 1, "basis": "周五送检", "verdict": "half", "fix": "温控样件周五送检", "why": "没说客户"}]}])
+        self.assertEqual(("pending", ""), self.state("温控样件周五送检"))
+
+
 class KeepTests(RecheckCase):
     def setUp(self):
         super().setUp()
@@ -106,7 +140,7 @@ class KeepTests(RecheckCase):
         self.changes = [new("温控样件送检", OLD, "周五给郑老师送检温控样件")]
 
     def test_what_cannot_be_pointed_at_is_kept(self):
-        for verdict, cited in (("keep", ""), ("stale", ""), ("stale", "B9"), ("stale", "甲"), ("repeat", "B1"), ("part", "B1"), ("不知道", "B1")):
+        for verdict, cited in (("keep", ""), ("stale", ""), ("stale", "B9"), ("stale", "甲"), ("repeat", "B1"), ("不知道", "B1")):
             with self.subTest(verdict=verdict, cited=cited):
                 out, row = recheck.Checked(), {"id": 7, "payload": {"kind": "new_todo"}}
                 item = recheck.Item(row, [], [], [recheck.Passage(LATE, "2026-12-29", "费用由郑老师出")])
@@ -169,21 +203,53 @@ class UpdateTests(RecheckCase):
     def test_out_of_date_is_dropped(self):
         self.assertEqual(("", ["expired"]), self.progress(("stale", "B1")))
 
-    def test_half_out_of_date_is_asked(self):
-        self.assertEqual(("", ["pending"]), self.progress(("part", "B1")))
+    def test_half_out_of_date_or_contradicted_is_asked(self):
+        for verdict in ("part", "differ", "none"):
+            with self.subTest(verdict):
+                self.assertEqual("", self.progress((verdict, "B1"))[0])
+        self.assertEqual({"pending"}, {row["status"] for row in db.list_candidates(projects=["719"], status=None)})
+
+    def test_half_said_is_cut_down_and_asked(self):
+        out, evidence = recheck.Checked(), {"ref": OLD, "date": "2026-12-24", "quote": "约在周五"}
+        number = self.todo("温控样件送检", created="2026-12-20 08:00:00")
+        ids, _ = candidates.queue("719", "file", [{"kind": "update_todo", "id": number, "field": "note", "value": "约在周五，客户也来", "evidence": evidence}], hold=True)
+        recheck._settle("719", [recheck.Item(db.get_candidate(ids[0]), [])], {1: {"verdict": "half", "fix": "约在周五"}}, out, self.now)
+        self.assertEqual({ids[0]}, out.ask)
+        self.assertEqual("约在周五（《2026-12-24_计划》12-24）", db.get_candidate(ids[0])["payload"]["value"])
+
+    def test_words_it_cannot_show_are_asked(self):
+        out = recheck.Checked()
+        item = recheck.Item({"id": 7, "payload": {"kind": "update_todo", "field": "note", "evidence": {"quote": "约在周五"}}}, [], around="送检约在周五")
+        for basis, asked in (("约在周五", set()), ("", set()), ("客户已同意", {7})):
+            with self.subTest(basis):
+                recheck._settle("719", [item], {1: {"verdict": "keep", "basis": basis}}, out, self.now)
+                self.assertEqual(asked, out.ask)
 
 
 class ShownTests(RecheckCase):
     def test_long_text_is_cut_by_lines(self):
         parts = list(recheck._windows("第一行\n\n" + "长" * 500 + "\n最后一行"))
         self.assertTrue(all(len(part) <= recheck.WINDOW for part in parts), parts)
-        self.assertEqual("第一行" + "长" * 500 + "最后一行", "".join(parts).replace(" ", ""))
+        self.assertEqual("第一行" + "长" * 500 + "最后一行", "".join(parts).replace("\n", ""))
 
     def test_words_found_everywhere_do_not_make_two_things_alike(self):
         pool = recheck._Pool(recheck._pairs("温控样件送检"))
         for text in ("样件图纸", "样件报价", "样件支架", "样件温控板", "温控样件送检排期"):
             pool.add(text, text)
-        self.assertEqual(["温控样件送检排期", "样件温控板"], pool.best([recheck._pairs("温控样件送检")], 5, lambda item: True))
+        found = pool.ranked([recheck._pairs("温控样件送检")], lambda item: True)
+        self.assertEqual(["温控样件送检排期", "样件温控板"], [text for _, text, _ in found])
+
+    def test_passages_that_only_repeat_the_words_do_not_crowd_out_what_changed(self):
+        """同一句话又存了几份的不占地方，说到改了的排前面，一份资料最多两段。"""
+        quote, pool = "温控样件约在周五送检", recheck._Pool(recheck._pairs("温控样件送检约在周五"))
+        for ref, text in (("成稿1.md", f"前言。{quote}，后文"), ("成稿2.md", "温控样件送检的说明"), ("成稿3.md", "温控样件送检的说明"),
+                          ("说明.md", "温控样件送检改为下周一"), ("长.md", "温控样件送检一"), ("长.md", "约在周五的温控样件"), ("长.md", "周五温控样件送")):
+            pool.add(recheck.Passage(ref, "2026-12-29", text), text)
+        chosen = recheck._pick(pool.ranked([recheck._pairs("温控样件送检")], lambda item: True), quote)
+        self.assertEqual("说明.md", chosen[0].ref)
+        self.assertNotIn("成稿1.md", [passage.ref for passage in chosen])
+        self.assertEqual(1, sum(passage.ref.startswith("成稿") for passage in chosen))
+        self.assertLessEqual(sum(passage.ref == "长.md" for passage in chosen), 2)
 
 
 if __name__ == "__main__":

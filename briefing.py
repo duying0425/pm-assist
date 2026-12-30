@@ -259,6 +259,8 @@ def _new_text(row: dict) -> tuple[str, str, str]:
     title = f"**{_clean(item.get('title') or item.get('entity_title'))}**"
     quote = _clean((item.get("evidence") or {}).get("quote"), 60)
     basis = f"{source}{f'：「{quote}」' if quote else ''}" if source else ""
+    later = item.get("later") or {}                 # 后来的资料里不一样的说法（recheck.py）
+    but = f"。不过{_place(later['ref'], later['date'])}里说「{_clean(later['quote'], 80)}」" if later else ""
     conflict = item.get("conflict") or {}
     if candidates.closing(item):
         if said := _noticed(item.get("evidence") or {}):
@@ -269,18 +271,18 @@ def _new_text(row: dict) -> tuple[str, str, str]:
                 f"原来记的是「{_clean(item.get('entity_title') or re.sub(r'#T?[0-9]+', '', conflict['old']), 60)}」")
         return f"{title}\n{held}，{basis or '新资料里的说法不一样'}。和原来说的不一样，以新的为准吗？", "以新的为准", "保持原样"
     if item.get("field") == "note":         # 正文里已经带了出处（candidates.queue）
-        return f"{title}\n{'对方在催' if item.get('chasing') else '新进展'}：{_clean(item.get('value'), 200)}。要记上吗？", "记上", "不用"
+        return f"{title}\n{'对方在催' if item.get('chasing') else '新进展'}：{_clean(item.get('value'), 200)}{but}。要记上吗？", "记上", "不用"
     if row["op"] == "supersede":
         old = _clean(item.get("entity_title"), 40)
         return f"{title}\n{f'{basis}。' if basis else ''}用它代替原来的「{old}」吗？", "换成新的", "保持原样"
     if item.get("field"):
-        return f"{title}\n{_clean(wording.change_text(item))}{f'，{basis}' if basis else ''}。要改吗？", "改过去", "不改"
+        return f"{title}\n{_clean(wording.change_text(item))}{f'，{basis}' if basis else ''}{but}。要改吗？", "改过去", "不改"
     kind = _noun(row)
     more = item.get("again") or []
     said = f"{source}里提到" + (f"，{_place(more[-1]['ref'], more[-1]['date'])}里又说到" if more else "") if source else ""
     meta = "，".join(filter(None, [said, f"{_clean(item.get('owner'), 20)} 负责" if item.get("owner")
                                   else "", f"{item['due_date'][5:]} 到期" if item.get("due_date") else ""]))
-    return f"{title}\n{meta or '新读到的'}。要记成{kind}吗？", "记下来", "不用"
+    return f"{title}\n{meta or '新读到的'}{but}。要记成{kind}吗？", "记下来", "不用"
 
 
 _NEW_DONE = {"ignored": "⏭ 知道了，不动", "expired": "已经过时，不用管了", "reverted": "↩️ 已撤回"}
@@ -907,6 +909,7 @@ def unconfirmed(row: dict) -> dict:
              "body": _clean(item.get("body"), 200), "owner": item.get("owner") or "", "due_date": item.get("due_date") or "",
              "earlier": _clean(conflict.get("old"), 200), "source": source_text(item), "file": evidence.get("ref") or "",
              "quote": _clean(evidence.get("quote"), 120), "project": row["project"], "read_at": row["created_at"][:10],
+             "later_material": f"{_place(later['ref'], later['date'])}：{_clean(later['quote'], 120)}" if (later := item.get("later")) else "",
              "mentioned_again": "、".join(_place(more["ref"], more["date"]) for more in item.get("again") or [])}
     return {key: value for key, value in shown.items() if value}
 
