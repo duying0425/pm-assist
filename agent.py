@@ -29,6 +29,7 @@ from uuid import uuid4
 from openai import OpenAIError
 
 import access
+import claims
 import db
 import fact_kinds
 import marks
@@ -148,12 +149,19 @@ class Ctx:
     user_text: str = ""                     # 本轮用户消息（定时任务以〔定时任务〕开头）
     continued: bool = False                 # 续跑（“继续查”）
     memory_notes: list = field(default_factory=list)  # 本轮 remember / forget 的结果，服务端写在答复末尾
+    changed: bool = False                             # 本轮改了文件、会议归属或设置（没有记在上面各项里的改动）
+    pushed_back: bool = False                         # 答复说记下了却什么都没做，已经退回去改过一次
     incomplete: list = field(default_factory=list)    # 没扫完的检索（complete=false），服务端在答复末尾说明覆盖范围
 
     def from_user(self) -> bool:
         """本轮是不是本人在主对话里亲口说的：个人记忆只在这时可写。"""
         return (self.depth == 0 and self.question_id is not None and not self.continued
                 and not self.user_text.startswith("〔定时任务"))
+
+    def acted(self) -> bool:
+        """本轮真的写了、提了改动，或者答复后会有卡片。新加的写入类工具要么记进这里的某一项，要么置 changed。"""
+        return bool(self.changed or self.proposals or self.settled or self.answered or self.memory_notes
+                    or self.clarify or self.shown or self.previews)
 
     def __post_init__(self):
         # The one place a model loop takes its identity: admin rights stay with commands, cards and the
@@ -453,6 +461,22 @@ def assistant_message(reply) -> dict:
     return turn
 
 
+# 答复说「记下了」「发了卡片」，这一轮却什么都没提交：先不发给用户，退回去补交或改口。只退一次。
+_PUSH_BACK = ("〔系统提醒〕上面这段答复还没有发给用户。它说已经记下、改好或发了卡片，但这一轮没有提交任何改动："
+              "什么都没有记，用户也不会看到卡片。\n"
+              "- 用户这次说了要记的事：现在就调用 propose_ledger_changes 提交，再按返回的结果写答复；"
+              "被退回又改不好的，说清楚哪条没记上、为什么。\n"
+              "- 说的是以前就记着的，或者用户没有要记的事：不要提交，去掉「记下了」「发了卡片」这类说法，把答复重写一遍。\n"
+              "答复直接写给用户，不要提到这条提醒。")
+
+
+def _claims_nothing(text: str, ctx: Ctx, tools: list[Tool]) -> bool:
+    """答复说做了、其实什么都没做，而且还来得及退回去改（轮数和时间都够再走一遍）。"""
+    return (not ctx.pushed_back and not ctx.continued and not ctx.acted() and claims.this_turn(text)
+            and any(tool.name == "propose_ledger_changes" for tool in tools)
+            and ctx.round < ctx.budget.rounds and ctx.remaining() > 3 * FINAL_RESERVE_SECONDS)
+
+
 async def run_loop(messages: list[dict], ctx: Ctx, *, create, model: str, max_tokens: int,
                    timeout: float, allow_continuation: bool = False) -> Outcome:
     ctx.llm = (create, model, max_tokens, timeout)
@@ -462,6 +486,7 @@ async def run_loop(messages: list[dict], ctx: Ctx, *, create, model: str, max_to
     stop_reason = ""
     continuable = False
     since = 0
+    draft = None        # 退回去改之前的那份答复：改的时候出错或没写出来，还用它
     while True:
         final = ctx.stop_tools or not specs
         if not final and ctx.round >= budget.rounds:
@@ -503,6 +528,9 @@ async def run_loop(messages: list[dict], ctx: Ctx, *, create, model: str, max_to
             if not final and ctx.remaining() <= FINAL_RESERVE_SECONDS + 0.1:
                 stop_reason = "对话时间预算即将用完"
                 continue
+            if draft:
+                log.warning("agent push-back failed turn=%s error=%s", ctx.turn_id, type(exc).__name__)
+                return draft
             if not continuable:
                 raise
             log.warning("agent budget wrap-up failed turn=%s error=%s", ctx.turn_id, type(exc).__name__)
@@ -534,6 +562,14 @@ async def run_loop(messages: list[dict], ctx: Ctx, *, create, model: str, max_to
                         raise
             if choice.finish_reason == "length" and text:
                 text += "\n（本次回复达到输出长度上限。）"
+            if not final and _claims_nothing(text, ctx, tools):
+                log.warning("agent answer claims a change it never made turn=%s", ctx.turn_id)
+                ctx.pushed_back = True
+                draft = Outcome(text, choice.finish_reason or "stop", ctx.round)
+                messages += [assistant_message(reply), {"role": "user", "content": _PUSH_BACK}]
+                continue
+            if not text and draft:
+                return draft
             if continuable:
                 message = assistant_message(reply)
                 message.pop("tool_calls", None)
@@ -619,6 +655,7 @@ def calendar_text(today=None) -> str:
 
 # 写入规则单独成行：子任务是只读的，会从 AGENT_RULES 里去掉这一行。
 _WRITE_RULE = ("- 写台账只能通过 propose_ledger_changes 生成待审建议卡，用户点「入库」后才写入；不要说\"已记录\"\"已保存\"。"
+               "没有调用它的这一轮不会有卡片，答复里不能说发了卡片。"
                "提出的内容称「待审建议」，入库前不要叫它待办；会议纪要里的分工叫「行动项」，入库后才成为待办（#T）。")
 
 AGENT_RULES = """## 工作方式
@@ -659,7 +696,8 @@ LEDGER_RULES = """## 什么时候生成入库建议（propose_ledger_changes）
 # 无感支持的项目（quiet.py）：本人亲口说的直接记；从资料里整理的先问一句
 _ASK_RULE = ("- 写待办和事项只能通过 propose_ledger_changes，提了以后系统发卡片问用户要不要记；没记下之前不要说「已记录」「已保存」。")
 _SAID_RULE = ("- 写待办和事项只能通过 propose_ledger_changes。用户本人在这里亲口说的（要记的事、谁负责、什么时候、做完了），提了就直接写入，"
-              "不用再问要不要记：答复里用一句话说记下了什么、改了什么，卡片上可以撤回。用户说某件事做完了，把那条待办的 status 改成 done。\n"
+              "不用再问要不要记：先调用、再答复，用一句话说记下了什么、改了什么，卡片上可以撤回；"
+              "没有调用就什么都没记，不能说记下了或发了卡片。用户说某件事做完了，把那条待办的 status 改成 done。\n"
               "- 本轮读过文件或会议以后、从里面整理出来的，以及人员和组织、定时任务，会先发卡片问用户，答复里说「要记的话点一下卡片」，"
               "不要说已经记了。返回里的 note 会说明是哪一种。\n"
               "- 用户让你看资料时，不用用户交代对照什么。一批文件（某天以后更新的、一个目录、好几份）用 look_through；一两份用 "
@@ -907,6 +945,7 @@ class Reply:
     settled: list = field(default_factory=list)   # 本轮处理的还没确认的事（candidates 编号）
     shown: list = field(default_factory=list)     # 本轮查到的最近改动（candidates 编号）
     reads: list = field(default_factory=list)     # 本轮读过正文的文件 [(项目, 路径)]
+    acted: bool = False       # 本轮真的写了、提了改动，或者有卡片要发（Ctx.acted）
 
 
 _MEETING_REF = r"(?<![A-Za-z0-9_])M\d+(?![A-Za-z0-9_])"
@@ -1097,7 +1136,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
                            duration_ms=int((time.monotonic() - started) * 1000), prompt_tokens=ctx.prompt_tokens,
                            args=json.dumps({"reads": [p for _, p in ctx.reads], "tool_chars": ctx.tool_chars,
                                             "fabricated": fabricated, "proposals": len(ctx.proposals),
-                                            "leaked_marks": leaked,
+                                            "leaked_marks": leaked, "pushed_back": ctx.pushed_back,
                                             **_style_findings(outcome.text, ctx)}, ensure_ascii=False))
     except Exception:
         log.exception("agent turn trace failed")
@@ -1118,7 +1157,7 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
             log.exception("agent continuation save failed turn=%s", ctx.turn_id)
     return Reply(text, used_files, tag, trace_text(ctx), ctx.proposals, ctx.proposal_project, ctx.clarify,
                  ctx.turn_id, card, ctx.answered, ctx.memory_notes, ctx.from_user(), ctx.material, ctx.settled, ctx.shown,
-                 list(ctx.reads))
+                 list(ctx.reads), ctx.acted())
 
 
 async def run_task(*, user: dict, project: str, task: str, create, model: str, max_tokens: int,

@@ -41,12 +41,14 @@ def clean(raw: dict, *, partial: bool = False) -> dict:
     if "role" in raw or not partial:
         role = " ".join(str(raw.get("role") or "").split())
         if role not in ROLES.get():
-            raise StakeholderError("role 可选：" + "、".join(ROLES.get()))
+            raise StakeholderError((f"没有「{role}」这个角色，" if role else "") + "role 可选：" + "、".join(ROLES.get())
+                                   + "。都不完全对得上时选最接近的，原来的说法写进 duty。")
         result["role"] = role
     if "side" in raw or not partial:
         side = str(raw.get("side") or "").strip()
         if side and side not in SIDES:
-            raise StakeholderError("side（所属方）可选：" + "、".join(SIDES))
+            raise StakeholderError(f"没有「{side}」这个所属方，side 可选：" + "、".join(SIDES)
+                                   + "。都不完全对得上时选最接近的，原来的说法写进 duty。")
         result["side"] = side
     if "duty" in raw or not partial:
         duty = " ".join(str(raw.get("duty") or "").split())

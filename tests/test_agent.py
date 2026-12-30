@@ -576,6 +576,16 @@ class ConversationFlowTests(unittest.TestCase):
         for text in ("我已经帮你记录好了", "已为你保存这条待办", "已写入台账", "我会记住"):
             self.assertIn("提示", chat_mod.sanitize_execution_claims(text))
 
+    def test_a_card_it_never_sent_is_not_claimed(self):
+        said = "已发出两张待审建议卡，点「入库」就行。"
+        self.turn("记一下寄样品", [reply(said), reply(calls=[("propose_ledger_changes", {"items": [
+            {"kind": "new_todo", "title": "寄样品"}]})]), reply("已整理成待审建议。")])
+        self.assertEqual(3, self.api.await_count)
+        self.assertEqual("寄样品", db.list_candidates(status="pending")[0]["payload"]["title"])
+        card = self.turn("再记一下寄图纸", [reply(said), reply(said)])
+        self.assertEqual(2, self.api.await_count)
+        self.assertIn("本次没有生成待审建议，台账未改动", json.dumps(card, ensure_ascii=False))
+
     def test_clarify_card_carries_chat_type(self):
         self.turn("帮我安排", [reply(calls=[("ask_user", {"question": "哪周？", "options": ["本周", "下周"]})]),
                              reply("请先确认时间。")])

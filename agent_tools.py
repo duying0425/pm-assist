@@ -388,6 +388,7 @@ def _propose_file(name: str, args: dict, ctx: Ctx, tool_name: str, *, versioned:
     elif versioned == "required":
         raise ToolError("invalid_argument", f"还没有读过 {path}。", "先用 read_document 读这份文件，再按原文修改。")
     _, change = _file_op(name, args, ctx)
+    ctx.changed = True
     _trace(ctx, f"{tool_name}({path}) → {change['id']} {change['status_name']}")
     return {key: change[key] for key in ("id", "project", "path", "action_name", "status_name")} | {
         "message": "确认卡已发给用户，文件现在还没变。告诉用户去卡片上点「同意写入」，不要说已经写好；"
@@ -773,7 +774,8 @@ def _screen_adds(project: str, accepted: list[tuple[int, dict]], rejected: list[
 
 
 @tool("propose_ledger_changes",
-      "生成待审建议卡（用户点「入库」才写入），一次最多 10 项。新增前服务端会和已有条目比对：重复的退回并说明是哪条。"
+      "提交要记进台账的新增和改动，一次最多 10 项。只有调用了它才会记下来或发卡片，答复里说一声不算；多数要用户在卡片上点了才写入，"
+      "直接写入的返回里的 note 会说明。新增前服务端会和已有条目比对：重复的退回并说明是哪条。"
       "items 每项的 kind 和字段："
       "new_todo：title，可带 body、priority、owner、due_date、source_fact_id、plan_id，会议行动项带 meeting_item_id；"
       "new_fact：type、title，可带 body、priority、owner、due_date；"
@@ -962,6 +964,7 @@ def memory_auto_update(args, ctx):
         if not access.can_manage_project(user, project):
             raise ToolError("no_permission", "只有项目的 PM 或管理员能改这项设置。")
         settings.update(autonomy.LEVEL.key, chosen, user["open_id"], project=project)
+        ctx.changed = True
     now = autonomy.level(project)
     _trace(ctx, f"memory_auto_update({project}) → {before}{f' 改为 {now}' if now != before else ''}")
     return {"project": project, "name": autonomy.LEVEL.label, "now": autonomy.NAMES[now], "before": autonomy.NAMES[before],
@@ -991,6 +994,7 @@ def file_meeting(args, ctx):
             meetings.move(user, item["id"], target, how="对话")
         except meetings.MoveError as exc:
             raise ToolError("invalid_argument", str(exc)) from None
+    ctx.changed = True
     _trace(ctx, f"file_meeting(M{number} → {target})")
     return {"meeting": item.get("title") or "未命名会议", "project": target,
             "note": "不用管了" if target == "忽略" else f"已经归到「{target}」，之后从这场会里读到的事都算这个项目的。"}

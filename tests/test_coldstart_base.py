@@ -203,6 +203,11 @@ class LedgerTargetTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError) as role:
             ledger.from_proposal({"kind": "link_person", "person": "张三", "role": "大老板"}, "719")
         self.assertIn("role 可选", str(role.exception))
+        self.assertIn("没有「大老板」这个角色", str(role.exception))
+        with self.assertRaises(ValueError) as side:
+            ledger.from_proposal({"kind": "link_person", "person": "张三", "role": "顾问", "side": "承包方"}, "719")
+        for said in (str(role.exception), str(side.exception)):
+            self.assertIn("选最接近的，原来的说法写进 duty", said)
         with self.assertRaises(ValueError) as unknown:
             ledger.from_proposal({"kind": "link_person", "person": "赵六", "role": "顾问"}, "719")
         self.assertIn("new_person", str(unknown.exception))

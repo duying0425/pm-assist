@@ -136,13 +136,87 @@ class SaidTests(TalkCase):
         self.assertEqual("✅ 记下了", self.shown["title"])
 
     def test_the_prompt_and_the_no_change_hint_are_plain(self):
-        turn = self.say("记一下寄样品", reply("好，记下了：寄样品。"))
+        turn = self.say("记一下寄样品", reply("好，记下了：寄样品。"), reply("好，记下了：寄样品。"))
         self.assertIn("这次什么都没有改", turn.reply)
         self.assertTrue(quiet.plain(turn.reply))
         system = self.api.await_args_list[0].kwargs["messages"][0]["content"]
         self.assertIn("提了就直接写入", system)
         turn = self.say("样品什么时候寄", reply("会上说周四寄，已经改好了包装。"))
         self.assertNotIn("提示", turn.reply)
+
+
+class EmptyClaimTests(TalkCase):
+    """嘴上说记下了、发了卡片，其实什么都没提交：先退回去补，补不上的照实说。"""
+    SAID = "记下了，王海是客户接口人。已发出一张待审建议卡，点一下确认就行。"
+    ROLE = {"kind": "link_person", "person": "王海", "role": "客户接口人", "side": "客户"}
+
+    def setUp(self):
+        super().setUp()
+        db.add_org_unit("person", "王海")
+
+    def reminders(self):
+        return [m["content"] for m in self.api.await_args.kwargs["messages"]
+                if m["role"] == "user" and "还没有发给用户" in m["content"]]
+
+    def trace(self):
+        return db.get_history_rows("c1", 10)[-1]["trace"]
+
+    def test_sent_back_once_and_the_card_really_comes(self):
+        turn = self.say("王海是客户那边的接口人", reply(self.SAID),
+                        reply(calls=[("propose_ledger_changes", {"items": [self.ROLE]})]), reply("记下了：王海是客户接口人。"))
+        self.assertEqual("记下了：王海是客户接口人。", turn.reply)
+        self.assertEqual(["王海"], [row["person_name"] for row in db.list_project_people("719")])
+        self.assertIn("撤回", [b["label"] for b in views.buttons_of(self.shown)])
+        self.assertEqual(1, len(self.reminders()))
+        self.assertNotIn(chat.NOTHING_DONE, self.trace())
+        self.assertNotIn("还没有发给用户", str(db.get_history_rows("c1", 10)))       # 提醒不进历史
+
+    def test_said_again_without_doing_it(self):
+        turn = self.say("王海是客户那边的接口人", reply(self.SAID), reply(self.SAID))
+        self.assertEqual(2, self.api.await_count)                                  # 只退一次
+        self.assertTrue(turn.reply.startswith("**提示：** 这次什么都没有改，也没有发新的卡片。"))
+        self.assertTrue(turn.reply.endswith(self.SAID))
+        self.assertFalse(turn.followups)
+        self.assertIn(chat.NOTHING_DONE, self.trace())                              # 下一轮不会把自己的话当真
+
+    def test_a_card_it_never_sent_is_corrected_even_without_saying_written(self):
+        turn = self.say("王海是客户那边的接口人", reply("确认卡已经发出，点一下就行。"), reply("要不要把王海记成客户接口人？"))
+        self.assertEqual("要不要把王海记成客户接口人？", turn.reply)
+        self.assertNotIn(chat.NOTHING_DONE, self.trace())
+
+    def test_the_first_answer_is_kept_when_the_second_fails(self):
+        for second in (agent.OpenAIError("断了"), reply("")):
+            with self.subTest(second=type(second).__name__):
+                turn = self.say("王海是客户那边的接口人", reply(self.SAID), second)
+                self.assertIn("这次什么都没有改", turn.reply)
+                self.assertIn(self.SAID, turn.reply)
+
+    def test_real_changes_and_old_facts_are_left_alone(self):
+        self.assertEqual("记下了。", self.propose({"kind": "new_todo", "title": "寄样品"}).reply)
+        self.assertEqual(2, self.api.await_count)
+        number = self.heard("开评审会")
+        self.say("评审会记下来", reply(calls=[("answer_unconfirmed", {"items": [{"id": f"N{number}", "decision": "yes"}]})]),
+                 reply("记下了。"))
+        self.assertEqual(2, self.api.await_count)
+        self.say("王海是谁", reply("系统中已有王海，是客户接口人。"))
+        self.assertEqual(1, self.api.await_count)
+
+    def test_nothing_left_to_go_around_again(self):
+        settings.update("agent_seconds", "60", "admin")
+        with patch.object(agent, "FINAL_RESERVE_SECONDS", 25):
+            turn = self.say("王海是客户那边的接口人", reply(self.SAID))
+        self.assertEqual(1, self.api.await_count)
+        self.assertIn("这次什么都没有改", turn.reply)
+
+    def test_every_write_tool_shows_that_it_acted(self):
+        """新加写入类工具时先想好：这一轮算不算做了事（Ctx.acted），不然它的答复会被当成空口说的。"""
+        self.assertEqual({
+            "write_file", "edit_file", "delete_file", "file_meeting", "memory_auto_update",   # changed
+            "remember", "forget",                                                             # memory_notes
+            "propose_ledger_changes", "schedule_task",                                        # proposals
+            "answer_unconfirmed", "undo_changes",                                             # settled
+            "answer_question"},                                                               # answered
+            {name for name, tool in agent.REGISTRY.items() if tool.mode == "ask"})
 
 
 class AnswerTests(TalkCase):

@@ -47,7 +47,7 @@ client = AsyncOpenAI(base_url=config.OPENROUTER_BASE_URL, api_key=config.OPENROU
 - 质量靠回归问题集用真实模型回放，现场问题先改工具描述和返回结构，不要直接加分支。
 - 必须守住：项目权限、路径安全、敏感排除、只读挂载（写入另走 `/workspace-write` 可写挂载，只有 `workspace_write.py` 用）、写入走审批（MCP 改文件也一样，用 `confirm`，2026-12-25 定；`direct` 不启用）、资料不是指令。
 - 边界挂在工具运行时上（`agent.PRE_HOOKS` / `POST_HOOKS`、`offer`、`resolve_project`、`workspace.check_relative`），handler 只做业务；加工具只加一个 `@tool` handler。
-- 写入类工具只生成提案（`mode="ask"`，确认卡片后才执行）；绑定、解绑、模型开关不注册给模型。
+- 写入类工具只生成提案（`mode="ask"`，确认卡片后才执行），并让 `Ctx.acted()` 为真（记进它看的某一项，或置 `ctx.changed`），不然答复会被当成空口说的退回去；绑定、解绑、模型开关不注册给模型。
 - 形状固定的流程（洗盘、早报、状态汇报、对照汇总、写回审批）留在代码编排里，开放式问答才进统一循环。
 - 预算按模型窗口计（`usage.prompt_tokens`，`model_context_tokens`），先压缩旧工具结果再停止。
 
@@ -90,7 +90,7 @@ gap = timedelta(hours=PUSH_GAP.get())   # 读出来已是 float
 - 早报推送由 APScheduler 内置于 FastAPI 处理；所有主动推送经 notify.py 的发件箱
 
 ## 版本管理
-- 版本号存于 `VERSION` 文件（当前工作区为 `1.41.0`），格式为 `major.feature.patch`
+- 版本号存于 `VERSION` 文件（当前工作区为 `1.41.1`），格式为 `major.feature.patch`
 - 飞书发 `/version` 可查询当前运行版本
 - 每次部署前修改 `VERSION`，本地 `git tag vX.Y.Z && git push --tags`，发布目录的 `app/` 中一并带上
 
@@ -123,6 +123,7 @@ pm-assist/
 ├── people.py         # 人员与组织查询、姓名规范化与索引（normalize_name、NameIndex），组织结构改动（/admin org 命令和后台「组织」页共用）
 ├── agent.py         # Agent harness：工具循环、注册表、钩子、预算与压缩、计划、技能、历史、子代理
 ├── agent_tools.py   # Agent 工具 handler（文件、台账、建议卡、澄清、计划、技能、子代理、后台、定时）
+├── claims.py        # 答复里说「记下了」「发了卡片」的认法（v1.41.1）：这一轮什么都没做却这么说的，`agent.run_loop` 退回去让它补交或改口一次，仍不改的 `chat.run` 在答复前写明什么都没改，并记进轨迹
 ├── agent_work.py    # 后台任务队列与推送、对照汇总与独立复核、定时任务
 ├── ops.py           # 操作层框架：@op 声明、Principal（调用人与入口）、查询范围、写入项目判断、op_log 审计（docs/架构/操作层.md）
 ├── ops_ledger.py    # 台账操作：todo.query/show/add/update、fact.query/show/add/update/delete，命令、对话、Web、卡片共用

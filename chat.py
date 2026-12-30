@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -18,6 +17,7 @@ import agent
 import ai_client
 import briefing
 import candidates
+import claims
 import db
 import looking
 import marks
@@ -27,6 +27,8 @@ import quiet
 import views
 
 log = logging.getLogger(__name__)
+
+NOTHING_DONE = "这一轮没有提交任何改动，也没有发卡片；答复里说这次记下了、改好了或发了卡片的，都没有发生"
 
 Progress = Callable[[str], Awaitable[None]]
 
@@ -101,26 +103,15 @@ def strip_suggestions(text: str) -> str:
     return _block(text, "SUGGESTIONS")[0]
 
 
-# Only first-person claims that the assistant itself wrote something; quoted material ("会议已确认") is not a claim.
-_EXECUTION_CLAIM_RE = re.compile(
-    r"((我|已经?)(为你|帮你)?(记录|保存|写入|录入|存档|收录)(好|了|下来)|已(为你|帮你)(记录|保存|更新|写入|添加)"
-    r"|已(写入|录入|存入)(台账|系统|数据库)|我会记住|已稳定记录|系统中已|已在系统)")
-
-
-# 无感支持的项目里，答复开头就说「记下了」「关掉了」（agent._SAID_RULE 教的说法），也得是真的写了
-_SAID_CLAIM_RE = re.compile(r"^\W*(好的?|行|嗯|收到|没问题)?\W*(这\S{0,6})?(都|已经?|也)*(帮你|给你|为你)?"
-                            r"(记下|记上|记录|记好|关掉|改好|改成|加上|加好)(了|来了|到)")
-
-
-def sanitize_execution_claims(text: str, will_send_card: bool = False, *, plain: bool = False) -> str:
-    """模型说「已记录」但其实没写库时，在答复前面说清楚台账没改。plain：用平常的说法（无感支持的项目）。"""
-    has_claim = bool(_EXECUTION_CLAIM_RE.search(text) or plain and _SAID_CLAIM_RE.search(text))
-    has_command = any(line.strip().startswith(("/todo", "/risk", "/admin")) for line in text.splitlines())
-    if not has_claim or has_command:
+def sanitize_execution_claims(text: str, will_send_card: bool = False, *, plain: bool = False,
+                              nothing: bool = False) -> str:
+    """模型说「已记录」但其实没写库时，在答复前面说清楚台账没改。plain：用平常的说法（无感支持的项目）。
+    nothing：这一轮什么都没做、也没有卡片要发，说「发了卡片」的也要说清楚。"""
+    if not (claims.written(text, plain=plain) or nothing and claims.carded(text)):
         return text
     if plain:
         return ("**提示：** 下面说到的还没有记，点一下卡片才会记下来。\n\n" if will_send_card else
-                "**提示：** 这次什么都没有改。要记的话，直接跟我说「记一下……」。\n\n") + text
+                "**提示：** 这次什么都没有改，也没有发新的卡片。要记的话，直接跟我说「记一下……」。\n\n") + text
     if will_send_card:
         return "**提示：** 下面提到的内容还没入库，已作为待审建议发卡片，点「入库」后才会写进台账。\n\n" + text
     return ("**提示：** AI 提及了可记录的信息，但本次没有生成待审建议，台账未改动。"
@@ -203,12 +194,16 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
         clean = clean.rstrip() + "\n\n" + marks.MEMORY + "\n" + "\n".join(result.memory_notes)
     staff = role in ("pm", "super_admin")
 
+    # 这一轮什么都没做、没提、也没有卡片要发。续跑接着上一段答复，说的可能是上一段发的卡片，不算
+    nothing = staff and bool(result) and not (continuation or result.acted or suggestions or clarify)
     # 历史保存用户看到的答复和工具轨迹（不含工具正文）；/clear 之后迟到的答复不写入
     if result:
         if continuation:
             db.add_message(chat_id, "user", "继续查", project=project or "", after_id=question_id)
+        # 说了记下、发了卡片却什么都没做的，在轨迹里注明：不然下一轮它会把自己这句话当真
+        trace = "\n".join(filter(None, [result.trace, NOTHING_DONE])) if nothing and claims.this_turn(clean) else result.trace
         db.add_message(chat_id, "assistant", clean, project=result.project, uses_files=result.used_files,
-                       trace=result.trace, after_id=question_id)
+                       trace=trace, after_id=question_id)
         log.info("agent turn=%s chat=%s rounds_trace=%d proposals=%d clarify=%s",
                  result.turn_id, chat_id, len(result.trace.splitlines()), len(suggestions), bool(clarify))
     submitted = candidates.Submitted(None)
@@ -226,7 +221,8 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
     plain = chat_type == "p2p" and quiet.enabled(project)
     wrote = submitted.stored or settled or plain and result and (result.answered or result.memory_notes)
     reply_text = clean if wrote and not submitted.pending else sanitize_execution_claims(
-        clean, will_send_card=bool(submitted.pending), plain=plain)
+        clean, will_send_card=bool(submitted.pending), plain=plain,
+        nothing=nothing or bool(suggestions and staff and not submitted.ids and not (settled or clarify)))
     turn = Turn(reply=reply_text, private=bool(result and result.used_files), ok=bool(result))
 
     if result and result.continuation:

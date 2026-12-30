@@ -39,6 +39,7 @@ os.chdir(ROOT)
 
 import main  # noqa: E402  (loads .env through config)
 import project_profile  # noqa: E402
+import settings  # noqa: E402
 import stakeholders  # noqa: E402
 import candidates  # noqa: E402
 import agent  # noqa: E402
@@ -182,7 +183,12 @@ def seed_profile():
     stakeholders.link("719", lisi, {"role": "核心成员", "side": "内部", "duty": "测试台架", "influence": "中"})
 
 
-SEED_EXTRAS = {"profile": seed_profile}
+def seed_quiet():
+    """打开无感支持：本人亲口说的直接记，答复用平常的说法。"""
+    settings.update("quiet_support", "1", "eval-admin", project="719")
+
+
+SEED_EXTRAS = {"profile": seed_profile, "quiet": seed_quiet}
 
 
 def fixture_paths() -> list[str]:
