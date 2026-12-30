@@ -171,6 +171,16 @@ class HalfTests(RecheckCase):
         self.assertNotIn("客户到场", self.model.calls[1][1]["content"].partition("前后的文字")[2])
         self.assertEqual("pending", self.state("温控样件送检并通知客户到场")[0])
 
+    def test_said_elsewhere_in_the_same_file_is_not_baseless(self):
+        for title, state in (("通知客户到场", "pending"), ("预约实验室排期", "expired")):
+            with self.subTest(title):
+                payload = {"kind": "new_todo", "title": title, "evidence": {"ref": OLD, "date": "2026-12-24", "quote": "温控样件周五送检"}}
+                ids, _ = candidates.queue("719", "file", [payload])
+                item = recheck.Item(db.get_candidate(ids[0]), recheck._said(payload), around="温控样件周五送检，按原来的分工做",
+                                    whole=[absorb.Piece(OLD, "2026-12-24", "计划 · L1-9", "送检时通知客户到场", "", 0)])
+                recheck._settle("719", [item], {1: {"verdict": "none", "why": "没说"}}, recheck.Checked(), self.now)
+                self.assertEqual(state, db.get_candidate(ids[0])["status"])
+
 
 class KeepTests(RecheckCase):
     def setUp(self):
@@ -189,16 +199,21 @@ class KeepTests(RecheckCase):
 
     def test_a_record_about_something_else_is_not_a_repeat(self):
         """它说「已经记过了」，可指的那一条写的是别的事：新的照旧记着，要改的先问。"""
-        for kind, asked in (("new_todo", set()), ("update_todo", {7})):
+        for kind in ("new_todo", "update_todo"):
             for record, kept in (("编制对模型设计的要求", True), ("温控样件周五送检", False), ("NovaOS 界面改版", True)):
                 with self.subTest(kind=kind, record=record):
                     payload = {"kind": kind, "title": "温控样件送检", "evidence": {"quote": "周五给郑老师送检温控样件"}}
                     item = recheck.Item({"id": 7, "payload": payload}, recheck._said(payload), [recheck.Record("meeting", 0, record, record)],
                                         usual=recheck._pairs("NovaOS"))          # 到处都有的产品名对上了不算
+                    item.own = item.records[0] if kind == "update_todo" else None
                     out = recheck.Checked()
                     with patch.object(db, "get_candidate", return_value={"status": "done"}):
                         recheck._settle("719", [item], {1: {"verdict": "repeat", "n": "A1", "basis": "NovaOS 送检温控样件"}}, out, self.now)
-                    self.assertEqual((set() if kept else {7}, asked if kept else set()), (set(out.withdrawn), out.ask))
+                    self.assertEqual((set() if kept else {7}, {7} if kept else set()), (set(out.withdrawn), out.ask))
+                    if kind == "update_todo" and not kept:              # 别的记录里写着，不等于要改的这条已经写着
+                        item.own, out = None, recheck.Checked()
+                        recheck._settle("719", [item], {1: {"verdict": "repeat", "n": "A1", "basis": "送检温控样件"}}, out, self.now)
+                        self.assertEqual((set(), {7}), (set(out.withdrawn), out.ask))
 
     def test_what_was_not_answered_is_asked_once_more(self):
         self.start(OLD, LATE)
@@ -260,6 +275,21 @@ class UpdateTests(RecheckCase):
 
     def test_out_of_date_is_dropped(self):
         self.assertEqual(("", ["expired"]), self.progress(("stale", "B1")))
+
+    def test_not_checked_is_asked(self):
+        """该对的没对上（调用失败、漏答、次数用完）：不直接改。"""
+        self.assertEqual(("", ["pending"]), self.progress())
+        with patch.object(absorb, "usage_left", return_value={"calls": 1, "chars": 100000}):
+            self.assertEqual("", self.progress()[0])
+
+    def test_what_another_record_says_counts(self):
+        """后来的说法记在别的事项里：改动也看得到，可以算过时，不能算「已经写着」。"""
+        other = self.todo("温控样件送检改到下周一，郑老师已经同意")
+        self.assertEqual(("", ["expired"]), self.progress(("stale", "A2")))
+        shown = self.model.calls[1][1]["content"]
+        self.assertIn("A1 （在用）温控样件送检 ", shown)
+        self.assertIn("A2 （在用）温控样件送检改到下周一", shown)
+        self.assertEqual("open", db.get_todo(other)["status"])
 
     def test_half_out_of_date_or_contradicted_is_asked(self):
         for verdict in ("part", "differ", "none"):

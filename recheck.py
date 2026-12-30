@@ -10,7 +10,7 @@
 重复的、过时的、原话里看不出来的收回（建议记为过期，写明原因）。一半是推出来的，只记有依据的那一半；一半过时的、两份说法相反的留着，
 带上后来的说法（``later``）：问的时候告诉人，点了记下来就一起写进去（candidates.py）。会直接改的（autonomy.py），除了对过没问题的都先问。
 
-判断要指得出是哪一条、哪一段，日期由代码核对，指不出来的不算；没有像的、没有更晚的资料时不调模型。调用失败就当没对过，照旧先记着。
+判断要指得出是哪一条、哪一段，日期由代码核对，指不出来的不算；没有像的、没有更晚的资料时不调模型。调用失败就当没对过：新事照旧先记着，改动先问。
 收回的事以后别的日子又被提到，还会回来（reconcile.note_again）。
 
 只给无感支持的项目用（absorb.execute 调），别的项目每条都有人审。"""
@@ -33,10 +33,10 @@ import workspace
 
 log = logging.getLogger(__name__)
 
-PAGE, MAX_TOKENS = 14, 7000         # 一次调用最多对几条，输出上限（quiet.output_limit 再放宽）
-CALLS = 4                           # 读资料时最多给它留几次
+PAGE, MAX_TOKENS = 10, 7000         # 一次调用最多对几条，输出上限（quiet.output_limit 再放宽）
+CALLS = 6                           # 读资料时最多给它留几次
 RECORDS, PASSAGES, PER_FILE = 5, 6, 2       # 每条最多给看几条已有的、几段更晚的，同一份资料最多几段
-NEAR, SAME = 0.25, 0.15             # 字词对上几成才给看；说是重复的，依据的话在那一条里至少对上几成
+NEAR, SAME = 0.2, 0.15             # 字词对上几成才给看；说是重复的，依据的话在那一条里至少对上几成
 USUAL = 0.1                         # 一成以上的记录里都有的字词（产品名、项目名）对上了不算数
 WRITTEN = 0.25                      # 说是推出来的，在同一份资料的某一段里对上这么多，就是有依据
 LATER_FILES, LATER_CHARS = 80, 1_500_000    # 这次没一起读的、更晚的资料，最多打开几份、多少字
@@ -51,7 +51,7 @@ SYSTEM = """你替项目经理把关。助手刚从资料里读出下面几条�
 
 每一条写着要记什么、依据的原话、原话前后的文字和资料日期；A1、A2……是和它最像的已有记录（「已忽略」是用户说过不要记的），B1、B2……是日期更晚的资料里最相关的几段。每条按下面的先后看，前一步能定就不往下看：
 1. 原话和前后的文字说没说这件事。basis 照抄最能说明的几个字（不超过 20 字）。看不出来，或者说的是背景、举例、模板、别的事：none。
-2. A 里有没有同一件事：先找出和它最像的那一条，想清楚差在哪里。换了说法、换了角度、详略不同，但要办的是同一件事、说的是同一个结论，而且没有新的进展、日期或负责人：repeat。用户说过不要记的，换个角度再提，也是 repeat。对象、批次、日期不同的（A 样和 B 样，第一批和第二批）是两件事。
+2. A 里有没有同一件事（要记的是对已有记录的改动时，A1 就是要改的那条，它已经写着才算，别的 A 只在第 3 步看）：先找出和它最像的那一条，想清楚差在哪里。换了说法、换了角度、详略不同，但要办的是同一件事、说的是同一个结论，而且没有新的进展、日期或负责人：repeat。用户说过不要记的，换个角度再提，也是 repeat。对象、批次、日期不同的（A 样和 B 样，第一批和第二批）是两件事。
 3. B 和 A 里有没有后来的说法。要记的话现在已经不成立：stale，要做的事是做完了、取消了、改了时间，结论、说法是被推翻了、换了做法。里面有几点，只有一点不成立：part。两份说法相反，看不出是谁取代谁：differ。part、differ 的 fix 照抄那一段里不一样的那半句（不超过 40 字），不要抄和原话一样的部分。结论后来被采纳、写进文件、落实了，说明它成立，不算过时；只是没再提到，或者把同样的话又说了一遍，都不算。谁先谁后看那一条、那一段自己写的日期。
 4. 标题（改动看改成什么）里有一半是原话和前后的文字没说、推出来的：half，fix 只写去掉这一半以后的标题（或改成什么），有依据的照原样留着，不超过 60 字。只看标题，「说明」里的细节可能出自同一份资料的别处，不用管。
 5. 都不是：keep。
@@ -91,6 +91,7 @@ class Item:
     records: list[Record] = field(default_factory=list)
     passages: list[Passage] = field(default_factory=list)
     around: str = ""            # 原话前后的文字
+    own: Record | None = None   # 要记的是改动时，要改的那一条
     whole: list = field(default_factory=list)           # 依据的那份资料（absorb.Piece）
     usual: set[str] = field(default_factory=set)        # 到处都有的字词
 
@@ -260,18 +261,17 @@ def prepare(scope, project: str, rows: list[dict], read: list, now: datetime) ->
     if any(dates):
         for passage in _passages(_later(scope, project, read, min(filter(None, dates)))):
             passages.add(passage, passage.text)
-    order = {row["id"]: number for number, row in enumerate(rows)}
+    order = {row["id"]: number for number, row in enumerate(rows)}      # 这次新提的只和排在前面的比，不互相收回
     for number, (item, day) in enumerate(zip(items, dates)):
         payload, item.usual = item.row["payload"], usual
-        if payload["kind"] in ("new_todo", "new_fact"):
-            item.records = [record for _, record, _ in records.ranked(item.said, lambda record: record.kind != "candidate"
-                            or order.get(record.number, -1) < number and record.number != item.row["id"])[:RECORDS]]
-        else:
-            table = {"update_todo": "todos", "update_fact": "facts"}[payload["kind"]]
-            item.records = [record for record, _ in records.rows if (record.kind, record.number) == (table, item.row["target_id"])]
+        target = ({"update_todo": "todos", "update_fact": "facts"}.get(payload["kind"]), item.row["target_id"])
+        item.own = next((record for record, _ in records.rows if (record.kind, record.number) == target), None)
+        alike = [record for _, record, _ in records.ranked(item.said, lambda record: record is not item.own and (
+            record.kind != "candidate" or order.get(record.number, -1) < number and record.number != item.row["id"]))]
+        item.records = ([item.own] if item.own else []) + alike[:RECORDS]
         if day:
             item.passages = _pick(passages.ranked(item.said, lambda passage: passage.date > day), payload["evidence"].get("quote"))
-    return [item for item in items if item.passages or item.records and item.row["payload"]["kind"].startswith("new_")]
+    return [item for item in items if item.passages or len(item.records) > bool(item.own)]
 
 
 # ── 判断 ─────────────────────────────────────────────────────
@@ -337,6 +337,11 @@ def _bare(fix: str) -> str:
     return re.sub(r"^(?:给「.*」记[^：:]{0,6}|待办|事项)[：:]\s*", "", fix).partition(" · 说明：")[0][:60].rstrip("。；;，, ")
 
 
+def _written(item: Item, terms: set[str]) -> bool:
+    """这几个字词在依据的那份资料里写着：给模型看的只有原话前后一小段，它说没提到的，别处可能有。"""
+    return any(len(terms & _pairs(text)) >= WRITTEN * len(terms) for piece in item.whole for text in _windows(piece.text))
+
+
 def _narrowed(item: Item, fix: str) -> dict | None:
     """只留有依据的那一半：标题（或进展）换成 fix，说明里说到去掉那一半的句子也去掉。去掉的话在同一份资料里写着，就不是推出来的，不动。"""
     payload = item.row["payload"]
@@ -345,14 +350,12 @@ def _narrowed(item: Item, fix: str) -> dict | None:
         return None
     source = "" if new else _source(payload)
     lost = _pairs(str(payload.get("title" if new else "value") or "").removesuffix(source)) - _pairs(fix)
-
-    def about(text: str, share: float = 0.5) -> bool:
-        return len(lost & _pairs(text)) >= share * len(lost)
-    if not lost or any(about(text, WRITTEN) for piece in item.whole for text in _windows(piece.text)):
+    if not lost or _written(item, lost):
         return None
     if not new:
         return {**payload, "value": fix + source}
-    return {**payload, "title": fix, "body": "".join(text for text in re.split(r"(?<=[。；;\n])", str(payload.get("body") or "")) if not about(text)).strip()}
+    kept = (text for text in re.split(r"(?<=[。；;\n])", str(payload.get("body") or "")) if len(lost & _pairs(text)) < len(lost) / 2)
+    return {**payload, "title": fix, "body": "".join(kept).strip()}
 
 
 def _settle(project: str, items: list[Item], answers: dict[int, dict], out: Checked, now: datetime) -> None:
@@ -366,11 +369,14 @@ def _settle(project: str, items: list[Item], answers: dict[int, dict], out: Chec
         cited = among[int(label.group(2)) - 1] if label and 0 < int(label.group(2)) <= len(among) else None
         why = " ".join(str(answer.get("why") or "").split())[:60]
         if verdict == "none" and new:
+            unseen = item.said[0] - _pairs(row["payload"]["evidence"].get("quote")) - _pairs(item.around)
+            if unseen and _written(item, unseen):
+                continue
             out.baseless.add(row["id"])
             out.withdrawn[row["id"]] = f"原话里看不出这件事：{why}"
         elif verdict == "repeat" and isinstance(cited, Record):
-            if cited.kind == "candidate" and cited.number in out.baseless or not _tells(answer, item, cited):
-                out.ask |= set() if new else {row["id"]}                        # 那条没有依据，或者说的是别的事
+            if cited.kind == "candidate" and cited.number in out.baseless or not new and cited is not item.own or not _tells(answer, item, cited):
+                out.ask.add(row["id"])                                          # 那条没有依据，或者说的是别的事
                 continue
             out.withdrawn[row["id"]] = f"已有记录：{cited.line[:60]}"
             repeated.append((cited, row))
@@ -404,15 +410,17 @@ def _settle(project: str, items: list[Item], answers: dict[int, dict], out: Chec
 async def run(scope, project: str, ids: list[int], read: list, *, calls_left: int, now: datetime,
               model_call: Callable[..., Awaitable[tuple[str, dict]]], record_call: Callable[[dict, int], None]) -> Checked:
     """把这次新提的（ids）对一遍，收回重复的、过时的、没有依据的。read 是这次读的资料（absorb.Material）。"""
-    out = Checked()
+    out = Checked(ask=set(ids))         # 没对过的先问，对过没问题的再去掉
     if not ids or calls_left <= 0:
         return out
     items = await asyncio.to_thread(lambda: prepare(scope, project, db.get_candidates(ids), read, now))
+    out.ask = {item.row["id"] for item in items}
     pages, missed = [items[start:start + PAGE] for start in range(0, len(items), PAGE)], []
     while pages and out.calls < calls_left:
         page = pages.pop(0)
         out.calls += 1
         answers = await _ask(project, page, model_call, record_call)
+        out.ask -= {item.row["id"] for number, item in enumerate(page, 1) if number in answers}
         await asyncio.to_thread(_settle, project, page, answers, out, now)
         if missed is not None:
             missed += [item for number, item in enumerate(page, 1) if number not in answers]
