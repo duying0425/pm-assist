@@ -293,6 +293,7 @@ def look_through(args, ctx):
     _trace(ctx, f"look_through({date_from} {_listed(paths, 4)}) → 要读 {len(run['refs'])} 份，读过的 {len(picked['seen'])} 份")
     days = absorb.look_days(project, run["planned_chars"])
     when = ("今天能读的次数已经用完，明天接着看，看完系统发卡片。" if run["status"] == "later" else
+            "前面还有一批在看，看完那批就看这个，系统发卡片。" if run["refs"] and looking.ahead(run) else
             "已经在后台看了，看完系统发卡片。" if run["refs"] else
             "这些都看过了，没有新内容；还没定的几件马上发卡片列出来。" if picked["seen"] else
             "还没看到这个范围里有文件，后台先找一遍刚放进来的，找到就看，结果发卡片。")

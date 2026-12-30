@@ -384,7 +384,10 @@ class TalkTests(LookingCase):
         told, = self.told()
         self.assertEqual((1, ["本周/进展.md"], 0), (told["reading"], told["files"], told["already_read"]))
         self.assertIn("看完系统发卡片", told["note"])
-        self.assertEqual(1, len(self.read()))
+        self.file("另一份.md", "# 另一份\n写了一些")
+        self.say("再看看另一份", reply(calls=[("look_through", {"paths": ["另一份.md"]})]), reply("好，排在后面看。"))
+        self.assertIn("前面还有一批在看", self.told()[-1]["note"])
+        self.assertEqual(2, len(self.read({}, {})))
 
     def test_a_lot_to_read_says_how_long_and_can_be_stopped(self):
         LookTests.big(self)

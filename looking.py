@@ -205,6 +205,11 @@ def stop(user: dict, project: str) -> int:
     return count
 
 
+def ahead(run: dict) -> bool:
+    """前面还有没有在读、在排队的（一次只读一批）。"""
+    return any(other["id"] < run["id"] for other in db.list_absorb_runs(statuses=("running", "queued")))
+
+
 def _open_refs(project: str) -> set[str]:
     return {ref for run in db.list_absorb_runs(project=project, statuses=("queued", "running", "later")) for ref in run["refs"]}
 
