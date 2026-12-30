@@ -8,6 +8,7 @@ import autonomy
 import briefing
 import candidates
 import db
+import looking
 import quiet
 import settings
 import views
@@ -103,7 +104,8 @@ class RuleTests(LevelCase):
             with self.subTest(path):
                 todo = self.todo("寄样件")
                 self.file(path, text)
-                self.through(update(todo, "status", "done", path, DONE), paths=[path])
+                looking.start(db.get_user("pm"), "719", paths=[path])
+                self.read(replies=[{"changes": [update(todo, "status", "done", path, DONE)]}, {"results": [{"i": 1, "verdict": "keep"}]}])
                 self.assertEqual("done" if path == "周报.md" else "open", db.get_todo(todo)["status"])
         self.assertEqual("pending", self.suggest(self.todo("会议里说的"), "status", "done", quote=DONE, origin="meeting", ref="M1")["status"])
 
