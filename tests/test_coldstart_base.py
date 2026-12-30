@@ -386,6 +386,7 @@ class UnitTests(unittest.TestCase):
         self.assertIn("- 星河汽车：赵总", prompt)
         self.assertNotIn("还没登记单位", prompt)
         self.assertIn("没查过不要说没有待办", prompt)                          # 名单里只有角色，待办要另查
+        self.assertIn("按这件事的关键词查一次", prompt)                        # 相关的待办可能在别人名下
         self.assertNotIn("没查过不要说没有待办", project_profile.for_consumer("719", "agent", "member"))
         self.assertNotIn("没查过不要说没有待办", project_profile.for_consumer("719", "absorb", "pm"))
 
