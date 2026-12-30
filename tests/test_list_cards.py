@@ -133,6 +133,11 @@ class ListCardTests(unittest.IsolatedAsyncioTestCase):
             await main._handle_bot_menu({"operator": {"operator_id": {"open_id": "pm"}}, "event_key": "view_todos"})
         self.assertEqual(main._MENU_FAILED, self.sent.await_args.args[1])
 
+    async def test_a_menu_the_program_does_not_know_says_so(self):
+        for who in ("admin", "pm"):
+            with self.subTest(who=who):
+                self.assertIn("view_todo）", await self.menu("view_todo", who))
+
 
 if __name__ == "__main__":
     unittest.main()

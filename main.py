@@ -718,10 +718,9 @@ async def _handle_bot_menu(event: dict):
             await send(card)
             return
 
-        # 管理员专用
-        if user_role != "super_admin":
-            await send("无权限：此操作仅限管理员使用。")
-            return
+        # 后台菜单的事件名填错了，或者菜单比程序新：说一声，不要没有反应
+        log.warning("bot_menu unknown event_key=%s", event_key)
+        await send(f"这个菜单还没有对应的功能（事件名 {event_key[:40]}），请管理员在飞书开放平台核对菜单配置。")
 
     except Exception:
         log.exception("_handle_bot_menu error event_key=%s", event_key)
