@@ -236,6 +236,11 @@ def only_registered(item: dict) -> bool:
             and bool(item["absorbed_segments"] or not item["segments"] and not item["hash"]))
 
 
+def same_version(item: dict | None, size: int, mtime: float) -> bool:
+    """登记的还是这个版本。两种取时间的办法，末位可能差一点点。"""
+    return bool(item) and item["size"] == size and abs(item["mtime"] - mtime) < 0.001
+
+
 def refresh(project: str, refs: list[str]) -> None:
     """只登记这几份（刚放进来、刚改过，还没轮到下一次扫描的），不走一遍整个工作区。"""
     scope, known = workspace.service_scope(project), {item["ref"]: item for item in db.list_source_items(project)}
@@ -252,7 +257,7 @@ def refresh(project: str, refs: list[str]) -> None:
         except workspace.WorkspaceError:
             continue
         info = SimpleNamespace(st_size=identity[3], st_mtime=identity[2] / 1e9)
-        if item and item["status"] in ("active", "error") and (item["size"], item["mtime"]) == (info.st_size, info.st_mtime):
+        if item and item["status"] in ("active", "error") and same_version(item, info.st_size, info.st_mtime):
             continue
         fields = _read(scope, ref, info, now.astimezone(db.SHANGHAI).date())
         fields.update(scanned_at=_stamp(now), changed_at=_stamp(now), author=owner)
@@ -261,16 +266,15 @@ def refresh(project: str, refs: list[str]) -> None:
 
 
 def open_up(project: str, refs: list[str], *, again: bool = False) -> None:
-    """有人点名要看的：没真的读过的（only_registered），去掉「读过」的记号，从头读。again：读过的也重读。"""
-    scope, wanted, today = workspace.service_scope(project), set(refs), _now().astimezone(db.SHANGHAI).date()
-    for item in db.list_source_items(project):
-        if item["ref"] not in wanted or item["status"] != "active" or not (again or only_registered(item)):
-            continue
-        fields = {"absorbed_segments": [], "extractor_version": ""}
-        if not item["segments"]:
-            fields |= _read(scope, item["ref"], SimpleNamespace(st_size=item["size"], st_mtime=item["mtime"]), today)
+    """有人点名要看的：没真的读过的（only_registered），去掉「读过」的记号，从头读。again：读过的也重读。
+    只改登记，不打开文件，几百份也很快；没取过文字的 PDF 等轮到它时再打开（absorb.read_material）。"""
+    wanted = set(refs)
+    marked = [item["ref"] for item in db.list_source_items(project) if item["ref"] in wanted and item["status"] == "active"
+              and item["absorbed_segments"] and (again or only_registered(item))]
+    if marked:
         with db.transaction(write=True) as conn:
-            db.save_source_item(conn, project, FILE, item["ref"], **fields)
+            for ref in marked:
+                db.save_source_item(conn, project, FILE, ref, absorbed_segments=[], extractor_version="")
 
 
 def content_hash(relative: str, data: bytes, text: str) -> str:

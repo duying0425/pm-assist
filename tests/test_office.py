@@ -142,9 +142,17 @@ class ReadTests(TrackingCase):
         self.put("图纸.pdf", pdf("old drawing"))
         self.pending()
         self.assertTrue(all(map(sources.only_registered, db.list_source_items("719"))))
-        sources.open_up("719", ["图纸.pdf"])
-        self.assertEqual({"图纸.pdf": "# 第 1 页\nold drawing"}, self.pending())
-        self.assertEqual(["方案.docx"], [item["ref"] for item in db.list_source_items("719") if sources.only_registered(item)])
+        sources.open_up("719", ["方案.docx", "图纸.pdf"])               # PDF 等轮到它时才打开
+        self.assertEqual({"方案.docx": "原来就有的"}, self.pending())
+        self.assertEqual(["图纸.pdf"], [item["ref"] for item in db.list_source_items("719") if sources.only_registered(item)])
+        drawing = next(item for item in db.list_source_items("719") if item["ref"] == "图纸.pdf")
+        material = absorb.read_material(workspace.service_scope("719"), drawing)
+        self.assertEqual(["# 第 1 页\nold drawing"], [piece.text for piece in material.pieces])
+        material.done = {piece.sha for piece in material.pieces}
+        absorb.save_absorbed("719", material, self.now)
+        drawing = next(item for item in db.list_source_items("719") if item["ref"] == "图纸.pdf")
+        self.assertFalse(sources.only_registered(drawing))
+        self.assertEqual(0, sources.pending_chars(drawing))
 
     def test_the_first_document_after_a_scan_is_new(self):
         self.file("a.md", "# 甲\n内容")

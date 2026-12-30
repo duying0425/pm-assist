@@ -18,7 +18,7 @@ import quiet
 import settings
 import sources
 import views
-from test_office import word
+from test_office import pdf, word
 from test_tracking import WEDNESDAY, FakeModel, TrackingCase
 
 
@@ -147,7 +147,7 @@ class LookTests(LookingCase):
             db.update_absorb_run(run["id"], status="declined")
         picked, _, (card,) = self.through(paths=["资料", "没有的.md"])
         self.assertEqual((["资料/老协议.doc"], ["没有的.md"]), (picked["cannot"], picked["missing"]))
-        self.assertIn("读不出字的 1 份：《老协议》。", self.words(card))
+        self.assertIn("打不开或者读不出字的 1 份：《老协议》。", self.words(card))
         self.assertIsNone(looking.start(db.get_user("pm"), "719", paths=["没有的.md"])[1])
 
     def test_a_big_workspace_just_checked_is_not_walked_again(self):
@@ -155,12 +155,19 @@ class LookTests(LookingCase):
         self.look()
         db.save_track_state("719", seconds=60)
         self.file("进展.md", "# 进展\n刚放进来的", hours_ago=0)
-        with patch.object(sources, "scan") as scan:
-            picked, _ = looking.start(db.get_user("pm"), "719", paths=["进展.md"])
-            self.assertEqual((["进展.md"], 0), (picked["read"], scan.call_count))
+        walk = AssertionError("对话里不该走一遍大工作区")
+        with patch.object(sources, "scan") as scan, patch.object(looking.workspace, "walk_files", side_effect=walk):
+            picked, run = looking.start(db.get_user("pm"), "719", paths=["进展.md"])
+            self.assertEqual((["进展.md"], []), (picked["read"], picked["missing"]))
+            self.assertEqual((["进展.md"], 0), (looking.prepare(run)["refs"], scan.call_count))
             self.at(WEDNESDAY + timedelta(minutes=20))
-            looking.start(db.get_user("pm"), "719", paths=["进展.md"])
+            _, run = looking.start(db.get_user("pm"), "719", paths=["进展.md"])
+            self.assertEqual(0, scan.call_count)
+            looking.prepare(run)
             self.assertEqual(1, scan.call_count)
+            _, run = looking.start(db.get_user("pm"), "719", paths=["刚放的目录"])       # 上次对的时候还没有：后台再找一遍
+            self.assertIsNotNone(run)
+            self.assertEqual(["刚放的目录"], looking.choose("719", paths=["刚放的目录"])["missing"])
 
     def test_out_of_calls_goes_on_the_next_day(self):
         number = self.todo("温控接口协议发给郑老师")
@@ -182,6 +189,7 @@ class LookTests(LookingCase):
         settings.update("absorb_daily_calls", "1", "admin", project="719")
         with patch.object(absorb, "batch_size", return_value=16000):
             _, _, (card,) = self.through(paths=["甲.md", "乙.md"])
+            self.assertEqual("先看了一部分，还没有要更新的", card["title"])
             self.assertIn("还有 1 份今天看不完，明天接着看，看完告诉你。", self.words(card))
             later, = db.list_absorb_runs(project="719", statuses=("later",))
             self.assertEqual(1, len(later["refs"]))
@@ -189,6 +197,112 @@ class LookTests(LookingCase):
             card, = self.read({})
         self.assertIn("看了 1 份", self.words(card))
         self.assertEqual([], db.list_absorb_runs(project="719", statuses=("later", "queued")))
+
+    def test_old_files_registered_late_are_not_this_weeks(self):
+        """Word 这类 12-30 才第一次登记：登记时间在这一周里，文件其实是以前的。"""
+        self.file("笔记/本周.md", "# 本周\n写了一些", hours_ago=30)
+        self.file("笔记/旧的.md", "# 旧的\n写了一些", hours_ago=24 * 60)
+        self.word("成品/一月的.docx", "一月的方案", hours_ago=24 * 300)
+        self.word("成品/本周改的.docx", "本周的方案", hours_ago=30)
+        sources.scan("719")
+        with db.get_conn() as conn:
+            conn.execute("UPDATE source_items SET first_seen_at='2026-12-01 00:00:00' WHERE ref LIKE '%.md'")
+        picked, run, _ = self.through(date_from="2026-12-24")
+        self.assertEqual({"笔记/本周.md", "成品/本周改的.docx"}, set(picked["read"]))
+        self.assertEqual(["笔记/本周.md", "成品/本周改的.docx"], db.get_absorb_run(run["id"])["refs"])      # 先看笔记
+        self.through(paths=["成品/一月的.docx"])                                  # 点名看过以后也还是旧文件
+        self.assertNotIn("成品/一月的.docx", looking.choose("719", paths=[], date_from="2026-12-24")["seen"])
+        self.at(WEDNESDAY + timedelta(days=1))
+        self.word("成品/二月的函.docx", "以前写的，今天才放进来", hours_ago=24 * 300)
+        self.assertEqual(["成品/二月的函.docx"], looking.start(db.get_user("pm"), "719", paths=[], date_from="2026-12-24")[0]["read"])
+
+    def test_nothing_is_opened_while_the_person_waits(self):
+        self.file("进展.md", "# 进展\n写了一些")
+        self.word("成品/方案.docx", "方案")
+        (self.root / "图纸.pdf").write_bytes(pdf("new drawing"))
+        with patch.object(looking.workspace, "read_bytes", side_effect=AssertionError("对话里不该打开文件")):
+            picked, run = looking.start(db.get_user("pm"), "719", paths=[], date_from="2026-12-24")
+        self.assertEqual({"进展.md", "成品/方案.docx", "图纸.pdf"}, set(picked["read"]))
+        card, = self.read({})
+        self.assertIn("看了 3 份：《", self.words(card))
+        self.assertIn("new drawing", str(self.model.calls[0]))
+
+    def test_a_scan_without_words_is_said_and_not_opened_again(self):
+        (self.root / "扫描件.pdf").write_bytes(pdf(""))
+        self.file("进展.md", "# 进展\n写了一些")
+        sources.scan("719")
+        _, _, (card,) = self.through(paths=["扫描件.pdf", "进展.md"])
+        self.assertIn("看了 1 份：《进展》。", self.words(card))
+        self.assertIn("打不开或者读不出字的 1 份：《扫描件》。", self.words(card))
+        self.assertEqual((["扫描件.pdf"], []), tuple(looking.choose("719", paths=["扫描件.pdf"])[key] for key in ("cannot", "read")))
+
+    def big(self):
+        """一批一天看不完的：聊天、平常的目录、成批导出的目录。一天 8 次，留 5 次判断做没做完，每次读一份。"""
+        self.file("聊天.md", "# 聊天\n" + "说了一些。" * 500, hours_ago=100)
+        self.word("平常/方案.docx", "方案写了一些。" * 350, hours_ago=90)
+        for number in range(6):
+            self.word(f"成批/{number}.docx", f"第 {number} 份导出。" * 300, hours_ago=30)
+        settings.update("absorb_daily_calls", "10", "admin", project="719")
+        for name, value in (("BIG_BATCH", 2500), ("LOOK_SPARE", 2)):
+            patcher = patch.object(absorb, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(absorb, "batch_size", return_value=2500)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_too_much_for_a_day_starts_with_what_people_wrote(self):
+        self.big()
+        sources.scan("719")
+        opened, read = [], absorb.read_material
+        with patch.object(absorb, "read_material", side_effect=lambda scope, item, **kw: opened.append(item["ref"]) or read(scope, item, **kw)):
+            _, run, (card,) = self.through(date_from="2026-12-24")
+        self.assertEqual(["聊天.md", "平常/方案.docx"], opened[:2])
+        self.assertLess(len(opened), 6)                                     # 今天轮不到的不打开
+        self.assertEqual("先看了一部分，还没有要更新的", card["title"])
+        self.assertIn("明天接着看", self.words(card))
+        self.assertTrue(quiet.plain(self.words(card)))
+        self.assertEqual(2, absorb.usage_left("719")["calls"])                 # 给当天别的事留的
+        number = self.todo("寄样件")
+        self.file("样件.md", "# 样件\n样件已经寄出")
+        _, _, (card,) = self.through(update(number, "status", "done", "样件.md", "样件已经寄出"), paths=["样件.md"])
+        self.assertEqual("看完了，719 有 1 件事看起来可以关了", card["title"])
+        later, = db.list_absorb_runs(project="719", statuses=("later",))
+        self.assertTrue(all(ref.startswith("成批/") for ref in later["refs"]), later["refs"])
+        self.at(WEDNESDAY + timedelta(hours=19))
+        while db.list_absorb_runs(project="719", statuses=("later",)):
+            card = self.read({}, {})[-1]
+            self.at(self.now + timedelta(days=1))
+        self.assertEqual("看完了，没有要更新的", card["title"])
+        self.assertEqual([], looking.choose("719", paths=[], date_from="2026-12-24")["read"])
+
+    def test_stop_when_told(self):
+        self.big()
+        user = db.get_user("pm")
+        self.through(date_from="2026-12-24")
+        self.assertEqual(1, looking.stop(user, "719"))
+        self.assertEqual([], db.list_absorb_runs(project="719", statuses=("later", "queued")))
+        self.assertEqual(0, looking.stop(user, "719"))
+        self.at(WEDNESDAY + timedelta(days=1))
+        _, run = looking.start(user, "719", paths=["成批"])
+        real = absorb.read_batch
+
+        async def told_to_stop(*args, **kwargs):
+            looking.stop(user, "719")
+            return await real(*args, **kwargs)
+        with patch.object(absorb, "read_batch", side_effect=told_to_stop) as batches:
+            card, = self.read({})
+        self.assertEqual(1, batches.call_count)
+        self.assertIn("份按你说的不看了。", self.words(card))
+        self.assertEqual([], db.list_absorb_runs(project="719", statuses=("later", "queued")))
+
+    def test_no_calls_left_the_next_morning_waits_quietly(self):
+        self.big()
+        self.through(date_from="2026-12-24")
+        self.at(WEDNESDAY + timedelta(hours=19))
+        db.add_absorb_run("719", refs=[], status="done", calls=10, day="2026-12-31")
+        self.assertEqual([], self.read({}))
+        self.assertEqual(1, len(db.list_absorb_runs(project="719", statuses=("later",))))
 
     def test_people_and_replaced_decisions_are_asked_too(self):
         old = db.add_fact("decision", "样件用钢制外壳", "", project="719")
@@ -271,6 +385,17 @@ class TalkTests(LookingCase):
         self.assertEqual((1, ["本周/进展.md"], 0), (told["reading"], told["files"], told["already_read"]))
         self.assertIn("看完系统发卡片", told["note"])
         self.assertEqual(1, len(self.read()))
+
+    def test_a_lot_to_read_says_how_long_and_can_be_stopped(self):
+        LookTests.big(self)
+        self.say("看一下一周内更新的文档", reply(calls=[("look_through", {"date_from": "2026-12-24"})]), reply("约 8 份，要看几天。"))
+        told, = self.told()
+        self.assertEqual((8, "成批", 6), (told["reading"], told["folders"][0]["path"], told["folders"][0]["files"]))
+        self.assertGreater(told["days"], 1)
+        self.assertIn(f"大约要 {told['days']} 天看完", told["note"])
+        self.say("不用看了", reply(calls=[("look_through", {"stop": True})]), reply("好，不看了。"))
+        self.assertEqual(1, self.told()[-1]["stopped"])
+        self.assertEqual([], self.read())
 
     def test_look_through_needs_a_scope_and_something_in_it(self):
         self.say("看一下", reply(calls=[("look_through", {}), ("look_through", {"paths": ["没有"]})]), reply("要看哪些？"))

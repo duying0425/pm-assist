@@ -263,10 +263,11 @@ def _look_offer(ctx: Ctx) -> bool:
 @tool("look_through",
       "用户让你看一批资料时用（「看一下这周更新的文档」「把这个目录过一遍」「看看昨天的微信」）：后台带着已经记着的待办、风险、分工"
       "逐份读，读完系统发一张卡片，要更新的、新读到的逐条问用户。范围用 date_from（某天以后更新的）或 paths（文件或目录，"
-      "用 find_files、list_directory 返回的路径），可以都给。新旧文件都能读，读过又没改过的不重读。",
+      "用 find_files、list_directory 返回的路径），可以都给。新旧文件都能读，读过又没改过的不重读。用户说不用看了，填 stop。",
       {"date_from": {**_DATE, "description": "这一天以后新放进来或改过的，YYYY-MM-DD"},
        "paths": {"type": "array", "maxItems": 50, "items": {"type": "string"}, "description": "只看这些文件或目录"},
-       "again": {"type": "boolean", "description": "用户明确要求重新看时填 true：读过的也重读"}, "project": _PROJECT},
+       "again": {"type": "boolean", "description": "用户明确要求重新看时填 true：读过的也重读"},
+       "stop": {"type": "boolean", "description": "用户说不用看了、别看了时填 true：还没看完的不再看"}, "project": _PROJECT},
       offer=_look_offer, parallel=False, limit=4000,
       avoid="用户问的是某份文件写了什么、一两份就够的，用 read_document 读完直接答。")
 def look_through(args, ctx):
@@ -274,6 +275,11 @@ def look_through(args, ctx):
     project = resolve_project(ctx, args.get("project"), files=True, user=user)
     if not quiet.enabled(project) or not access.can_manage_absorb(user, project):
         raise ToolError("no_permission", f"项目「{project}」不能这样看。", "用 find_files 找文件，用 read_document 逐份读。")
+    if args.get("stop") is True:
+        stopped = looking.stop(user, project)
+        _trace(ctx, f"look_through(停) → {stopped} 次")
+        return {"stopped": stopped, "note": "还没看的不看了，正在看的看完手上这一批就停。已经问出来的几件还在，照常可以答。" if stopped else
+                "现在没有正在看的。"}
     date_from = _day(args.get("date_from"), "date_from") or ""
     paths = [path for raw in args.get("paths") or [] if (path := str(raw).strip().removeprefix("./").strip("/"))]
     if not date_from and not paths:
@@ -285,12 +291,19 @@ def look_through(args, ctx):
     if not run:
         raise ToolError("not_found", "这个范围里没有读得出字的资料。", "用 find_files 看看这个范围里有什么，或把范围放宽。")
     _trace(ctx, f"look_through({date_from} {_listed(paths, 4)}) → 要读 {len(run['refs'])} 份，读过的 {len(picked['seen'])} 份")
+    days = absorb.look_days(project, run["planned_chars"])
     when = ("今天能读的次数已经用完，明天接着看，看完系统发卡片。" if run["status"] == "later" else
-            "已经在后台看了，看完系统发卡片。" if run["refs"] else "这些都看过了，没有新内容；还没定的几件马上发卡片列出来。")
+            "已经在后台看了，看完系统发卡片。" if run["refs"] else
+            "这些都看过了，没有新内容；还没定的几件马上发卡片列出来。" if picked["seen"] else
+            "还没看到这个范围里有文件，后台先找一遍刚放进来的，找到就看，结果发卡片。")
+    if days > 1:
+        when += (f"这一批很多，大约要 {days} 天看完：先看聊天、笔记和平常的目录，成批的文件排在后面，每天看完一部分就发一次卡片。"
+                 "把总份数、大约几天、大头在哪个目录（folders）告诉用户，并说一句：只想看哪个目录、或者不用看了，说一声就行。")
     return {"reading": len(run["refs"]), "files": run["refs"][:10], "chars": run["planned_chars"], "already_read": len(picked["seen"]),
+            **({"days": days, "folders": looking.folders(picked["sizes"])} if days > 1 else {}),
             "cannot_read": run["look"]["cannot"][:10], "kept_out": picked["kept"], "not_found": picked["missing"],
             "note": when + "答复用一两句话说在看哪些、多少份，看完会发卡片逐条问、没有要更新的也会说一声。"
-                           "不要说已经看完，不要猜内容，也不用再逐份读一遍。"}
+                           "份数是按文件名和日期数的，说「大约」。不要说已经看完，不要猜内容，也不用再逐份读一遍。"}
 
 
 @tool("search_text",
