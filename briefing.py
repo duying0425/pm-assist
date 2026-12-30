@@ -620,10 +620,12 @@ async def _send(open_id: str, slot: str, items: list[dict], now: datetime) -> bo
     return True
 
 
-async def send_look(user: dict, run_id: int, rows: list[dict], said: str, told: list[dict] = ()) -> bool:
-    """对话里让看的资料看完了（looking.py）：要定的逐条列出来，再列自己改好的（told），看了哪些写在最后。本人在等，不避开免打扰时段。"""
+async def send_look(user: dict, run_id: int, rows: list[dict], said: str, told: list[dict] = (), part: bool = False) -> bool:
+    """对话里让看的资料看完了（looking.py）：要定的逐条列出来，再列自己改好的（told），看了哪些写在最后。part：还没看完。
+    本人在等，不避开免打扰时段。"""
     now = datetime.now(timezone.utc).astimezone(db.SHANGHAI)
-    sent = await _send(user["open_id"], f"{LOOK}{run_id}", [*_entries(rows), *_told(told), {"kind": SAYS, "text": said}], now)
+    sent = await _send(user["open_id"], f"{LOOK}{run_id}", [*_entries(rows), *_told(told),
+                                                            {"kind": SAYS, "text": said, **({"part": 1} if part else {})}], now)
     await asyncio.to_thread(db.mark_candidates_pushed, [row["id"] for row in (*rows, *told)], now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
     return sent
 
@@ -745,9 +747,12 @@ def card(row: dict, *, opened: int | None = None) -> dict:
             blocks.append(views.actions([views.button("都记下来" if easy == left else f"进展和改动都记下来（{easy} 处）",
                                                       {"action": "brief_all", "b": row["id"], "i": 0}, "primary")]))
         looked, asked = row["slot"].startswith(LOOK), any(map(asks, row["items"]))
-        title = (f"{'看完了，' if looked else ''}{about}有 {left} 件事看起来可以关了" if left and not easy else
-                 f"{'看完了' if looked else '读了新资料'}，{about}有 {left} 处要跟你对一下" if left else
-                 f"✅ {about}处理好了" if asked else f"看完了，{about}更新了 {told} 处" if told else "看完了，没有要更新的")
+        part = any(entry.get("part") for entry in row["items"])
+        seen = "先看了一部分" if part else "看完了"
+        title = (f"{f'{seen}，' if looked else ''}{about}有 {left} 件事看起来可以关了" if left and not easy else
+                 f"{seen if looked else '读了新资料'}，{about}有 {left} 处要跟你对一下" if left else
+                 f"✅ {about}处理好了" if asked else f"{seen}，{about}更新了 {told} 处" if told else
+                 f"{seen}，{'还' if part else ''}没有要更新的")
         return views.card(title, blocks, tone="blue" if left else "green")
     if not left and told and not any(map(asks, row["items"])):
         return views.card(f"{hello}，{about}更新了 {told} 处", blocks, tone="blue")

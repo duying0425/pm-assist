@@ -121,6 +121,7 @@ _CONFLICT_ITEMS = 10      # 一次吸收最多回源核对几条冲突
 _STALE_DAYS = 30          # 自省：多久没更新算久未更新
 MAX_UPDATES = 30          # 无感支持的项目：一次最多提几条已有条目的变化（新增的另算，见 MAX_CHANGES）
 BIG_BATCH = 100000        # 无感支持的项目积压多时，一次最多读多少字
+LOOK_SPARE = 3            # 让看的太多、要看好几天的，每天留几次给当天别的事
 
 STATUS_TEXT = {"pending": "待确认", "queued": "排队中", "later": "明天接着读", "running": "进行中", "done": "已完成",
                "declined": "今天不吸收", "expired": "已过期", "failed": "失败"}
@@ -180,6 +181,19 @@ def usage_left(project: str, now: datetime | None = None) -> dict:
     return {"calls": max(limit - used["calls"], 0),
             "chars": max(DAILY_CHARS.get(project=project) - used["chars"], 0),
             "used_calls": used["calls"], "used_chars": used["chars"]}
+
+
+def look_calls(project: str, chars: int) -> int:
+    """有人让看的这一批（chars 字），今天可以用几次。一天看不完的留几次给当天别的事，不然下一句「看一下」要等到明天。"""
+    left, need = usage_left(project)["calls"], math.ceil(chars / BIG_BATCH)
+    return left - LOOK_SPARE if left > LOOK_SPARE and need > DAILY_CALLS.get(project=project) - quiet.JUDGE_CALLS.get(project=project) else left
+
+
+def look_days(project: str, chars: int) -> int:
+    """这一批大约要看几天，今天算一天。"""
+    need, today = math.ceil(chars / BIG_BATCH), look_calls(project, chars)
+    daily = max(DAILY_CALLS.get(project=project) - quiet.JUDGE_CALLS.get(project=project) - LOOK_SPARE, 1)
+    return 1 + math.ceil(max(need - today, 0) / daily)
 
 
 def request(project: str, *, requested_by: str = "", prefix: str = "", include_history: bool = False,
@@ -948,8 +962,12 @@ def read_material(scope, item: dict, *, everything: bool = False) -> Material:
     data = workspace.read_bytes(scope, item["ref"])
     absorbed = set() if everything else {sha for sha, _ in item["absorbed_segments"]}
     text = workspace.extract_text(item["ref"], data)
+    found = sources.read_segments(scope.project["name"], item["ref"], text, everything=everything)
+    if not item["hash"]:        # 以前只登记了名字（PDF）：现在才知道写的是哪天
+        day = max((segment.day for segment in found), default="") or sources.material_date(item["ref"], text, item["mtime"], _today()).isoformat()
+        item = {**item, "source_date": day, "hash": sources.content_hash(item["ref"], data, text)}
     segments, pieces, seen = [], [], set()
-    for segment in sources.read_segments(scope.project["name"], item["ref"], text, everything=everything):
+    for segment in found:
         sha, chars = sources.fingerprint(segment.text)
         if not sha:
             continue
@@ -961,31 +979,48 @@ def read_material(scope, item: dict, *, everything: bool = False) -> Material:
     return Material(item, sources.content_hash(item["ref"], data, text), identity[3], identity[2] / 1e9, segments, pieces)
 
 
-def _load(scope, run: dict, now: datetime) -> tuple[list[Material], int]:
-    """Read the planned files as they are now. Returns (materials with unread paragraphs, files skipped)."""
+@dataclass
+class Loaded:
+    materials: list[Material] = field(default_factory=list)     # 有没读过的段落的
+    skipped: int = 0
+    blank: list[str] = field(default_factory=list)      # 打不开，或者打开了没有字的
+    later: list[str] = field(default_factory=list)      # 今天轮不到，还没打开的
+
+
+def _load(scope, run: dict, now: datetime, enough: int | None = None) -> Loaded:
+    """Read the planned files as they are now. With `enough`, stop opening files once that many characters are
+    loaded: a look at hundreds of files opens each day only what that day can read."""
     registered = {item["ref"]: item for item in db.list_source_items(run["project"])}
     settled = now.timestamp() - SETTLE_HOURS.get() * 3600
-    daily = not run["requested_by"]
-    materials, skipped = [], 0
-    for ref in run["refs"]:
+    daily, out, chars = not run["requested_by"], Loaded(), 0
+    materials = out.materials
+    for number, ref in enumerate(run["refs"]):
+        if enough is not None and chars >= enough:
+            out.later = run["refs"][number:]
+            break
         item = registered.get(ref)
         if not item or item["status"] != "active" or not sources.readable(run["project"], ref):
-            skipped += 1
+            out.skipped += 1
+            out.blank.append(ref)
             continue
         try:
             material = read_material(scope, item)
         except workspace.WorkspaceError as exc:
             log.info("absorb skipped project=%s ref=%s: %s", run["project"], ref, exc)
-            skipped += 1
+            out.skipped += 1
+            out.blank.append(ref)
             continue
         if daily and material.mtime > settled:
-            skipped += 1  # 确认后又改过、还在编辑：明天再读
+            out.skipped += 1  # 确认后又改过、还在编辑：明天再读
             continue
         if material.pieces:
             materials.append(material)
+            chars += sum(piece.chars for piece in material.pieces)
         else:
             save_absorbed(run["project"], material, now)  # 只改了排版：记为已吸收，不调模型
-    return materials, skipped
+            if not material.segments:
+                out.blank.append(ref)
+    return out
 
 
 def _pack(materials: list[Material], *, batch_chars: int, chars_left: int,
@@ -1027,7 +1062,7 @@ def save_absorbed(project: str, material: Material, now: datetime) -> None:
     kept = [[sha, chars] for sha, chars in material.segments if sha in absorbed]
     complete = len(kept) == len(material.segments)
     fields = {"absorbed_segments": kept, "size": material.size, "mtime": material.mtime, "hash": material.hash,
-              "segments": material.segments}
+              "segments": material.segments, "source_date": material.item["source_date"]}
     if not untouched:           # 登记时就有的 Word 这类只读了改动的几段，原来那些还是没读过（sources.only_registered）
         fields["extractor_version"] = material.item["extractor_version"] = EXTRACTOR_VERSION
     if complete:
@@ -1142,8 +1177,12 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
                                            ("calls", "chars", "prompt_tokens", "completion_tokens")})
 
     scope = await asyncio.to_thread(workspace.service_scope, project)
-    left = await asyncio.to_thread(usage_left, project, now)
-    materials, skipped = await asyncio.to_thread(_load, scope, run, now)
+    left, enough = await asyncio.to_thread(usage_left, project, now), None
+    if run["look"]:
+        left["calls"] = min(left["calls"], await asyncio.to_thread(look_calls, project, run["planned_chars"]))
+        enough = min(left["chars"], left["calls"] * BIG_BATCH)
+    loaded = await asyncio.to_thread(_load, scope, run, now, enough)
+    materials = loaded.materials
     batches, left_out = _pack(materials, batch_chars=batch_size(project, materials, left["calls"]), chars_left=left["chars"],
                               calls_left=left["calls"])
     owner = await asyncio.to_thread(sources.project_owner, project)
@@ -1153,6 +1192,8 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
     calls_left = left["calls"]
     queue = list(batches)
     while queue and calls_left > 0:
+        if run["look"] and (await asyncio.to_thread(db.get_absorb_run, run["id"]))["look"].get("stop"):
+            break               # 中途说不用看了（looking.stop）
         batch = queue.pop(0)
         calls_left -= 1
         result = await read_batch(project, batch, origin=ORIGIN, author=author, today=today, now=now,
@@ -1183,19 +1224,21 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
         stats["conflicts"] += len(ids)
         stats["dropped"] += len(rejected)
     stats["files_done"] = sum(1 for m in materials if len(m.item["absorbed_segments"]) == len(m.segments))
-    stats["deferred"] = len(materials) - stats["files_done"] + skipped
-    unread = [m.item["ref"] for m in materials if len(m.item["absorbed_segments"]) < len(m.segments)]
+    stats["deferred"] = len(materials) - stats["files_done"] + loaded.skipped + len(loaded.later)
+    unread = [m.item["ref"] for m in materials if len(m.item["absorbed_segments"]) < len(m.segments)] + loaded.later
     error = "；".join(dict.fromkeys(errors))[:300]
-    if left_out and not left["calls"]:
+    if (left_out or loaded.later) and not left["calls"]:
         error = (error + "；" if error else "") + "今日调用额度已用完"
     await asyncio.to_thread(db.update_absorb_run, run["id"], status="done", finished_at=_stamp(_now()),
                             error=error, **stats)
     log.info("absorb run=%s project=%s %s new=%d", run["id"], project, stats, len(new_ids))
-    return {**stats, "ids": new_ids, "error": error, "unread": unread, "out_of_calls": bool(left_out)}
+    return {**stats, "ids": new_ids, "error": error, "unread": unread, "blank": loaded.blank,
+            "out_of_calls": bool(left_out or loaded.later)}
 
 
 # ── 排队、执行、确认卡 ─────────────────────────────────────────
 
+BEFORE_LOOK: Callable[[dict], dict] | None = None  # looking.py 注入：有人让看的那次，动手前把要读的找齐、排好先后
 AFTER_LOOK: Callable[[dict, dict], Awaitable[None]] | None = None  # looking.py 注入：(run, 结果)，有人让看的那次读完了
 NOTIFY: Callable[[str, dict], Awaitable[None]] | None = None  # main 注入：(open_id, card) 私聊发卡
 UPDATE: Callable[[str, dict], Awaitable[bool]] | None = None  # main 注入：(message_id, card) 原地更新卡片
@@ -1219,6 +1262,8 @@ async def run_next(*, model_call: ModelCall | None = None) -> dict | None:
     if not run:
         return None
     try:
+        if run["look"] and BEFORE_LOOK:
+            run = await asyncio.to_thread(BEFORE_LOOK, run)
         result = await execute(run, model_call=model_call)
     except workspace.WorkspaceError as exc:
         result = {"ids": [], "error": str(exc)}
