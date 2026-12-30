@@ -265,6 +265,18 @@ class AnswerTests(TalkCase):
         return self.say(text, reply(calls=[("answer_unconfirmed", {"items": [
             {"id": number, "decision": decision} for number, decision in items]})]), reply(said))
 
+    def test_numbers_of_people_are_not_shown(self):
+        number, company = db.add_org_unit("person", "周启明"), db.add_org_unit("company", "启明大学")
+        ref = f"P{number}"
+        for said, shown in ((f"找周启明（{ref}）。", "找周启明。"), (f"**周启明**（{ref}，测试）负责", "**周启明**（测试）负责"),
+                            (f"周启明（测试、{ref}）", "周启明（测试）"), (f"- {ref} 周启明：测试", "- 周启明：测试"), (f"问周启明 {ref}", "问周启明"),
+                            (f"{ref} 级问题", f"{ref} 级问题"), (f"周启明说接口（{ref}）", f"周启明说接口（{ref}）"),
+                            (f"启明大学（P{company}）", f"启明大学（P{company}）"), (f"周启明（{ref}0）", f"周启明（{ref}0）")):
+            with self.subTest(said):
+                self.assertEqual(shown, self.say("测试找谁", reply(said)).reply)
+        settings.update("quiet_support", "0", "admin", project="719")
+        self.assertEqual(f"找周启明（{ref}）。", self.say("测试找谁", reply(f"找周启明（{ref}）。")).reply)
+
     def test_one_sentence_settles_what_was_asked(self):
         todo = self.todo("寄样件图", "2027-02-01")
         yes, no = self.heard("寄样品"), self.heard("开评审会")

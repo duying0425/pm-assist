@@ -23,6 +23,7 @@ import looking
 import marks
 import memory
 import onboarding
+import people
 import quiet
 import views
 
@@ -195,6 +196,8 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
         suggestions = [item for item in (extract_suggestions(clean) or [])
                        if isinstance(item, dict) and "meeting_item_id" not in item]
     clean = strip_suggestions(clean)
+    if quiet.enabled(project):
+        clean = await asyncio.to_thread(people.without_numbers, clean)
     if result and result.memory_notes:
         clean = clean.rstrip() + "\n\n" + marks.MEMORY + "\n" + "\n".join(result.memory_notes)
     staff = role in ("pm", "super_admin")

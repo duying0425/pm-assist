@@ -43,6 +43,27 @@ def _person_names(person: dict, registered: dict | None) -> set[str]:
     return names
 
 
+_NUMBER = re.compile(r"(?<![0-9A-Za-z])#?P(\d+)(?![0-9A-Za-z])")
+
+
+def without_numbers(text: str) -> str:
+    """去掉写给人看的话里人员的内部编号：「张工（P12）」「P12 张工」只留名字。编号和旁边的名字对得上才去掉，「P1 级问题」照旧。"""
+    for number in set(_NUMBER.findall(text)):
+        person = db.get_org_unit(int(number))
+        if not person or person["type"] != "person":
+            continue
+        name = rf"(?:{'|'.join(map(re.escape, sorted(_person_names(person, None), key=len, reverse=True)))})\**"
+        number = rf"#?P{number}(?![0-9A-Za-z])"
+
+        def bracket(found: re.Match) -> str:
+            rest = [part for part in re.split(r"[，,、；;]", found[3]) if not re.fullmatch(rf"\s*{number}\s*", part)]
+            return found[1] + (f"{found[2]}{'，'.join(rest).strip()}{found[4]}" if rest else "")
+        text = re.sub(rf"({name})\s*([（(])([^（()）\n]*{number}[^（()）\n]*)([）)])", bracket, text)
+        text = re.sub(rf"{number}\s*[:：]?\s*(\**{name})", r"\1", text)
+        text = re.sub(rf"({name})\s*{number}", r"\1", text)
+    return text
+
+
 # ── 姓名：规范化与索引。资料分拣、检索、负责人归属共用，不认识任何资料类型 ──
 
 HONORIFICS = settings.define(
