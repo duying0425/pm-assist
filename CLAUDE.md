@@ -731,7 +731,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_morning_report` | 查看早报 | pm+ |
 | `admin_users` | 人员信息 | member+ |
 
-> 快捷菜单事件无 chat_id，`view_*` 使用发起人 open_id 作为 chat_id，项目按用户绑定解析（super_admin 无绑定时查全量；未绑定的非管理员提示先绑定，不查任何项目）。
+> 快捷菜单事件无 chat_id，`view_*` 使用发起人 open_id 作为 chat_id，项目按用户绑定解析（super_admin 无绑定时查全量；未绑定的非管理员提示先绑定，不查任何项目）。事件名对不上、处理出错或卡片发送失败时都会回一句话（v1.39.1），不会没有反应。
 
 ## 飞书卡片模板清单
 
@@ -749,11 +749,11 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | 1 | 通用 Markdown 文本 / 占位 | `build_md_card(text, title, color)` `build_thinking_card()` | AI回复/命令响应/思考中占位 |
 | 4 | 注册审批 | `build_approval_card(open_id, name, role, project)` | 用户 /join 申请 |
 | 7 | Fact 详情（通用只读） | `build_fact_show_card(fact)` | `view_fact_detail` action |
-| 8 | 风险列表 | `build_risk_list_card(rows)` | `/risk list` |
+| 8 | 风险列表 | `build_risk_list_card(rows, status_filter, page=, again=)` | `/risk list`、菜单；三种列表都由 `ledger_cards.list_card` 查和画，每页 `feishu.LIST_PAGE`（20）条 |
 | 9 | 风险详情 | `build_risk_show_card(fact, open_todos)` | 卡片8点击"详情" / `/risk show`；底部含「🔗 在后台编辑」链接 |
-| 10 | 待办列表 | `build_todo_list_card(rows)` | `/todo list` |
+| 10 | 待办列表 | `build_todo_list_card(rows, page=, again=)` | `/todo list`、菜单；分页同卡片8 |
 | 11 | 待办详情 | `build_todo_show_card(todo, source_fact, plan_fact)` | 卡片10点击"详情" / `/todo show`；底部含「🔗 在后台编辑」链接 |
-| 12 | 里程碑列表 | `build_milestone_list_card(rows)` | `/schedule list`；每条附带「详情」按钮 |
+| 12 | 里程碑列表 | `build_milestone_list_card(rows, page=, again=)` | `/schedule list`、菜单；每条附带「详情」按钮，分页同卡片8 |
 | 13 | 里程碑详情 | `build_milestone_show_card(fact, open_todos)` | `/schedule show`；底部含「🔗 在后台编辑」链接 |
 | 14 | AI 澄清问题 | `build_clarify_card(question, opts, chat_id, sender_open_id)` | 解析到 `===CLARIFY===` 块 |
 | 15 | 早报 | `build_morning_report_card(project_name, status_text, review_text, today, extra=)` | 定时09:00 / `/review run` / `/status run` |
@@ -786,6 +786,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 | `view_risk_detail` | 原地更新为卡片9 |
 | `view_todo_detail` | 原地更新为卡片11 |
 | `view_fact_detail` | 原地更新为卡片7 |
+| `list_page` | 列表卡 8、10、12 的「上一页」「下一页」：`value` 带 `list`（todo / risk / milestone）、`project`、`page` 和查询条件，按点按钮的人现在的权限重新查，原地换页 |
 | `clarify_option` | 原地占位 + 异步 `_clarify_and_respond` |
 | `agent_continue` / `agent_decline` | `value` 带 `continuation_id`。提问人同意后卡片回执，后台续跑并在原会话发送新消息。拒绝后原卡更新为已结束。越权、过期、重复点击只回 toast |
 | `absorb_start` / `absorb_decline` | `value` 带 `run`。项目 PM 或管理员可点，额度用完不排队；开始后排队执行，完成后原卡更新为结果、点击人立即收到待审建议；过期、已处理只回 toast 并显示当前状态 |
@@ -845,6 +846,7 @@ INTAKE_STORE_DIR=/home/duyingfang/pm-assist/data/intake
 - `待审批` 是另一回事：账号注册和加入项目的申请。
 
 ## 已知坑
+- **飞书一张卡最多 200 个元素、约 30 KB**：带 `tag` 的都按元素算（分栏、文字、按钮和按钮上的字），超过时整张发送失败。列表卡每条占 8 个，25 条就到顶；会随条数变长的卡片要分页或截断，测试用 `bootstrap_cards._elements` 和 `feishu.card_bytes` 量
 - SSH 登录用 `duyingfang` 而非 `root`
 - 飞书卡片回调响应 body 必须包含 `card.type="raw"` 和 `data` 包装层
 - APScheduler 的定时任务在服务重启后重新注册，若服务在 09:00 后重启，当天洗盘+早报会跳过（次日才补跑）

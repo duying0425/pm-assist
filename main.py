@@ -38,6 +38,7 @@ import handover
 import intake
 import key_check
 import ledger
+import ledger_cards
 import feeds
 import mcp_server
 import memory
@@ -588,11 +589,14 @@ async def handle_message(event: dict):
         log.exception("handle_message error")
 
 
+_MENU_FAILED = "刚才点的菜单没能给出结果，请稍后再试；一直不行请告诉管理员。"
+
+
 async def _handle_bot_menu(event: dict):
     """处理机器人快捷菜单点击事件（application.bot.menu_v6）。"""
+    feishu_open_id = event.get("operator", {}).get("operator_id", {}).get("open_id", "")
+    event_key = event.get("event_key", "")
     try:
-        feishu_open_id = event.get("operator", {}).get("operator_id", {}).get("open_id", "")
-        event_key = event.get("event_key", "")
         if not feishu_open_id or not event_key:
             return
         open_id = accounts.from_feishu(feishu_open_id)
@@ -714,13 +718,14 @@ async def _handle_bot_menu(event: dict):
             await send(card)
             return
 
-        # 管理员专用
-        if user_role != "super_admin":
-            await send("无权限：此操作仅限管理员使用。")
-            return
+        # 后台菜单的事件名填错了，或者菜单比程序新：说一声，不要没有反应
+        log.warning("bot_menu unknown event_key=%s", event_key)
+        await send(f"这个菜单还没有对应的功能（事件名 {event_key[:40]}），请管理员在飞书开放平台核对菜单配置。")
 
     except Exception:
-        log.exception("_handle_bot_menu error event_key=%s", event.get("event_key", ""))
+        log.exception("_handle_bot_menu error event_key=%s", event_key)
+        with suppress(Exception):      # 点了没反应分不清是没点到还是出错了，说一声
+            await feishu.send_reply_to_user(feishu_open_id, _MENU_FAILED, FEISHU_APP_ID, FEISHU_APP_SECRET)
 
 
 def _resolve_project(chat_id: str, user: dict, chat_type: str = "group") -> str | None:
@@ -1394,12 +1399,12 @@ def _handle_todo(text: str, principal: ops.Principal) -> str | dict:
     try:
         if sub == "list":
             kind = parts[1].lower() if len(parts) > 1 else ""
-            args = {"status": "all" if kind == "all" else "open", "sort": "kind", "limit": 500}
+            filters = {"status": "all" if kind == "all" else "open"}
             if kind in ("risk", "plan") and len(parts) > 2:
                 if not parts[2].isdigit():
                     return "ID 必须是数字"
-                args.update(status="all", **{"source_fact_id" if kind == "risk" else "plan_id": int(parts[2])})
-            return feishu.build_todo_list_card(ops.call("todo.query", args, principal)["items"])
+                filters = {"status": "all", "source_fact_id" if kind == "risk" else "plan_id": int(parts[2])}
+            return ledger_cards.list_card("todo", filters, principal)
 
         # done/cancel 后面不是编号时按新建待办处理（如「/todo done 清单整理」）
         if len(parts) >= 2 and (sub in ("show", "update") or (sub in ("done", "cancel") and parts[1].isdigit())):
@@ -1727,9 +1732,7 @@ def _handle_schedule(args: list[str], principal: ops.Principal) -> str | dict:
     try:
         if sub == "list":
             status = "all" if len(args) > 1 and args[1].lower() == "all" else "active"
-            found = ops.call("fact.query", {"type": "milestone", "status": status, "sort": "kind", "limit": 500},
-                             principal)
-            return feishu.build_milestone_list_card(found["items"])
+            return ledger_cards.list_card("milestone", {"status": status}, principal)
         if sub == "show" and len(args) >= 2:
             if not args[1].isdigit():
                 return "ID 必须是数字"
@@ -1748,9 +1751,7 @@ def _handle_admin_risk(args: list[str], principal: ops.Principal) -> str | dict:
     try:
         if sub == "list":
             asked = args[1] if len(args) > 1 else "open"
-            found = ops.call("fact.query", {"dimension": "risk", "status": _RISK_STATUS.get(asked, asked),
-                                            "sort": "kind", "limit": 500}, principal)
-            return feishu.build_risk_list_card(found["items"], asked)
+            return ledger_cards.list_card("risk", {"status": _RISK_STATUS.get(asked, asked)}, principal)
 
         if sub in ("show", "close", "reopen", "owner") and len(args) >= 2:
             if not args[1].isdigit():
