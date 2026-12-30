@@ -535,13 +535,48 @@ _ACTION_LABELS = {
 
 # ── 结构化查询卡片 builder ────────────────────────────────────
 
-def build_risk_list_card(rows: list, status_filter: str = "open") -> dict:
-    """/risk list 结构化卡片，每条附带「详情」按钮。"""
+# 飞书一张卡最多 200 个元素（文字、按钮、分栏都算），超过整张发不出去；列表每条占 8 个，一页 20 条留有余量。
+LIST_PAGE = 20
+
+
+def list_pages(total: int) -> int:
+    return max(1, -(-total // LIST_PAGE))
+
+
+def _list_page(rows: list, page: int) -> tuple[list, int]:
+    """(这一页的条目, 实际页号)：页号从 0 起，超出范围时取最近的一页（翻页时条目可能已经少了）。"""
+    page = min(max(page, 0), list_pages(len(rows)) - 1)
+    return rows[page * LIST_PAGE:(page + 1) * LIST_PAGE], page
+
+
+def _list_title(text: str, total: int, page: int) -> str:
+    pages = list_pages(total)
+    return f"{text} · 第 {page + 1}/{pages} 页" if pages > 1 else text
+
+
+def _list_nav(total: int, page: int, again: dict | None) -> list[dict]:
+    """「上一页」「下一页」。again 是重新查这份列表要的参数（ledger_cards.turn_page），随按钮带回来。"""
+    pages = list_pages(total)
+    if pages == 1:
+        return []
+    if again is None:      # 调用方不支持翻页：至少说清没列全
+        return [_md(f"还有 {total - LIST_PAGE} 条没有列出。")]
+
+    def button(text: str, to: int) -> dict:
+        return {"tag": "button", "text": {"tag": "plain_text", "content": text}, "type": "default",
+                "value": {"action": "list_page", **again, "page": to}}
+    buttons = ([button("上一页", page - 1)] if page else []) + ([button("下一页", page + 1)] if page + 1 < pages else [])
+    return [{"tag": "hr"}, _button_row(buttons)]
+
+
+def build_risk_list_card(rows: list, status_filter: str = "open", *, page: int = 0, again: dict | None = None) -> dict:
+    """/risk list 结构化卡片，每条附带「详情」按钮；一页放不下时翻页。"""
     if not rows:
         return build_md_card(f"暂无{'open' if status_filter == 'open' else ''}风险/问题")
 
+    shown, page = _list_page(rows, page)
     elements = []
-    for r in rows:
+    for r in shown:
         icon = _PRIO_ICON.get(r.get("priority", ""), "")
         type_label = _TYPE_TAG.get(r["type"], r["type"])
         prio_label = _PRIO_ZH2.get(r.get("priority", ""), "")
@@ -580,9 +615,10 @@ def build_risk_list_card(rows: list, status_filter: str = "open") -> dict:
     if elements and elements[-1]["tag"] == "hr":
         elements.pop()
 
+    elements += _list_nav(len(rows), page, again)
     label = "全部" if status_filter == "all" else "进行中"
     return _card(elements,
-                 header=_header(f"⚠️ 风险列表（{label} · {len(rows)} 条）", "red"),
+                 header=_header(_list_title(f"⚠️ 风险列表（{label} · {len(rows)} 条）", len(rows), page), "red"),
                  forward=False)
 
 
@@ -634,16 +670,17 @@ def build_fact_show_card(fact: dict) -> dict:
     return _card(elements, header=_header(f"#{fact['id']} {fact.get('title','')}", "blue"), forward=False)
 
 
-def build_todo_list_card(rows: list) -> dict:
-    """/todo list 结构化卡片，每条附带「详情」按钮。"""
+def build_todo_list_card(rows: list, *, page: int = 0, again: dict | None = None) -> dict:
+    """/todo list 结构化卡片，每条附带「详情」按钮；一页放不下时翻页。"""
     if not rows:
         return build_md_card("暂无待办事项")
 
     _STATUS_ICON = {"open": "☐", "done": "☑", "cancelled": "☒"}
     open_count = sum(1 for r in rows if r["status"] == "open")
+    shown, page = _list_page(rows, page)
     elements = []
 
-    for r in rows:
+    for r in shown:
         icon = _STATUS_ICON.get(r["status"], "☐")
         prio_icon = _PRIO_ICON.get(r.get("priority", ""), "")
         meta = []
@@ -696,8 +733,10 @@ def build_todo_list_card(rows: list) -> dict:
     if elements and elements[-1]["tag"] == "hr":
         elements.pop()
 
+    elements += _list_nav(len(rows), page, again)
     return _card(elements,
-                 header=_header(f"📋 待办列表（进行中 {open_count} / 共 {len(rows)} 条）", "blue"),
+                 header=_header(_list_title(f"📋 待办列表（进行中 {open_count} / 共 {len(rows)} 条）", len(rows), page),
+                                "blue"),
                  forward=False)
 
 
@@ -731,15 +770,16 @@ def build_todo_show_card(todo: dict, source_fact: dict | None, plan_fact: dict |
                  forward=False)
 
 
-def build_milestone_list_card(rows: list) -> dict:
-    """/schedule list 结构化卡片，每条附带「详情」按钮。"""
+def build_milestone_list_card(rows: list, *, page: int = 0, again: dict | None = None) -> dict:
+    """/schedule list 结构化卡片，每条附带「详情」按钮；一页放不下时翻页。"""
     import datetime
     if not rows:
         return build_md_card("暂无里程碑")
 
     today = datetime.date.today().isoformat()
+    shown, page = _list_page(rows, page)
     elements = []
-    for r in rows:
+    for r in shown:
         due = r.get("due_date") or ""
         status = r.get("status", "active")
         status_icon = "✅" if status == "resolved" else "🔄"
@@ -783,9 +823,11 @@ def build_milestone_list_card(rows: list) -> dict:
     if elements and elements[-1]["tag"] == "hr":
         elements.pop()
 
+    elements += _list_nav(len(rows), page, again)
     active_count = sum(1 for r in rows if r.get("status") == "active")
     return _card(elements,
-                 header=_header(f"📅 里程碑（进行中 {active_count} / 共 {len(rows)} 个）", "green"),
+                 header=_header(_list_title(f"📅 里程碑（进行中 {active_count} / 共 {len(rows)} 个）", len(rows), page),
+                                "green"),
                  forward=False)
 
 
