@@ -162,7 +162,7 @@ _LEDGER = ("todo", "fact")
 
 def _live(row: dict) -> bool:
     """改动针对的那条还没关。已经关了的不用再问。"""
-    if row["op"] != "update":
+    if row["op"] != "update" or row["target_type"] not in _LEDGER:
         return True
     item = (db.get_todo if row["target_type"] == "todo" else db.get_fact)(row["target_id"])
     return bool(item) and item["status"] in ("open", "active")
@@ -173,9 +173,15 @@ def _askable(row: dict, reader: Reader) -> bool:
             and access.can_review(reader.user, row["project"], row["target_type"], row["payload"]))
 
 
+def can_decide(user: dict, row: dict) -> bool:
+    """这条还等着人定，而且归这个人定。"""
+    return (row["status"] == "pending" and not candidates._stale(row) and _live(row)
+            and access.can_review(user, row["project"], row["target_type"], row["payload"]))
+
+
 def _find_new(reader: Reader) -> list[Found]:
-    """平时先记着不问。只有这几种现在问：看起来可以关了、和已记的说法不一致、要改日期或负责人、一周内到期、
-    换了一天在别处又被提到。"""
+    """新的事平时先记着不问，一周内到期、换了一天在别处又被提到的才问。已经记着的事有变化的（能关了、说法不一致、
+    改日期、有进展）读到时已经发卡片问过（push_now），没回应的在这里再提。"""
     found, day = [], reader.day
     for row in db.list_candidates(projects=reader.projects, background=True) if reader.projects else []:
         if not _askable(row, reader):
@@ -195,8 +201,12 @@ def _matters(row: dict, item: dict, day: date) -> tuple[int, str]:
         return 0, ""
     if item.get("conflict"):
         return 30, NEW
+    if item.get("chasing"):
+        return 25, MUST
     if field_name in ("due_date", "owner"):
         return 32, NEW
+    if candidates.updating(row):
+        return (37 if field_name == "note" else 33), NEW
     if row["origin"] == "question" and row["op"] == "add":      # 按开工日期推算的里程碑：日期要本人核对
         return 34, NEW
     due = due_reminder.parse_day(item.get("due_date"))
@@ -256,6 +266,11 @@ def _new_text(row: dict) -> tuple[str, str, str]:
     if conflict.get("old"):
         return (f"{title}\n原来记的是「{_clean(conflict['old'], 60)}」，{basis or '新资料里的说法不一样'}。以新的为准吗？",
                 "以新的为准", "保持原样")
+    if item.get("field") == "note":         # 正文里已经带了出处（candidates.queue）
+        return f"{title}\n{'对方在催' if item.get('chasing') else '新进展'}：{_clean(item.get('value'), 200)}。要记上吗？", "记上", "不用"
+    if row["op"] == "supersede":
+        old = _clean(item.get("entity_title"), 40)
+        return f"{title}\n{f'{basis}。' if basis else ''}用它代替原来的「{old}」吗？", "换成新的", "保持原样"
     if item.get("field"):
         return f"{title}\n{_clean(wording.change_text(item))}{f'，{basis}' if basis else ''}。要改吗？", "改过去", "不改"
     kind = _noun(row)
@@ -266,22 +281,24 @@ def _new_text(row: dict) -> tuple[str, str, str]:
     return f"{title}\n{meta or '新读到的'}。要记成{kind}吗？", "记下来", "不用"
 
 
-_NEW_DONE = {"approved": "✅ 好了", "ignored": "⏭ 知道了，不动", "expired": "已经过时，不用管了", "reverted": "↩️ 已撤回"}
+_NEW_DONE = {"ignored": "⏭ 知道了，不动", "expired": "已经过时，不用管了", "reverted": "↩️ 已撤回"}
 
 
 def _show_new(entry: dict, change: dict | None, reader: Reader) -> Shown | None:
     row = next(iter(db.get_candidates([entry["id"]])), None)
     if not row or not access.can_review(reader.user, row["project"], row["target_type"], row["payload"]):
         return None
-    text, yes, no = _new_text(row)
+    text, yes, no = _new_text(row) if row["target_type"] in _LEDGER else [_change_text(row)[at] for at in (0, 2, 3)]
     if row["status"] == "pending" and not _live(row):
         return Shown(text.partition("\n")[0], "已经关了，不用管了")
     if row["status"] == "pending":
         return Shown(text, buttons=((yes, "yes", "primary", {}), (no, "no", "default", {})))
-    head = text.partition("\n")[0]
-    undo = row["status"] == "approved" and row["reviewer"] == reader.open_id
-    return Shown(head, _NEW_DONE.get(row["status"], "这条没记成，原来的内容可能已经改过"),
-                 (("撤回", "undo", "default", {}),) if undo else ())
+    if row["status"] == "approved":         # 写明改成了什么：同一件事有几处变化时分得清
+        text, done, *_ = _change_text(row)
+    else:
+        text, done = text.partition("\n")[0], _NEW_DONE.get(row["status"], "这条没记成，原来的内容可能已经改过")
+    undo = row["status"] == "approved" and row["reviewer"] == reader.open_id and ledger.can_undo(row["target_type"], row["payload"])
+    return Shown(text, done, (("撤回", "undo", "default", {}),) if undo else ())
 
 
 def _act_new(entry: dict, change: dict | None, reader: Reader, verb: str, value: dict) -> tuple[str, dict | None]:
@@ -300,7 +317,7 @@ def _act_new(entry: dict, change: dict | None, reader: Reader, verb: str, value:
 register("new", Kind(_find_new, _show_new, _act_new))
 
 
-# ── 对方在催的（资料、会议里读到，进展已经自动记上） ───────────────────────
+# ── 对方在催的（1.38.0 以前自动记上的那些；现在读到的先问要不要记，见 _matters） ─────────────
 
 CHASE_DAYS = 3
 
@@ -309,7 +326,7 @@ def _find_chased(reader: Reader) -> list[Found]:
     since = (datetime.now(timezone.utc) - timedelta(days=CHASE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
     rows = db.list_candidates(projects=reader.projects, status="approved", created_since=since) if reader.projects else []
     latest = {row["target_id"]: row for row in rows if row["target_type"] == "todo" and row["payload"].get("chasing")
-              and _live(row)}
+              and str(row["reviewer"]).startswith("system:") and _live(row)}
     return [Found({"kind": "chase", "id": row["id"]}, f"chase:{row['id']}", (25, order), about=f"todo:{number}")
             for order, (number, row) in enumerate(latest.items())]
 
@@ -534,35 +551,27 @@ async def push(now: datetime | None = None) -> int:
 
 # ── 当场问 ──────────────────────────────────────────────────
 
-NOW = "now"                        # 当场问的那条，时段记成 now 加时间
+NOW, LOOK = "now", "look"          # 当场问的、对话里让看资料看完发的，时段记成 now 加时间、look 加编号
+SAYS = "says"                      # 消息里只是说明的一段，不用点
 NOW_GAP = timedelta(minutes=30)    # 两条之间至少隔多久
-NOW_ITEMS = 5                      # 一条最多几件，多出来的进下一条定时消息
+READ_WAIT = timedelta(minutes=30)  # 正在读资料时最多等多久
+NOW_ITEMS = 10                     # 一条最多几件，多出来的等这一张点完再发
 
 
 async def push_now(now: datetime | None = None) -> int:
-    """定时任务，每 5 分钟一次：看到某件事做完了、风险解除了，当场问能不能关，不等早上那条，也不占每天的件数。
-    免打扰时段里看到的，过了再问。后台每周整理时想到的（origin=review）没有新依据，留给定时消息。返回发出的条数。"""
+    """定时任务，每 5 分钟一次：读资料、会议时看到已经记着的事有变化（做完了、解除了、改期、有进展、说法不一致），
+    发卡片问，点了才改，不等早上那条，也不占每天的件数。免打扰时段里看到的，过了再问。
+    后台每周整理时想到的（origin=review）没有新依据，留给定时消息。返回发出的条数。"""
     now = (now or datetime.now(timezone.utc)).astimezone(db.SHANGHAI)
     if await asyncio.to_thread(candidates.quiet_now, now):
         return 0
     sent, handled = 0, set()
     for user in await asyncio.to_thread(people):
         try:
-            rows = await asyncio.to_thread(_fresh_closings, user, now)
-            if not rows:
-                continue
-            items = [{"kind": "new", "id": row["id"], "key": f"new:{row['id']}"} for row in rows[:NOW_ITEMS]]
-            briefing_id = await asyncio.to_thread(db.add_briefing, user["open_id"], now.date().isoformat(),
-                                                  f"{NOW}{now:%H%M}", items, 0, now.strftime("%Y-%m-%d %H:%M:%S"))
-            if not briefing_id:
-                continue
-            try:
-                await notify.push(user["open_id"], await asyncio.to_thread(card, db.get_briefing(briefing_id)), kind="briefing")
-            except Exception:
-                await asyncio.to_thread(db.delete_briefing, briefing_id)
-                raise
-            sent += 1
-            handled.update(row["id"] for row in rows)
+            rows = (await asyncio.to_thread(_fresh, user, now))[:NOW_ITEMS]
+            if rows and await _send(user["open_id"], f"{NOW}{now:%H%M}", _entries(rows), now):
+                sent += 1
+                handled.update(row["id"] for row in rows)
         except Exception:
             log.exception("instant briefing failed recipient=%s", user["open_id"])
     if handled:
@@ -570,19 +579,55 @@ async def push_now(now: datetime | None = None) -> int:
     return sent
 
 
-def _fresh_closings(user: dict, now: datetime) -> list[dict]:
-    """这个人还没被问过的「可以关了」，依据越实的越前。刚发过一条的先等等。"""
-    day = now.date()
+def _entries(rows: list[dict]) -> list[dict]:
+    return [{"kind": "new", "id": row["id"], "key": f"new:{row['id']}"} for row in rows]
+
+
+async def _send(open_id: str, slot: str, items: list[dict], now: datetime) -> bool:
+    """记下并发出一条不定时的消息；这个时段已经有了、没发成的不算。"""
+    briefing_id = await asyncio.to_thread(db.add_briefing, open_id, now.date().isoformat(), slot, items, 0,
+                                          now.strftime("%Y-%m-%d %H:%M:%S"))
+    if not briefing_id:
+        return False
+    try:
+        await notify.push(open_id, await asyncio.to_thread(card, db.get_briefing(briefing_id)), kind="briefing")
+    except Exception:
+        await asyncio.to_thread(db.delete_briefing, briefing_id)
+        raise
+    return True
+
+
+async def send_look(user: dict, run_id: int, rows: list[dict], said: str) -> bool:
+    """对话里让看的资料看完了（looking.py）：要定的逐条列出来，看了哪些写在最后。本人在等，不避开免打扰时段。"""
+    now = datetime.now(timezone.utc).astimezone(db.SHANGHAI)
+    sent = await _send(user["open_id"], f"{LOOK}{run_id}", [*_entries(rows), {"kind": SAYS, "text": said}], now)
+    await asyncio.to_thread(db.mark_candidates_pushed, [row["id"] for row in rows], now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+    return sent
+
+
+def _unanswered(entry: dict) -> bool:
+    row = next(iter(db.get_candidates([entry["id"]])), None) if entry["kind"] == "new" else None
+    return bool(row) and row["status"] == "pending" and _live(row)
+
+
+def _fresh(user: dict, now: datetime) -> list[dict]:
+    """这个人还没被问过的、已经记着的事的变化：能关的在前，依据越实的越前。刚发过一条的先等等；别的变化等这个项目的资料读完一起问；
+    上一张还有没点的，只加问能不能关的。"""
+    day, recent = now.date(), (now - READ_WAIT).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     today = [row for row in db.list_briefings(user["open_id"], day.isoformat())]
     last = max((row["created_at"] for row in today if row["slot"].startswith(NOW)), default="")
     if last and now - datetime.strptime(last, "%Y-%m-%d %H:%M:%S").replace(tzinfo=db.SHANGHAI) < NOW_GAP:
         return []
     asked, reader = {entry.get("key") for row in today for entry in row["items"]}, Reader(user, day, quiet.projects_of(user))
+    reading = {run["project"] for run in db.list_absorb_runs(statuses=("queued", "running")) if run["created_at"] >= recent}
+    waiting = any(_unanswered(entry) for row in today if row["slot"].startswith((NOW, LOOK)) for entry in row["items"])
     rows = [row for row in db.list_candidates(projects=reader.projects, background=True, unpushed=True)
-            if row["origin"] != "review" and candidates.closing(row["payload"]) and f"new:{row['id']}" not in asked
-            and _askable(row, reader)] if reader.projects else []
+            if row["origin"] != "review" and f"new:{row['id']}" not in asked and _askable(row, reader)
+            and (candidates.closing(row["payload"]) or candidates.updating(row) and not waiting and row["project"] not in reading)
+            ] if reader.projects else []
     order = ("sent", "got", "", "done", "draft")
-    return sorted(rows, key=lambda row: order.index((row["payload"].get("evidence") or {}).get("how") or ""))
+    return sorted(rows, key=lambda row: (not candidates.closing(row["payload"]), row["payload"].get("field") == "note",
+                                         order.index((row["payload"].get("evidence") or {}).get("how") or "")))
 
 
 # ── 卡片 ────────────────────────────────────────────────────
@@ -617,14 +662,18 @@ def card(row: dict, *, opened: int | None = None) -> dict:
     """一条定时消息，按库里现在的状态画。opened：点了「换个日子」、要展开的那件。"""
     reader = Reader(db.get_user(row["open_id"]) or {"open_id": row["open_id"]}, date.fromisoformat(row["day"]))
     named = [_project_of(entry) for entry in row["items"]]
-    mixed, blocks, left = len(set(filter(None, named))) > 1, [], 0
+    mixed, blocks, left, easy = len(set(filter(None, named))) > 1, [], 0, 0
     for index, entry in enumerate(row["items"]):
+        if entry["kind"] == SAYS:
+            blocks.append(views.text(entry["text"]))
+            continue
         kind = _KINDS.get(entry["kind"])
         shown = kind.show(entry, row["changes"].get(str(index)), reader) if kind else None
         if not shown:
             blocks += [views.text(f"{index + 1}. 这件事已经不用你管了"), views.divider()]
             continue
         left += not shown.done
+        easy += not shown.done and _easy(entry)
         text = "\n".join(filter(None, [f"{index + 1}. {shown.text}", shown.done]))
         if mixed and named[index]:
             text = text.replace("\n", f"（{named[index]}）\n", 1) if "\n" in text else f"{text}（{named[index]}）"
@@ -641,8 +690,14 @@ def card(row: dict, *, opened: int | None = None) -> dict:
         blocks.append(views.text(filed))
     projects = list(dict.fromkeys(filter(None, named)))
     about = f"{projects[0]} " if len(projects) == 1 else ""
-    if row["slot"].startswith(NOW):
-        title = f"{about}有 {left} 件事看起来可以关了" if left else f"✅ {about}处理好了"
+    if row["slot"].startswith((NOW, LOOK)):
+        if easy > 1:
+            blocks.append(views.actions([views.button("都记下来" if easy == left else f"进展和改动都记下来（{easy} 处）",
+                                                      {"action": "brief_all", "b": row["id"], "i": 0}, "primary")]))
+        looked, asked = row["slot"].startswith(LOOK), any(entry["kind"] != SAYS for entry in row["items"])
+        title = (f"{'看完了，' if looked else ''}{about}有 {left} 件事看起来可以关了" if left and not easy else
+                 f"{'看完了' if looked else '读了新资料'}，{about}有 {left} 处要跟你对一下" if left else
+                 f"✅ {about}处理好了" if asked else "看完了，没有要更新的")
         return views.card(title, blocks, tone="blue" if left else "green")
     if not left:
         return views.card(f"✅ {about}{'今早' if row['slot'] == AM else '下午'}说的事都处理好了", blocks, tone="green")
@@ -658,6 +713,22 @@ def latest_card(open_id: str) -> dict | None:
 
 
 # ── 按钮 ────────────────────────────────────────────────────
+
+def _easy(entry: dict) -> bool:
+    """可以和别的一起记下来的：进展、改动、新的事。能不能关的要一件件答。"""
+    row = next(iter(db.get_candidates([entry["id"]])), None) if entry["kind"] == "new" else None
+    return bool(row) and not candidates.closing(row["payload"])
+
+
+def _take_all(row: dict, reader: Reader) -> dict:
+    done, failed = 0, 0
+    for entry in row["items"]:
+        if entry["kind"] == "new" and _unanswered(entry) and _easy(entry):
+            result = candidates.review(entry["id"], reader.open_id, approve=True)
+            done, failed = done + result["ok"], failed + (not result["ok"])
+    return _toast("error" if failed else "success", f"记下了 {done} 处，点错可以撤回" + (f"；{failed} 处没记成" if failed else "") if done or failed
+                  else "都处理过了", db.get_briefing(row["id"]))
+
 
 def _toast(kind: str, text: str, row: dict | None = None, opened: int | None = None) -> dict:
     return {**({"toast": {"type": kind, "content": text[:60]}} if text else {}),
@@ -676,6 +747,10 @@ def handle_card(value: dict, actor: str) -> dict:
     if verb in ("open", "close"):
         return _toast("", "", row, index if verb == "open" else None)
     entry = row["items"][index]
+    if verb == "all":
+        return _take_all(row, Reader(user, date.fromisoformat(row["day"])))
+    if entry["kind"] not in _KINDS:
+        return _toast("info", "这个按钮已经失效")
     try:
         text, change = _KINDS[entry["kind"]].act(entry, row["changes"].get(str(index)),
                                                  Reader(user, date.fromisoformat(row["day"])), verb, value)

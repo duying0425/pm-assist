@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 
+import absorb
 import access
 import activity
 import agent
@@ -18,6 +19,7 @@ import candidates
 import db
 import file_changes
 import ledger
+import looking
 import meetings
 import onboarding
 import ops
@@ -246,7 +248,47 @@ def read_document(args, ctx):
                                   "complete": offset == 0 and following is None or seen["complete"]}
     _trace(ctx, f"read_document({path}{f', offset={offset}' if offset else ''}) → "
                 f"{chars}/{page['total_chars']} 字" + ("" if following is None else f"，next_offset={following}"))
+    if ctx.chat_type == "p2p" and quiet.enabled(project) and (related := absorb.related(project, page["text"])):
+        page["related"] = related
+        page["related_note"] = "已经记着的、和这份资料有关的事。说到它们时，讲清楚资料里的说法和现在记着的一样还是变了。"
     return page
+
+
+def _look_offer(ctx: Ctx) -> bool:
+    return _main_files(ctx) and any(quiet.enabled(project) for project in file_projects(ctx))
+
+
+@tool("look_through",
+      "用户让你看一批资料时用（「看一下这周更新的文档」「把这个目录过一遍」「看看昨天的微信」）：后台带着已经记着的待办、风险、分工"
+      "逐份读，读完系统发一张卡片，要更新的、新读到的逐条问用户。范围用 date_from（某天以后更新的）或 paths（文件或目录，"
+      "用 find_files、list_directory 返回的路径），可以都给。新旧文件都能读，读过又没改过的不重读。",
+      {"date_from": {**_DATE, "description": "这一天以后新放进来或改过的，YYYY-MM-DD"},
+       "paths": {"type": "array", "maxItems": 50, "items": {"type": "string"}, "description": "只看这些文件或目录"},
+       "again": {"type": "boolean", "description": "用户明确要求重新看时填 true：读过的也重读"}, "project": _PROJECT},
+      offer=_look_offer, parallel=False, limit=4000,
+      avoid="用户问的是某份文件写了什么、一两份就够的，用 read_document 读完直接答。")
+def look_through(args, ctx):
+    user = _current_user(ctx)
+    project = resolve_project(ctx, args.get("project"), files=True, user=user)
+    if not quiet.enabled(project) or not access.can_manage_absorb(user, project):
+        raise ToolError("no_permission", f"项目「{project}」不能这样看。", "用 find_files 找文件，用 read_document 逐份读。")
+    date_from = _day(args.get("date_from"), "date_from") or ""
+    paths = [path for raw in args.get("paths") or [] if (path := str(raw).strip().removeprefix("./").strip("/"))]
+    if not date_from and not paths:
+        raise ToolError("invalid_argument", "请给出范围：date_from 或 paths。", "「一周内」这类先换算成日期。")
+    if reason := absorb.unreadable(project):
+        raise ToolError("unavailable", reason)
+    picked, run = looking.start(user, project, paths=paths, date_from=str(date_from), again=args.get("again") is True)
+    ctx.projects_used.add(project)
+    if not run:
+        raise ToolError("not_found", "这个范围里没有读得出字的资料。", "用 find_files 看看这个范围里有什么，或把范围放宽。")
+    _trace(ctx, f"look_through({date_from} {_listed(paths, 4)}) → 要读 {len(run['refs'])} 份，读过的 {len(picked['seen'])} 份")
+    when = ("今天能读的次数已经用完，明天接着看，看完系统发卡片。" if run["status"] == "later" else
+            "已经在后台看了，看完系统发卡片。" if run["refs"] else "这些都看过了，没有新内容；还没定的几件马上发卡片列出来。")
+    return {"reading": len(run["refs"]), "files": run["refs"][:10], "chars": run["planned_chars"], "already_read": len(picked["seen"]),
+            "cannot_read": run["look"]["cannot"][:10], "kept_out": picked["kept"], "not_found": picked["missing"],
+            "note": when + "答复用一两句话说在看哪些、多少份，看完会发卡片逐条问、没有要更新的也会说一声。"
+                           "不要说已经看完，不要猜内容，也不用再逐份读一遍。"}
 
 
 @tool("search_text",
@@ -846,8 +888,8 @@ def answer_unconfirmed(args, ctx):
 
 
 @tool("recent_changes",
-      "用户问「你最近替我改了什么」「这几天记了哪些」「这条是谁改的」时，用它列出最近写进去的改动：资料里读到后自动记上的、"
-      "用户自己说的和点的。答复后系统会附一张卡片，可以逐条撤回。",
+      "用户问「你最近替我改了什么」「这几天记了哪些」「这条是谁改的」时，用它列出最近写进去的改动："
+      "用户自己说的和点了同意的。答复后系统会附一张卡片，可以逐条撤回。",
       {"days": {"type": "integer", "description": "往回看几天，默认 7，最多 60"}, "project": _PROJECT},
       offer=_speaking, limit=12000)
 def recent_changes(args, ctx):

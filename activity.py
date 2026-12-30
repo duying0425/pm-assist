@@ -19,7 +19,8 @@ import routing
 DAYS = 14
 MAX_DAYS = 60
 _STAMP = "%Y-%m-%d %H:%M:%S"
-_RUN = {"done": "ok", "ok": "ok", "failed": "failed", "running": "running", "queued": "waiting", "pending": "waiting"}
+_RUN = {"done": "ok", "ok": "ok", "failed": "failed", "running": "running", "queued": "waiting", "pending": "waiting",
+        "later": "waiting"}
 
 
 def _beijing(stamp: str | None) -> str:
@@ -48,10 +49,11 @@ def timeline(project: str, rows: dict) -> list[dict]:
                             _RUN.get(row["status"], row["status"])))
     names = _people(rows["briefings"])
     for row in rows["briefings"]:
-        items = [index for index, entry in enumerate(row["items"]) if briefing._project_of(entry) in (project, "")]
+        items = [entry for entry in row["items"] if entry["kind"] != briefing.SAYS and briefing._project_of(entry) in (project, "")]
         if not items:
             continue
-        kind = "当场问" if row["slot"].startswith(briefing.NOW) else "定时消息"
+        kind = ("当场问" if row["slot"].startswith(briefing.NOW) else "看完资料问" if row["slot"].startswith(briefing.LOOK) else
+                "定时消息")
         found.append(_entry(row["created_at"][:16], kind, f"发给 {names[row['open_id']]}，{len(items)} 件"))
     for row in rows["automatic"]:
         found.append(_entry(_beijing(row["reviewed_at"]), "自动记上", briefing.change_line(row)))
@@ -65,7 +67,8 @@ def figures(project: str, rows: dict, days: int) -> list[dict]:
     staff = {user["open_id"] for user in access.project_staff(project)}
     sent = [row for row in rows["outbox"] if row["open_id"] in staff]
     workdays = max(1, sum((datetime.now(db.SHANGHAI) - timedelta(days=back)).weekday() < 5 for back in range(days)))
-    asked = sum(briefing._project_of(entry) in (project, "") for row in rows["briefings"] for entry in row["items"])
+    asked = sum(entry["kind"] != briefing.SAYS and briefing._project_of(entry) in (project, "")
+                for row in rows["briefings"] for entry in row["items"])
     right = sum(row["status"] == "approved" for row in rows["closings"])
     wrong = sum(row["status"] == "ignored" for row in rows["closings"])
     waits = [(datetime.strptime(_beijing(row["pushed_at"]), "%Y-%m-%d %H:%M")

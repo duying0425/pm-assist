@@ -21,6 +21,7 @@ import logging
 from pathlib import PurePosixPath
 import posixpath
 import re
+from types import SimpleNamespace
 from typing import Callable
 import unicodedata
 
@@ -229,6 +230,49 @@ def _read(scope, relative: str, info, today: date) -> dict:
             "source_date": latest or material_date(relative, text, info.st_mtime, today).isoformat()}
 
 
+def only_registered(item: dict) -> bool:
+    """第一次登记时就有的 Word 这类：只记下了段落（PDF 连段落也没取），没有真的读过。"""
+    return (item["status"] == "active" and office.supported(item["ref"]) and not item["extractor_version"]
+            and bool(item["absorbed_segments"] or not item["segments"] and not item["hash"]))
+
+
+def refresh(project: str, refs: list[str]) -> None:
+    """只登记这几份（刚放进来、刚改过，还没轮到下一次扫描的），不走一遍整个工作区。"""
+    scope, known = workspace.service_scope(project), {item["ref"]: item for item in db.list_source_items(project)}
+    if any(map(office.supported, refs)) and not any(map(office.supported, known)):
+        scan(project)           # 还没登记过 Word 这类：先整个登记一遍，分得清哪些是早就有的
+        return
+    now, owner = _now(), scope.owner or _default_owner(project)
+    for ref in refs:
+        item = known.get(ref)
+        if not readable(project, ref) or workspace.is_excluded(ref, scope.absorb_skips):
+            continue
+        try:
+            identity = workspace.file_identity(scope, ref)
+        except workspace.WorkspaceError:
+            continue
+        info = SimpleNamespace(st_size=identity[3], st_mtime=identity[2] / 1e9)
+        if item and item["status"] in ("active", "error") and (item["size"], item["mtime"]) == (info.st_size, info.st_mtime):
+            continue
+        fields = _read(scope, ref, info, now.astimezone(db.SHANGHAI).date())
+        fields.update(scanned_at=_stamp(now), changed_at=_stamp(now), author=owner)
+        with db.transaction(write=True) as conn:
+            db.save_source_item(conn, project, FILE, ref, **fields, **({} if item else {"first_seen_at": _stamp(now)}))
+
+
+def open_up(project: str, refs: list[str], *, again: bool = False) -> None:
+    """有人点名要看的：没真的读过的（only_registered），去掉「读过」的记号，从头读。again：读过的也重读。"""
+    scope, wanted, today = workspace.service_scope(project), set(refs), _now().astimezone(db.SHANGHAI).date()
+    for item in db.list_source_items(project):
+        if item["ref"] not in wanted or item["status"] != "active" or not (again or only_registered(item)):
+            continue
+        fields = {"absorbed_segments": [], "extractor_version": ""}
+        if not item["segments"]:
+            fields |= _read(scope, item["ref"], SimpleNamespace(st_size=item["size"], st_mtime=item["mtime"]), today)
+        with db.transaction(write=True) as conn:
+            db.save_source_item(conn, project, FILE, item["ref"], **fields)
+
+
 def content_hash(relative: str, data: bytes, text: str) -> str:
     """同样的内容同一个值。Word 这类每导出一次字节都不同，按里面的文字算。"""
     return hashlib.sha256(text.encode() if office.supported(relative) and text else data).hexdigest()
@@ -272,6 +316,9 @@ def scan(project_name: str, *, triggered_by: str = "schedule", walked=None) -> d
         elif item and item["status"] in ("active", "error") and (item["size"], item["mtime"]) == (
                 info.st_size, info.st_mtime):
             continue  # 大小和修改时间都没变：不读
+        elif item and item["status"] == "deleted" and item["source_date"] and (item["size"], item["mtime"]) == (
+                info.st_size, info.st_mtime):      # 没了又回来，还是原来那份：接着用原来的登记，读过的不重读
+            pending.append((relative, {"status": "error" if item["error"] else "active", "scanned_at": stamp}))
         else:
             old = not item and office.supported(relative) and (not known or max(info.st_mtime, info.st_ctime) < opened)
             if old and relative.casefold().endswith(".pdf"):

@@ -527,10 +527,14 @@ def init_db(conn=None):
                 conflicts         INTEGER NOT NULL DEFAULT 0,
                 dropped           INTEGER NOT NULL DEFAULT 0,
                 error             TEXT NOT NULL DEFAULT '',
+                look              TEXT NOT NULL DEFAULT '',
                 created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_absorb_runs_project ON absorb_runs(project, status);
         """)
+        # v1.38.0: 有人在对话里让看的那次（looking.py）：JSON，要不要回报、哪些早就看过；其他的为空
+        if "look" not in {r["name"] for r in conn.execute("PRAGMA table_info(absorb_runs)")}:
+            conn.execute("ALTER TABLE absorb_runs ADD COLUMN look TEXT NOT NULL DEFAULT ''")
         selection_columns = {r["name"] for r in conn.execute("PRAGMA table_info(workspace_selections)")}
         if "context" not in selection_columns:
             conn.execute("ALTER TABLE workspace_selections ADD COLUMN context TEXT NOT NULL DEFAULT '{}'")
@@ -4019,7 +4023,7 @@ def save_track_state(project: str, **fields) -> None:
 _RUN_FIELDS = ("status", "refs", "planned_files", "planned_chars", "include_history", "requested_by", "decided_by",
                "message_id", "day", "pushed_at", "decided_at", "started_at", "finished_at", "calls", "chars",
                "prompt_tokens", "completion_tokens", "files_done", "deferred", "proposed", "confirmed",
-               "conflicts", "dropped", "error")
+               "conflicts", "dropped", "error", "look")
 
 
 def _absorb_run_row(row) -> dict:
@@ -4028,6 +4032,7 @@ def _absorb_run_row(row) -> dict:
         item["refs"] = _json.loads(item["refs"] or "[]")
     except ValueError:
         item["refs"] = []
+    item["look"] = _json.loads(item["look"]) if item.get("look") else {}
     return item
 
 
@@ -4035,7 +4040,7 @@ def _run_values(fields: dict) -> dict:
     unknown = set(fields) - set(_RUN_FIELDS)
     if unknown:
         raise ValueError(f"absorb_runs 没有这些列：{'、'.join(sorted(unknown))}")
-    return {k: _json.dumps(v, ensure_ascii=False) if k == "refs" else v for k, v in fields.items()}
+    return {k: _json.dumps(v, ensure_ascii=False) if k in ("refs", "look") else v for k, v in fields.items()}
 
 
 def add_absorb_run(project: str, *, conn=None, **fields) -> int:

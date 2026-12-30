@@ -118,9 +118,10 @@ REQUEST_DAYS = 3          # 没人回应的确认卡几天后过期（第二天�
 _CONFLICT_HITS = 6        # 冲突回源：每条最多带几处检索结果
 _CONFLICT_ITEMS = 10      # 一次吸收最多回源核对几条冲突
 _STALE_DAYS = 30          # 自省：多久没更新算久未更新
+MAX_UPDATES = 30          # 无感支持的项目：一次最多提几条已有条目的变化（新增的另算，见 MAX_CHANGES）
 BIG_BATCH = 100000        # 无感支持的项目积压多时，一次最多读多少字
 
-STATUS_TEXT = {"pending": "待确认", "queued": "排队中", "running": "进行中", "done": "已完成",
+STATUS_TEXT = {"pending": "待确认", "queued": "排队中", "later": "明天接着读", "running": "进行中", "done": "已完成",
                "declined": "今天不吸收", "expired": "已过期", "failed": "失败"}
 
 
@@ -455,6 +456,17 @@ def memory_context(project: str, material: str, *, budget: int | None = None, to
     return memory
 
 
+def related(project: str, text: str, *, limit: int = 15) -> list[str]:
+    """和这份资料有关的现有记录（没完的待办、在用的事项）：标题里的词大半在资料里出现过的。对话里读资料时一并给模型。"""
+    words, today, found = _bigrams(text), _today(), []
+    for rows, line in ((db.list_todos(status="open", project=project), _todo_line), (db.list_facts(project=project), _fact_line)):
+        for row in map(dict, rows):
+            title = _bigrams(row["title"])
+            if title and (share := len(title & words) / len(title)) >= 0.6:
+                found.append((share, line(row, today)))
+    return [line for _, line in sorted(found, key=lambda pair: -pair[0])[:limit]]
+
+
 # ── 提取：一次模型调用 ───────────────────────────────────────────
 
 class AbsorbModelError(RuntimeError):
@@ -486,15 +498,18 @@ async def call_model(messages: list[dict], max_tokens: int) -> tuple[str, dict]:
     return content, usage
 
 
-def _cap(changes, limit: int) -> tuple[list, int]:
-    """At most `limit` changes besides confirmations (the model was told so); returns (kept, cut)."""
-    kept, cut, counted = [], 0, 0
+def _cap(changes, limit: int, updates: int = 0) -> tuple[list, int]:
+    """At most `limit` changes besides confirmations (the model was told so); returns (kept, cut).
+    updates: changes to existing entries are counted apart, up to this many."""
+    kept, cut, counted = [], 0, {False: 0, True: 0}
     for change in changes if isinstance(changes, list) else []:
-        if isinstance(change, dict) and change.get("op") == "confirm":
+        op = change.get("op") if isinstance(change, dict) else ""
+        apart = bool(updates) and op in ("update", "note", "supersede")
+        if op == "confirm":
             kept.append(change)
-        elif counted < limit:
+        elif counted[apart] < (updates if apart else limit):
             kept.append(change)
-            counted += 1
+            counted[apart] += 1
         else:
             cut += 1
     return kept, cut
@@ -579,7 +594,8 @@ IMPORTANCE_RULE = ("每条（confirm 除外）带 \"importance\"：5 影响交�
 ENDING_RULE = """
 另外特别留意已有条目有没有结果：
 - 资料说明某条待办已经做完（已发出、已提交、已交付、已确认、已验收），或某个风险、问题、依赖已经解除的，用 update 写 status：待办 done，事项 resolved；quote 照抄说明它已经完成的那句。只是计划做、正在做、快做完的不算，用 note。
-- 资料里对方在追问、催促某条还没做完的待办的，用 note 并加 "chasing":true，value 写谁在什么时候催什么。"""
+- 资料里对方在追问、催促某条还没做完的待办的，用 note 并加 "chasing":true，value 写谁在什么时候催什么。
+- 第 7 条的条数只算新增的。已有条目的变化（日期、负责人、状态、进展、被新结论取代）看到就提，不要因为条数省掉，最多 {updates} 条。"""
 
 
 def extract_system(project: str | None = None, *, scale: int = 1) -> str:
@@ -590,7 +606,7 @@ def extract_system(project: str | None = None, *, scale: int = 1) -> str:
                                     max_changes=MAX_CHANGES.get() * scale)
     floor = MIN_IMPORTANCE.get(project=project)
     return (text + ("\n9. " + IMPORTANCE_RULE.format(floor=floor) if floor else "")
-            + (ENDING_RULE if quiet.enabled(project) else ""))
+            + (ENDING_RULE.replace("{updates}", str(MAX_UPDATES)) if quiet.enabled(project) else ""))
 
 
 _WEEKDAYS = "一二三四五六日"
@@ -988,13 +1004,15 @@ def batch_size(project: str, materials: list[Material], calls: int) -> int:
 def save_absorbed(project: str, material: Material, now: datetime) -> None:
     """Record the paragraphs read so far; the file counts as absorbed once every current paragraph is read.
     Saves the version read (size, mtime, hash, paragraphs) so the next scan does not count it as new."""
-    absorbed = {sha for sha, _ in material.item["absorbed_segments"]} | material.done
+    absorbed, untouched = {sha for sha, _ in material.item["absorbed_segments"]} | material.done, sources.only_registered(material.item)
     kept = [[sha, chars] for sha, chars in material.segments if sha in absorbed]
     complete = len(kept) == len(material.segments)
     fields = {"absorbed_segments": kept, "size": material.size, "mtime": material.mtime, "hash": material.hash,
               "segments": material.segments}
+    if not untouched:           # 登记时就有的 Word 这类只读了改动的几段，原来那些还是没读过（sources.only_registered）
+        fields["extractor_version"] = material.item["extractor_version"] = EXTRACTOR_VERSION
     if complete:
-        fields.update(absorbed_hash=material.hash, absorbed_at=_stamp(now), extractor_version=EXTRACTOR_VERSION)
+        fields.update(absorbed_hash=material.hash, absorbed_at=_stamp(now))
     with db.transaction(write=True) as conn:
         db.save_source_item(conn, project, sources.FILE, material.item["ref"], **fields)
     material.item["absorbed_segments"] = kept
@@ -1048,7 +1066,7 @@ async def read_batch(project: str, batch: list[Piece], *, origin: str, author: s
         await asyncio.to_thread(record_call, {}, chars)
         return BatchResult(error=f"模型调用失败（{type(exc).__name__}）")
     result = BatchResult()
-    changes, over = _cap(changes, MAX_CHANGES.get() * scale)
+    changes, over = _cap(changes, MAX_CHANGES.get() * scale, MAX_UPDATES if quiet.enabled(project) else 0)
     result.dropped += over
     dates = {piece.ref: piece.date for piece in batch}
     judged = await asyncio.to_thread(judge, project, changes, memory, dates, today, batch)
@@ -1147,22 +1165,28 @@ async def execute(run: dict, *, model_call: ModelCall | None = None, now: dateti
         stats["dropped"] += len(rejected)
     stats["files_done"] = sum(1 for m in materials if len(m.item["absorbed_segments"]) == len(m.segments))
     stats["deferred"] = len(materials) - stats["files_done"] + skipped
+    unread = [m.item["ref"] for m in materials if len(m.item["absorbed_segments"]) < len(m.segments)]
     error = "；".join(dict.fromkeys(errors))[:300]
     if left_out and not left["calls"]:
         error = (error + "；" if error else "") + "今日调用额度已用完"
     await asyncio.to_thread(db.update_absorb_run, run["id"], status="done", finished_at=_stamp(_now()),
                             error=error, **stats)
     log.info("absorb run=%s project=%s %s new=%d", run["id"], project, stats, len(new_ids))
-    return {**stats, "ids": new_ids, "error": error}
+    return {**stats, "ids": new_ids, "error": error, "unread": unread, "out_of_calls": bool(left_out)}
 
 
 # ── 排队、执行、确认卡 ─────────────────────────────────────────
 
+AFTER_LOOK: Callable[[dict, dict], Awaitable[None]] | None = None  # looking.py 注入：(run, 结果)，有人让看的那次读完了
 NOTIFY: Callable[[str, dict], Awaitable[None]] | None = None  # main 注入：(open_id, card) 私聊发卡
 UPDATE: Callable[[str, dict], Awaitable[bool]] | None = None  # main 注入：(message_id, card) 原地更新卡片
 
 
 def _claim() -> dict | None:
+    if not candidates.quiet_now():
+        for run in db.list_absorb_runs(statuses=("later",)):        # 有人让看、昨天次数用完没看完的，今天接着看
+            if run["day"] < _today().isoformat():
+                db.update_absorb_run(run["id"], status="queued", only_if=("later",))
     for run in reversed(db.list_absorb_runs(statuses=("queued",))):
         if db.update_absorb_run(run["id"], status="running", started_at=_stamp(_now()), day=_today().isoformat(),
                                 only_if=("queued",)):
@@ -1187,7 +1211,12 @@ async def run_next(*, model_call: ModelCall | None = None) -> dict | None:
         await asyncio.to_thread(db.update_absorb_run, run["id"], status="failed", error=result["error"],
                                 finished_at=_stamp(_now()))
     run = await asyncio.to_thread(db.get_absorb_run, run["id"])
-    if run["decided_by"]:
+    if run["look"] and AFTER_LOOK:
+        try:
+            await AFTER_LOOK(run, result)
+        except Exception:
+            log.exception("look result failed run=%s", run["id"])
+    elif run["decided_by"]:
         try:
             if result["ids"]:
                 await candidates.send_to(run["decided_by"], result["ids"])
@@ -1204,9 +1233,13 @@ async def run_next(*, model_call: ModelCall | None = None) -> dict | None:
 
 
 def recover() -> int:
-    """At startup: a run cut off by a restart is marked failed; what it did not read stays pending."""
+    """At startup: a run cut off by a restart is marked failed; what it did not read stays pending.
+    Someone is waiting for the answer to a look (looking.py), so that one goes back in the queue, once."""
     count = 0
     for run in db.list_absorb_runs(statuses=("running",)):
+        if run["look"] and not run["look"].get("again"):
+            count += db.update_absorb_run(run["id"], status="queued", look={**run["look"], "again": 1}, only_if=("running",))
+            continue
         count += db.update_absorb_run(run["id"], status="failed", error="服务重启，吸收中断；没读完的资料下次继续",
                                       finished_at=_stamp(_now()), only_if=("running",))
     return count

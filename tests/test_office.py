@@ -37,6 +37,21 @@ def word(*paragraphs, extra="", comments="", stamp=""):
     return package(**parts)
 
 
+def pdf(text):
+    """一页、一行英文的 PDF。"""
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET"
+    bodies = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+              "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+              f"<</Length {len(stream)}>>stream\n{stream}\nendstream", "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, offsets = "%PDF-1.4\n", []
+    for number, body in enumerate(bodies, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj{body}endobj\n"
+    table = "".join(f"{offset:010} 00000 n \n" for offset in offsets)
+    return (f"{out}xref\n0 {len(bodies) + 1}\n0000000000 65535 f \n{table}"
+            f"trailer<</Size {len(bodies) + 1}/Root 1 0 R>>\nstartxref\n{len(out)}\n%%EOF").encode()
+
+
 class ExtractTests(unittest.TestCase):
     def test_word_keeps_headings_tables_and_comments_but_not_deleted_text(self):
         data = word("开头", extra=(
@@ -84,6 +99,7 @@ class ReadTests(TrackingCase):
         stamp = self.now.timestamp() - hours_ago * 3600
         os.utime(path, (stamp, stamp))
 
+
     def pending(self):
         now = self.now.astimezone(timezone.utc)
         sources.scan("719")
@@ -106,6 +122,29 @@ class ReadTests(TrackingCase):
         self.assertEqual({"方案.docx", "0301/旧日期的函.docx", "纪要.md"}, set(found))      # 复制到「发送用」的不重复读
         self.assertEqual("纪要.md", next(iter(found)))   # 笔记和纪要在前
         self.assertEqual("## 新加的一节", found["方案.docx"])
+
+    def test_what_goes_away_and_comes_back_is_not_new(self):
+        self.put("方案.docx", word("原来就有的"))
+        self.put("图纸.pdf", pdf("old drawing"))
+        self.assertEqual({}, self.pending())
+        hidden = {path: path.rename(path.with_suffix(".bak")) for path in (self.root / "方案.docx", self.root / "图纸.pdf")}
+        self.pending()
+        self.assertEqual({"deleted"}, {item["status"] for item in db.list_source_items("719")})
+        for path, moved in hidden.items():
+            moved.rename(path)
+        self.assertEqual({}, self.pending())
+        self.assertEqual({"active"}, {item["status"] for item in db.list_source_items("719")})
+        self.put("图纸.pdf", pdf("new drawing"), hours_ago=2.5)
+        self.assertEqual({"图纸.pdf": "# 第 1 页\nnew drawing"}, self.pending())
+
+    def test_opened_up_when_someone_asks(self):
+        self.put("方案.docx", word("原来就有的"))
+        self.put("图纸.pdf", pdf("old drawing"))
+        self.pending()
+        self.assertTrue(all(map(sources.only_registered, db.list_source_items("719"))))
+        sources.open_up("719", ["图纸.pdf"])
+        self.assertEqual({"图纸.pdf": "# 第 1 页\nold drawing"}, self.pending())
+        self.assertEqual(["方案.docx"], [item["ref"] for item in db.list_source_items("719") if sources.only_registered(item)])
 
     def test_the_first_document_after_a_scan_is_new(self):
         self.file("a.md", "# 甲\n内容")

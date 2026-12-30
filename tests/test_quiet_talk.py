@@ -201,9 +201,14 @@ class AnswerTests(TalkCase):
 class RecordTests(TalkCase):
     """后台做了什么都查得到：对话里问、撤回，管理员看运行记录。"""
 
-    def noted(self, todo, value="样品到了"):
+    def noted(self, todo, value="样品到了", before=False):
+        """资料里读到的进展，用户同意记上的；before：1.38.0 以前自动记上的。"""
         ids, _ = candidates.queue("719", "absorb", [{"kind": "update_todo", "id": f"T{todo}", "field": "note", "value": value,
                                                      "evidence": {"ref": "沟通/电话记录.md", "date": "2026-12-28", "quote": value}}])
+        if before:
+            candidates.auto_approve(ids, "system:quiet")
+        else:
+            candidates.review(ids[0], "pm", approve=True)
         return ids[0]
 
     def test_what_did_you_change_for_me(self):
@@ -213,7 +218,7 @@ class RecordTests(TalkCase):
         turn = self.say("你最近替我改了什么", reply(calls=[("recent_changes", {})]), reply("改了 2 条。"))
         self.assertEqual("改了 2 条。", turn.reply)
         listed = self.told()[0]["items"]
-        self.assertEqual(["资料里读到，自动记的", "用户说的"], [row["how"] for row in listed])
+        self.assertEqual(["读到以后用户同意的", "用户说的"], [row["how"] for row in listed])
         self.assertIn("《电话记录》", listed[0]["source"])
         self.assertEqual("最近改过的，点错了可以撤回", self.shown["title"])
         self.assertPlain(self.shown)
@@ -241,7 +246,7 @@ class RecordTests(TalkCase):
 
     def test_the_admin_sees_what_happened_and_how_well(self):
         todo, late = self.todo("寄样品"), self.todo("发报价单", "2027-02-01")
-        self.noted(todo)
+        self.noted(todo, before=True)
         ids = [candidates.queue("719", "track", [{"kind": "update_todo", "id": f"T{number}", "field": "status", "value": "done",
                "evidence": {"ref": f"{number}.docx", "date": "2026-12-28", "quote": f"{number}.docx", "how": "done"}}])[0][0]
                for number in (todo, late)]

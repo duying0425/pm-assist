@@ -19,6 +19,7 @@ import ai_client
 import briefing
 import candidates
 import db
+import looking
 import marks
 import memory
 import onboarding
@@ -244,7 +245,17 @@ async def run(chat_id: str, chat_type: str, user: dict, project: str | None, ai_
         turn.followups.append(await asyncio.to_thread(onboarding.answered_card, result.answered))
     if result:
         asyncio.create_task(ai_client.compact_history(chat_id, history_limit(), project))
+        if staff and chat_type == "p2p" and result.reads:
+            asyncio.create_task(_look_again(user, result.reads))
     return turn
+
+
+async def _look_again(user: dict, reads: list[tuple[str, str]]) -> None:
+    """这一轮读过的文件，答复以后带着已经记着的事再对一遍（looking.follow）。"""
+    try:
+        await asyncio.to_thread(looking.follow, user, reads)
+    except Exception:
+        log.exception("follow-up look failed user=%s", user.get("open_id"))
 
 
 async def ask(chat_id: str, user: dict, text: str, *, chat_type: str = "p2p",

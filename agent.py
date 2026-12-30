@@ -308,7 +308,7 @@ POST_HOOKS: list[Callable[[Call, Ctx], None]] = [hook_coverage, hook_serialize, 
 
 _PROGRESS = {
     "list_directory": "浏览目录", "find_files": "查找文件", "read_document": "读取", "search_text": "检索正文",
-    "query_todos": "查询待办", "query_facts": "查询台账", "query_unconfirmed": "查询新读到的事", "delegate": "子任务阅读", "load_skill": "加载方法",
+    "query_todos": "查询待办", "query_facts": "查询台账", "query_unconfirmed": "查询新读到的事", "look_through": "看这批资料", "delegate": "子任务阅读", "load_skill": "加载方法",
     "find_meetings": "查找会议", "read_meeting": "读取会议", "query_people": "查询人员",
     "propose_ledger_changes": "整理入库建议", "answer_unconfirmed": "记下你的决定", "file_meeting": "给会议归项目",
     "recent_changes": "查最近改了什么", "undo_changes": "撤回", "preview_edit": "生成修改预览",
@@ -660,7 +660,11 @@ _ASK_RULE = ("- 写待办和事项只能通过 propose_ledger_changes，提了�
 _SAID_RULE = ("- 写待办和事项只能通过 propose_ledger_changes。用户本人在这里亲口说的（要记的事、谁负责、什么时候、做完了），提了就直接写入，"
               "不用再问要不要记：答复里用一句话说记下了什么、改了什么，卡片上可以撤回。用户说某件事做完了，把那条待办的 status 改成 done。\n"
               "- 本轮读过文件或会议以后、从里面整理出来的，以及人员和组织、定时任务，会先发卡片问用户，答复里说「要记的话点一下卡片」，"
-              "不要说已经记了。返回里的 note 会说明是哪一种。")
+              "不要说已经记了。返回里的 note 会说明是哪一种。\n"
+              "- 用户让你看资料时，不用用户交代对照什么。一批文件（某天以后更新的、一个目录、好几份）用 look_through；一两份用 "
+              "read_document，读完说要点，并对照 related 里已经记着的事说明哪些变了、哪些一致。读过的文件系统随后都会带着已经记着的事"
+              "再对一遍，要更新的另发卡片逐条问用户，所以不用自己为此提 propose_ledger_changes；用户明确说要把哪条记下来时才提。"
+              "答复里可以说「有要更新的会发卡片问你」，不要说一定有。")
 
 
 def write_rule(ctx: Ctx) -> str:
@@ -900,6 +904,7 @@ class Reply:
     material: bool = False    # 本轮读过文件、会议的内容
     settled: list = field(default_factory=list)   # 本轮处理的还没确认的事（candidates 编号）
     shown: list = field(default_factory=list)     # 本轮查到的最近改动（candidates 编号）
+    reads: list = field(default_factory=list)     # 本轮读过正文的文件 [(项目, 路径)]
 
 
 _MEETING_REF = r"(?<![A-Za-z0-9_])M\d+(?![A-Za-z0-9_])"
@@ -909,7 +914,7 @@ _INTERNAL_FIELDS = re.compile(
     r"updated_from|updated_to|created_at|updated_at|in_transcript|from_time|to_time|next_offset|"
     r"total_chars|path_date|root_alias|model_read|files_with_hits|transcript_lines|summary_truncated|content_truncated|"
     # Tool names are internal too; users should read plain Chinese.
-    r"list_directory|find_files|read_document|search_text|workspace_status|preview_edit|write_file|edit_file|delete_file|list_file_changes|query_todos|query_facts|query_unconfirmed|"
+    r"list_directory|find_files|read_document|look_through|search_text|workspace_status|preview_edit|write_file|edit_file|delete_file|list_file_changes|query_todos|query_facts|query_unconfirmed|"
     r"query_people|find_meetings|read_meeting|propose_ledger_changes|schedule_task|ask_user|update_plan|"
     r"load_skill|delegate|start_background_task)\b",
     re.ASCII,
@@ -1110,7 +1115,8 @@ async def respond(*, history: list[dict], user: dict, role: str, chat_id: str, c
         except Exception:
             log.exception("agent continuation save failed turn=%s", ctx.turn_id)
     return Reply(text, used_files, tag, trace_text(ctx), ctx.proposals, ctx.proposal_project, ctx.clarify,
-                 ctx.turn_id, card, ctx.answered, ctx.memory_notes, ctx.from_user(), ctx.material, ctx.settled, ctx.shown)
+                 ctx.turn_id, card, ctx.answered, ctx.memory_notes, ctx.from_user(), ctx.material, ctx.settled, ctx.shown,
+                 list(ctx.reads))
 
 
 async def run_task(*, user: dict, project: str, task: str, create, model: str, max_tokens: int,

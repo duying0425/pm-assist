@@ -421,14 +421,17 @@ class AskTests(TrackingCase):
 
     def test_one_message_with_a_few_and_the_rest_in_the_morning(self):
         self.at(WEDNESDAY)
-        for number in range(7):
-            self.closing(f"第{number}件要办的事{'甲乙丙丁戊己庚'[number] * 3}")
+        for number in range(briefing.NOW_ITEMS + 2):
+            self.closing(f"第{number}件要办的事{'甲乙丙丁戊己庚辛壬癸子丑'[number] * 3}")
         card, = self.ask()
-        self.assertEqual("719 有 5 件事看起来可以关了", card["title"])
-        self.assertEqual([], self.ask(WEDNESDAY + timedelta(hours=2)))
+        self.assertEqual(f"719 有 {briefing.NOW_ITEMS} 件事看起来可以关了", card["title"])
+        self.assertNotIn("都记下来", str(card))         # 能不能关的要一件件答
         reader = briefing.Reader(db.get_user("pm"), WEDNESDAY.date(), ["719"], [], 6)
         items, _ = briefing.pick(reader, 6, db.list_briefings("pm", "2026-12-01"))
         self.assertEqual(2, len([item for item in items if item["kind"] == "new"]))
+        card, = self.ask(WEDNESDAY + timedelta(hours=2))        # 多出来的没人问过，下一张接着问
+        self.assertEqual("719 有 2 件事看起来可以关了", card["title"])
+        self.assertEqual([], self.ask(WEDNESDAY + timedelta(hours=4)))
 
     def test_nights_and_bursts_wait(self):
         night = WEDNESDAY.replace(hour=22)
@@ -525,14 +528,31 @@ class ReadingTests(TrackingCase):
         self.look(WEDNESDAY + timedelta(hours=3))
         self.assertEqual(1, len(db.list_absorb_runs(project="719", statuses=("queued",))))
 
-    def test_progress_is_noted_by_itself_and_chasing_reaches_the_message(self):
+    def test_progress_is_asked_and_noted_once_agreed(self):
+        number = self.todo("温控接口协议发给郑老师")
+        self.at(WEDNESDAY)
+        ids, _ = candidates.queue("719", "file", [{"kind": "update_todo", "id": number, "field": "note", "value": "初稿写完了。",
+                                                   "evidence": {"ref": "记录/进展.md", "date": "2026-12-30", "quote": "初稿写完了"}}])
+        self.assertNotIn("初稿写完了", db.get_todo(number)["body"])
+        self.assertEqual("pending", db.get_candidate(ids[0])["status"])
+        with db.get_conn() as conn:
+            conn.execute("UPDATE candidates SET created_at='2026-12-30 05:00:00'")
+        card, = self.ask()
+        self.assertEqual("读了新资料，719 有 1 处要跟你对一下", card["title"])
+        self.assertIn("温控接口协议发给郑老师\n新进展：初稿写完了（《进展》12-30）。要记上吗？", self.texts(card)[0].replace("*", ""))
+        self.press(card, "记上")
+        self.assertIn("初稿写完了（《进展》12-30）", db.get_todo(number)["body"])
+
+    def test_chasing_noted_before_still_reaches_the_message(self):
         number = self.todo("温控接口协议发给郑老师")
         self.at(WEDNESDAY)
         ids, _ = candidates.queue("719", "file", [{"kind": "update_todo", "id": number, "field": "note", "chasing": True,
                                                    "value": "郑老师 12-30 又问什么时候给。",
                                                    "evidence": {"ref": "记录/沟通.md", "date": "2026-12-30", "quote": "什么时候给"}}])
+        row = db.get_candidate(ids[0])
+        self.assertEqual((25, briefing.MUST), briefing._matters(row, row["payload"], WEDNESDAY.date()))      # 现在先问
+        candidates.auto_approve(ids, "system:quiet")            # 1.38.0 以前自动记上的
         self.assertIn("郑老师 12-30 又问什么时候给（《沟通》12-30）", db.get_todo(number)["body"])
-        self.assertEqual("approved", db.get_candidate(ids[0])["status"])
         with patch.object(briefing, "datetime", wraps=datetime) as clock:
             clock.now.side_effect = lambda tz=None: WEDNESDAY.astimezone(tz)
             with db.get_conn() as conn:

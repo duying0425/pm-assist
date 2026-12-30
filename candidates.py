@@ -139,6 +139,11 @@ def closing(payload: dict) -> bool:
     return payload.get("field") == "status" and payload.get("value") in _CLOSED
 
 
+def updating(row: dict) -> bool:
+    """这条建议是不是要改已经记着的某件事（进展、日期、负责人、状态、被新的结论代替），不是新的事。"""
+    return row["op"] in ("update", "supersede") and row["target_type"] in ("todo", "fact")
+
+
 def _waiting_or_new(conn, project: str, change: ledger.Change, item: dict, fingerprint: str) -> tuple[dict | None, str]:
     """无感支持的项目里「可以关了」怎么算问过：同一件事一次只问一条；答过「还没完」以后，看到新的依据可以再问，
     同一处依据不再问。返回 (正在等回答的那条, 带上依据的指纹)。"""
@@ -239,8 +244,7 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
     screened = reconcile.screen(project, proposals, revive=revive)
     ids, dropped, silent = [], screened.repeats(), quiet.enabled(project)
     for item in screened.proposals:
-        noted = silent and item.get("field") == "note" and (item.get("evidence") or {}).get("ref")
-        if noted:
+        if silent and item.get("field") == "note" and (item.get("evidence") or {}).get("ref"):      # 进展里注明出处
             item = {**item, "value": f"{str(item.get('value') or '')[:240].rstrip('。')}（{evidence_name(item['evidence'])}）"}
         try:
             with db.transaction(write=True) as conn:
@@ -250,8 +254,6 @@ def queue(project: str, origin: str, proposals: list[dict], *, revive: bool = Fa
             continue
         if candidate_id:
             ids.append(candidate_id)
-            if noted:       # 新进展只往正文后面加一行，注明出处，不用人点
-                auto_approve([candidate_id], "system:quiet")
     return ids, dropped
 
 
