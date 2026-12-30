@@ -20,7 +20,7 @@ OTHER = "2026-12-28_纪要.md"
 
 def answer(*verdicts):
     """按顺序：(判断, 哪一条)。"""
-    return {"results": [{"i": number, "verdict": verdict, "n": cited, "why": "后来说过"}
+    return {"results": [{"i": number, "verdict": verdict, "n": cited, "why": "郑老师收到了"}
                         for number, (verdict, cited) in enumerate(verdicts, 1)]}
 
 
@@ -52,7 +52,7 @@ class WithdrawTests(RecheckCase):
         self.assertEqual("看完了，没有要更新的", card["title"])
         status, why = self.state("温控样件送检")
         self.assertEqual("expired", status)
-        self.assertIn("后来的说法不同：后来说过（2026-12-29_周报.md）", why)
+        self.assertIn("后来的说法不同：郑老师收到了（2026-12-29_周报.md）", why)
         run = db.list_absorb_runs(project="719")[0]
         self.assertEqual((2, 0, 1), (run["calls"], run["proposed"], run["dropped"]))
 
@@ -151,14 +151,14 @@ class HalfTests(RecheckCase):
 
     def test_only_what_the_quote_says_is_kept(self):
         self.start(OLD, LATE)
-        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检") | {"body": "先电话确认"}]},
-                           {"results": [{"i": 1, "basis": "周五送检", "verdict": "half", "fix": "温控样件周五送检", "why": "没说客户"}]}])
-        self.assertEqual(("pending", ""), self.state("温控样件周五送检"))
+        self.read(replies=[{"changes": [new("温控样件周五送检，通知客户到场", OLD, "温控样件周五送检") | {"body": "先电话确认"}]},
+                           {"results": [{"i": 1, "basis": "周五送检", "verdict": "half", "fix": "周五把温控样件送检", "why": "没说客户"}]}])
+        self.assertEqual(("pending", ""), self.state("温控样件周五送检"))             # 留的是原来的半句，不用它新写的
         self.assertEqual("先电话确认", next(iter(db.list_candidates(projects=["719"])))["payload"]["body"])
 
     def test_what_was_made_up_leaves_the_note_too(self):
         self.start(OLD, LATE)
-        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检") | {"body": "先电话确认。通知客户到场要提前两天"}]},
+        self.read(replies=[{"changes": [new("温控样件送检，通知客户到场", OLD, "温控样件周五送检") | {"body": "先电话确认。通知客户到场要提前两天"}]},
                            {"results": [{"i": 1, "verdict": "half", "fix": "温控样件送检", "why": "没说客户"}]}])
         self.assertEqual("先电话确认。", next(iter(db.list_candidates(projects=["719"])))["payload"]["body"])
 
@@ -166,10 +166,10 @@ class HalfTests(RecheckCase):
         """给模型看的只有原话前后一小段，它说没提到的，在同一份资料的别处写着：标题不动。"""
         self.file(OLD, "# 计划\n温控样件周五送检\n" + "别的安排照旧，按原来的分工做\n" * 30 + "送检时通知客户到场")
         self.start(OLD, LATE)
-        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检")]},
+        self.read(replies=[{"changes": [new("温控样件送检，通知客户到场", OLD, "温控样件周五送检")]},
                            {"results": [{"i": 1, "verdict": "half", "fix": "温控样件送检", "why": "没说客户"}]}])
         self.assertNotIn("客户到场", self.model.calls[1][1]["content"].partition("前后的文字")[2])
-        self.assertEqual("pending", self.state("温控样件送检并通知客户到场")[0])
+        self.assertEqual("pending", self.state("温控样件送检，通知客户到场")[0])
 
     def test_said_elsewhere_in_the_same_file_is_not_baseless(self):
         for title, state in (("通知客户到场", "pending"), ("预约实验室排期", "expired")):
@@ -215,6 +215,15 @@ class KeepTests(RecheckCase):
                         recheck._settle("719", [item], {1: {"verdict": "repeat", "n": "A1", "basis": "送检温控样件"}}, out, self.now)
                         self.assertEqual((set(), {7}), (set(out.withdrawn), out.ask))
 
+    def test_out_of_date_for_a_reason_not_in_what_it_cites_is_kept(self):
+        payload = {"kind": "new_todo", "title": "温控样件送检", "evidence": {"quote": "周五给郑老师送检温控样件"}}
+        item = recheck.Item({"id": 7, "payload": payload}, recheck._said(payload), passages=[recheck.Passage(LATE, "2026-12-29", "温控样件周五已经送检")])
+        for why, gone in (("周五已经送检", True), ("改走水路运输", False)):
+            with self.subTest(why), patch.object(db, "get_candidate", return_value={"status": "done"}):
+                out = recheck.Checked()
+                recheck._settle("719", [item], {1: {"verdict": "stale", "n": "B1", "why": why}}, out, self.now)
+                self.assertEqual(({7}, set()) if gone else (set(), {7}), (set(out.withdrawn), out.ask))
+
     def test_what_was_not_answered_is_asked_once_more(self):
         self.start(OLD, LATE)
         self.read(replies=[{"changes": self.changes}, {"results": []}, answer(("stale", "B1"))])
@@ -228,7 +237,7 @@ class KeepTests(RecheckCase):
 
     def test_answers_before_a_cut_still_count(self):
         self.start(OLD, LATE)
-        cut = absorb.AbsorbModelError("输出被截断", {}, '{"results":[{"i":1,"verdict":"stale","n":"B1","why":"送过了"},{"i":2,"ver')
+        cut = absorb.AbsorbModelError("输出被截断", {}, '{"results":[{"i":1,"verdict":"stale","n":"B1","why":"费用由郑老师出"},{"i":2,"ver')
         self.read(replies=[{"changes": self.changes}, cut])
         self.assertEqual("expired", self.state("温控样件送检")[0])
 
@@ -281,6 +290,14 @@ class UpdateTests(RecheckCase):
         self.assertEqual(("", ["pending"]), self.progress())
         with patch.object(absorb, "usage_left", return_value={"calls": 1, "chars": 100000}):
             self.assertEqual("", self.progress()[0])
+
+    def test_a_change_hung_on_the_wrong_matter_is_asked(self):
+        """原话说的是给三家发材料，挂到了「节点表」上：模型说没问题也先问。"""
+        settings.update("memory_auto_update", "medium", "admin", project="719")
+        number = self.todo("五家时间节点表")
+        self.file(OLD, "# 计划\n试验大纲今天就发给他们")
+        self.reads([update(number, "note", "今天发出", OLD, "试验大纲今天就发给他们")], ("keep", ""), paths=[OLD])
+        self.assertEqual("", db.get_todo(number)["body"])
 
     def test_what_another_record_says_counts(self):
         """后来的说法记在别的事项里：改动也看得到，可以算过时，不能算「已经写着」。"""
