@@ -127,9 +127,10 @@ class HalfTests(RecheckCase):
 
     def test_only_what_the_quote_says_is_kept(self):
         self.start(OLD, LATE)
-        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检")]},
+        self.read(replies=[{"changes": [new("温控样件送检并通知客户到场", OLD, "温控样件周五送检") | {"body": "先电话确认"}]},
                            {"results": [{"i": 1, "basis": "周五送检", "verdict": "half", "fix": "温控样件周五送检", "why": "没说客户"}]}])
         self.assertEqual(("pending", ""), self.state("温控样件周五送检"))
+        self.assertEqual("先电话确认", next(iter(db.list_candidates(projects=["719"])))["payload"]["body"])      # 说明可能出自别处，留着
 
 
 class KeepTests(RecheckCase):
@@ -146,6 +147,23 @@ class KeepTests(RecheckCase):
                 item = recheck.Item(row, [], [], [recheck.Passage(LATE, "2026-12-29", "费用由郑老师出")])
                 recheck._settle("719", [item], {1: {"verdict": verdict, "n": cited}}, out, self.now)
                 self.assertEqual(({}, set()), (out.withdrawn, out.ask))
+
+    def test_a_record_about_something_else_is_not_a_repeat(self):
+        """它说「已经记过了」，可指的那一条写的是别的事：新的照旧记着，要改的先问。"""
+        for kind, asked in (("new_todo", set()), ("update_todo", {7})):
+            for record, kept in (("编制对模型设计的要求", True), ("温控样件周五送检", False)):
+                with self.subTest(kind=kind, record=record):
+                    payload = {"kind": kind, "title": "温控样件送检", "evidence": {"quote": "周五给郑老师送检温控样件"}}
+                    item = recheck.Item({"id": 7, "payload": payload}, recheck._said(payload), [recheck.Record("meeting", 0, record, record)])
+                    out = recheck.Checked()
+                    with patch.object(db, "get_candidate", return_value={"status": "done"}):
+                        recheck._settle("719", [item], {1: {"verdict": "repeat", "n": "A1", "basis": "送检温控样件"}}, out, self.now)
+                    self.assertEqual((set() if kept else {7}, asked if kept else set()), (set(out.withdrawn), out.ask))
+
+    def test_what_was_not_answered_is_asked_once_more(self):
+        self.start(OLD, LATE)
+        self.read(replies=[{"changes": self.changes}, {"results": []}, answer(("stale", "B1"))])
+        self.assertEqual((3, "expired"), (len(self.model.calls), self.state("温控样件送检")[0]))
 
     def test_a_failed_check_keeps_everything(self):
         self.start(OLD, LATE)
@@ -227,6 +245,18 @@ class UpdateTests(RecheckCase):
 
 
 class ShownTests(RecheckCase):
+    def test_an_entry_in_a_register_counts_by_its_own_date(self):
+        """今天又存过的决议台账里，旧决议还是旧的；写着以后日期的不算。"""
+        self.assertEqual("2026-12-08", recheck._dated("| 2026-12-08-A | 温控样件送检改由外协做 |", "2026-12-30"))
+        self.assertEqual("2026-12-30", recheck._dated("温控样件送检改到 2027-01-08", "2026-12-30"))
+        self.file(OLD, "# 计划\n周五给郑老师送检温控样件")
+        self.file("2026-12-29_决议台账.md", "| 2026-12-08 | 温控样件送检先不做 |")
+        self.reads([new("温控样件送检", OLD, "周五给郑老师送检温控样件")], paths=[OLD, "2026-12-29_决议台账.md"])
+        self.assertEqual(1, len(self.model.calls))
+
+    def test_a_date_years_away_says_which_year(self):
+        self.assertEqual(["2028-12-31", "01-06", "12-20"], [briefing._due(day) for day in ("2028-12-31", "2027-01-06", "2026-12-20")])
+
     def test_long_text_is_cut_by_lines(self):
         parts = list(recheck._windows("第一行\n\n" + "长" * 500 + "\n最后一行"))
         self.assertTrue(all(len(part) <= recheck.WINDOW for part in parts), parts)
