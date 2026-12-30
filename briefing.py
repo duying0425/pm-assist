@@ -253,6 +253,15 @@ def _noun(row: dict) -> str:
     return wording.TYPE_LABELS.get(row["payload"].get("type", ""), "事项") if row["target_type"] == "fact" else "待办"
 
 
+def _due(day: str) -> str:
+    """到期日。离现在半年以上的带上年份，不然 2028 年的 12-31 看着像明天。"""
+    try:
+        far = abs((date.fromisoformat(day) - datetime.now(db.SHANGHAI).date()).days) > 180
+    except ValueError:
+        return day
+    return day if far else day[5:]
+
+
 def _new_text(row: dict) -> tuple[str, str, str]:
     """(正文, 同意的按钮, 不同意的按钮)。"""
     item, source = row["payload"], source_text(row["payload"])
@@ -281,7 +290,7 @@ def _new_text(row: dict) -> tuple[str, str, str]:
     more = item.get("again") or []
     said = f"{source}里提到" + (f"，{_place(more[-1]['ref'], more[-1]['date'])}里又说到" if more else "") if source else ""
     meta = "，".join(filter(None, [said, f"{_clean(item.get('owner'), 20)} 负责" if item.get("owner")
-                                  else "", f"{item['due_date'][5:]} 到期" if item.get("due_date") else ""]))
+                                  else "", f"{_due(item['due_date'])} 到期" if item.get("due_date") else ""]))
     return f"{title}\n{meta or '新读到的'}{but}。要记成{kind}吗？", "记下来", "不用"
 
 
@@ -846,7 +855,7 @@ def _change_text(row: dict) -> tuple[str, str, str, str]:
     if row["target_type"] in _LEDGER:
         meta = "，".join(filter(None, [
             _noun(row), f"{_clean(item.get('owner'), 20)} 负责" if item.get("owner") else "",
-            f"{item['due_date'][5:]} 到期" if item.get("due_date") else "",
+            f"{_due(item['due_date'])} 到期" if item.get("due_date") else "",
             f"代替原来的「{_clean(item.get('entity_title'), 30)}」" if row["op"] == "supersede" else ""]))
         return f"**{name}**\n{meta}", "✅ 记下了", "记下来", "不用"
     head, _, detail = wording.suggestion_row_text(item).partition("\n")
