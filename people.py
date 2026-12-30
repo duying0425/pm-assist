@@ -369,6 +369,9 @@ class RoleBook:
         return self._titles.get(person, "")
 
 
+TODO_PEOPLE, TODO_ROWS = 5, 5      # 查到的人不多时，才带出各人名下的待办
+
+
 def lookup(user: dict, name: str | None = None, team: str | None = None, project: str | None = None,
            *, limit: int = 30, chat_type: str = "p2p") -> dict:
     project = access.people_project(user, project)
@@ -459,12 +462,22 @@ def lookup(user: dict, name: str | None = None, team: str | None = None, project
     teams = teams[:limit - len(people)]
     organizations = organizations[:limit - len(people) - len(teams)]
     notes = notes[:limit - len(people) - len(teams) - len(organizations)]
+    if project and 0 < len(people) <= TODO_PEOPLE and access.ledger_viewer(user, chat_type) == "pm":
+        for entry in people:
+            entry["open_todos"] = _open_todos({entry["name"], *entry["aliases"]}, project)
     hint = ""
     if total > limit:
         hint = "还有更多结果，可按姓名、团队或项目缩小范围。"
     elif not total:
         hint = "没有符合条件的人员或组织，可换姓名、别名或团队名称。"
     return {"people": people, "teams": teams, "organizations": organizations, "notes": notes, "total": total, "hint": hint}
+
+
+def _open_todos(names: set[str], project: str) -> dict:
+    """名下没完成的待办：总数和最早到期的几条。查到零条也照给，助手才能放心说「没有」。"""
+    found = db.query_todos(project, owner=names, sort="due", limit=TODO_ROWS)
+    return {"total": found["total"], "items": [{"id": f"#T{row['id']}", "title": row["title"], "due_date": row["due_date"]}
+                                               for row in found["items"]]}
 
 
 def _project_roles(user: dict, ids: list[int], project: str | None, chat_type: str) -> dict[int, list[dict]]:

@@ -385,6 +385,9 @@ class UnitTests(unittest.TestCase):
         prompt = project_profile.for_consumer("719", "agent", "pm")
         self.assertIn("- 星河汽车：赵总", prompt)
         self.assertNotIn("还没登记单位", prompt)
+        self.assertIn("没查过不要说没有待办", prompt)                          # 名单里只有角色，待办要另查
+        self.assertNotIn("没查过不要说没有待办", project_profile.for_consumer("719", "agent", "member"))
+        self.assertNotIn("没查过不要说没有待办", project_profile.for_consumer("719", "absorb", "pm"))
 
     def test_moving_or_unlinking_a_person_changes_the_units(self):
         link = stakeholders.link("719", self.zhao, {"role": "客户决策人"})

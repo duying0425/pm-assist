@@ -374,6 +374,9 @@ def for_consumer(project: str | None, consumer: str, viewer: str | None) -> str:
              if item.key in values and consumer in item.inject and viewer in item.visible]
     if people:
         lines += ["关键干系人：", *people]
+        if viewer == "pm" and consumer == "agent":
+            lines.append("以上只有角色和职责。问某人是谁、负责什么，或某件事该找谁时，再用 query_people 查一次，"
+                         "名下有没完成的待办就一起说，快到期或已逾期的说清日期；没查过不要说没有待办。")
     if placed := stakeholders.unit_lines(project, viewer, unplaced=False):
         lines += ["参与单位（按项目成员和干系人的归属）：", *placed]
     if viewer == "pm" and consumer == "agent":

@@ -687,7 +687,7 @@ def forget(args, ctx):
 
 @tool("query_people",
       "按姓名、别名或单位、部门、团队名查人：职务、上下级、在各项目里的角色和职责（project_roles），人员带 P 编号（提人员建议时用）；"
-      "notes 是项目知识里写到这个人或团队的条目。私聊默认查本人项目，群聊只查本群绑定项目。",
+      "notes 是项目知识里写到这个人或团队的条目；查到的人不多时还带 open_todos，是名下没完成的待办（总数和最早到期的几条）。私聊默认查本人项目，群聊只查本群绑定项目。",
       {"name": {"type": "string", "description": "姓名或别名；只知道做什么的写职责，如「架构师」"},
        "team": {"type": "string", "description": "单位、部门或团队名"},
        "project": {"type": "string", "description": "项目名"},
@@ -705,11 +705,12 @@ def query_people(args, ctx):
                                limit=args.get("limit", 30), chat_type=ctx.chat_type)
     except access.ProjectAccessError:
         raise ToolError("no_permission", "只能查询本人项目的人员与相关方。") from None
-    for row in result["people"] + result["teams"] + result["organizations"]:
+    for row in result["people"] + result["teams"] + result["organizations"] + result["notes"]:
         if row.get("project"):
             ctx.projects_used.add(row["project"])
         if row.get("ref"):
             ctx.ids.add(row["ref"])
+        ctx.ids.update(todo["id"] for todo in row.get("open_todos", {}).get("items", []))
     _trace(ctx, f"query_people → {result['total']} 项")
     return result
 

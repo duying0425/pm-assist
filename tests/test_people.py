@@ -53,6 +53,28 @@ class PeopleToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(team["people"]))
         self.assertTrue(team["hint"])
 
+    async def test_a_person_comes_with_their_open_todos_for_the_pm_only(self):
+        late = db.add_todo("补验证记录", owner="老李", due_date="2026-01-05", project="719")
+        db.add_todo("整理样品", owner="张三、李四", project="719")
+        done = db.add_todo("寄样品", owner="李四", project="719")
+        db.update_todo(done, status="done")
+        db.add_todo("别的项目的事", owner="李四", project="other")
+        ctx = self.ctx()
+        person = (await self.call(ctx=ctx, name="李四"))["people"][0]
+        self.assertEqual(2, person["open_todos"]["total"])
+        self.assertEqual({"id": f"#T{late}", "title": "补验证记录", "due_date": "2026-01-05"}, person["open_todos"]["items"][0])
+        self.assertIn(f"#T{late}", ctx.ids)                                  # 答复里可以引用
+        nobody = (await self.call(name="目录独立人员"))["people"][0]
+        self.assertEqual({"total": 0, "items": []}, nobody["open_todos"])      # 查过、确实没有
+        for ctx in (self.ctx("member"), self.ctx(chat_type="group", project="719")):
+            self.assertNotIn("open_todos", json.dumps(await self.call(ctx=ctx, name="李四"), ensure_ascii=False))
+
+    async def test_knowledge_brought_along_can_be_cited(self):
+        ctx = self.ctx()
+        notes = (await self.call(ctx=ctx, name="李四"))["notes"]
+        self.assertTrue(notes)
+        self.assertLessEqual({row["ref"] for row in notes}, ctx.ids)
+
     async def test_people_are_found_by_what_they_do_in_the_project(self):
         import stakeholders
         person = next(row["id"] for row in db.list_org_units("person") if row["name"] == "目录独立人员")
