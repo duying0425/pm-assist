@@ -86,11 +86,16 @@ tr:hover td{background:#fafafa}
 .mem-chip[aria-pressed="true"]{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
 .mem-wrap{overflow-x:auto}
 .mem-wrap table{min-width:900px}
+.mem-wrap .actions{width:max-content}
+.mem-notice:not(:empty){position:sticky;bottom:16px;display:flex;gap:12px;align-items:center;margin:12px auto 0;max-width:100%;width:max-content;padding:10px 14px;background:var(--text);color:white;border-radius:8px;box-shadow:0 4px 14px #0f172a26}
+.mem-notice span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mem-notice button{background:none;border:0;color:#bfdbfe;cursor:pointer;font:inherit;white-space:nowrap}
+.mem-notice button:hover{text-decoration:underline}
 .mem-line{display:flex;gap:8px;align-items:flex-start}
 .mem-line.nested{padding-left:12px}
 .mem-line svg{flex:none;margin-top:2px}
 .mem-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.mem-link{background:none;border:none;padding:0;font:inherit;font-weight:500;line-height:1.4;color:inherit;text-align:left;cursor:pointer}
+.mem-link{background:none;border:none;padding:0;font:inherit;font-weight:500;line-height:1.4;color:inherit;text-align:left;cursor:pointer;overflow-wrap:anywhere}
 .mem-link:hover{color:var(--primary)}
 .mem-sub{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .mem-body{color:#475569;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -109,6 +114,20 @@ tr:hover td{background:#fafafa}
 .mem-kinds input{margin-top:3px;flex:none}
 .mem-kinds small{display:block;font-size:12px;color:#475569;line-height:1.4}
 .fg .hint{font-size:12px;color:var(--muted);margin-top:4px}
+/* 窄屏上状态和操作随条目换行，避免横滑才能看到。 */
+@media(max-width:940px){
+  .mem-wrap table,.mem-wrap tbody{display:block;min-width:0}
+  .mem-wrap thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .mem-wrap tr{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:12px}
+  .mem-wrap tr+tr{border-top:1px solid var(--border)}
+  .mem-wrap td{border:0;padding:0;min-width:0;overflow-wrap:anywhere}
+  .mem-wrap .mem-content{order:1;width:100%}
+  .mem-wrap td[data-label]{order:2;font-size:12px}
+  .mem-wrap td[data-label]::before{content:attr(data-label) " ";color:var(--muted)}
+  .mem-wrap .mem-actions{order:3;margin-left:auto}
+  .mem-wrap .btn-sm{height:32px}
+  .mem-wrap .empty{width:100%}
+}
 
 /* Form */
 .fg{margin-bottom:14px}
@@ -168,6 +187,7 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
         <option value="open">进行中</option>
         <option value="closed">已了结</option>
         <option value="">全部状态</option>
+        <optgroup id="memory-results" label="按结果筛选"></optgroup>
       </select>
       <select id="memory-project" class="project-filter" aria-label="项目" onchange="loadMemory()">
         <option value="">全部项目</option>
@@ -178,14 +198,15 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
     <div class="table-wrap mem-wrap">
       <table>
         <thead><tr>
-          <th style="width:9%">类型</th><th style="width:46%">内容</th>
+          <th style="width:9%">类型</th><th>内容</th><th style="width:8%">状态</th>
           <th style="width:9%">负责人</th><th style="width:7%">优先级</th>
           <th style="width:9%">截止日期</th><th style="width:9%">更新</th>
-          <th style="width:11%">操作</th>
+          <th style="width:1%">操作</th>
         </tr></thead>
         <tbody id="memory-tbody"></tbody>
       </table>
     </div>
+    <div id="memory-notice" class="mem-notice" role="status"></div>
   </div>
 
   <!-- 用户 -->
@@ -425,8 +446,14 @@ pre,pre *{font-family:Consolas,'Courier New',monospace!important}
 <script>
 // ── Constants ─────────────────────────────────────────────
 const PRIO_ZH = {high:'高',medium:'中',low:'低'};
-const STATUS_ZH = {active:'进行中',resolved:'已解决',archived:'已归档'};
-const TODO_STATUS_ZH = {open:'进行中',done:'已完成',cancelled:'已取消'};
+// 结果名称、按钮和确认提示用同一份定义。进行中的待办和事项分别存 open、active。
+const MEM_RESULTS = {
+  done:      {label:'已完成',action:'完成'},
+  resolved:  {label:'已解决',action:'解决'},
+  cancelled: {label:'已取消',action:'取消待办',confirm:true},
+  archived:  {label:'已归档',action:'归档',confirm:true},
+};
+const memLabel=s=>s==='open'||s==='active'?'进行中':MEM_RESULTS[s]?.label||s;
 const SCOPE_ZH = {dept:'部门',project:'项目',client:'客户',global:'全局'};
 const CONF_ZH = {universal:'铁律',common:'通常',assumed:'推测'};
 const ROLE_ZH = {super_admin:'管理员',pm:'项目经理',member:'成员',pending:'待审批'};
@@ -434,7 +461,6 @@ const USER_STATUS_ZH = {active:'已激活',pending:'待审批',rejected:'已拒�
 
 const KIND_S = {todo:['#dbeafe','#1e40af'],risk:['#fee2e2','#991b1b'],dependency:['#fef3c7','#92400e'],milestone:['#d1fae5','#065f46'],decision:['#ede9fe','#5b21b6'],knowledge:['#f1f5f9','#475569']};
 const PRIO_S = {high:['#fee2e2','#991b1b'],medium:['#fef9c3','#854d0e'],low:['#f0fdf4','#166534']};
-const TSTAT_S = {open:['#dbeafe','#1e40af'],done:['#d1fae5','#065f46'],cancelled:['#f1f5f9','#64748b']};
 const USTAT_S = {active:['#d1fae5','#065f46'],pending:['#fef3c7','#92400e'],rejected:['#fee2e2','#991b1b'],inactive:['#f1f5f9','#64748b']};
 const CONF_S = {universal:['#fee2e2','#991b1b'],common:['#dbeafe','#1e40af'],assumed:['#f1f5f9','#64748b']};
 const SCOPE_S = {global:['#ede9fe','#5b21b6'],dept:['#dbeafe','#1e40af'],project:['#d1fae5','#065f46'],client:['#fef3c7','#92400e']};
@@ -459,7 +485,11 @@ const escA=s=>String(s??'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace
 function bdg(text,bg,fg='#1f2937'){return`<span style="background:${bg};color:${fg};padding:1px 7px;border-radius:4px;font-size:11px;font-weight:600;white-space:nowrap">${esc(text)}</span>`;}
 function kbdg(k){const[bg,fg]=KIND_S[k.name]||['#f1f5f9','#374151'];return bdg(k.label,bg,fg);}
 function pbdg(p){if(!p)return'—';const[bg,fg]=PRIO_S[p]||['#f1f5f9','#374151'];return bdg(PRIO_ZH[p]||p,bg,fg);}
-function tsbdg(s){const[bg,fg]=TSTAT_S[s]||['#f1f5f9','#374151'];return bdg(TODO_STATUS_ZH[s]||s,bg,fg);}
+function memBadge(s){
+  if(s==='done'||s==='resolved')return bdg(memLabel(s),'#d1fae5','#065f46');
+  if(s==='cancelled'||s==='archived')return bdg(memLabel(s),'#f1f5f9','#475569');
+  return bdg(memLabel(s),'#dbeafe','#1e40af');
+}
 function usbdg(s){const[bg,fg]=USTAT_S[s]||['#f1f5f9','#374151'];return bdg(USER_STATUS_ZH[s]||s,bg,fg);}
 function cfbdg(c){const[bg,fg]=CONF_S[c]||['#f1f5f9','#374151'];return bdg(CONF_ZH[c]||c,bg,fg);}
 function scbdg(s,r){const[bg,fg]=SCOPE_S[s]||['#f1f5f9','#374151'];return bdg((SCOPE_ZH[s]||s)+(r?'/'+r:''),bg,fg);}
@@ -516,7 +546,7 @@ async function loadStats(){
     </div>
     <div class="mini-grid">
       <div class="mini-card"><h4>项目记忆分布</h4>${stats.kinds.filter(k=>k.cnt).map(k=>`<div class="mini-row">${kbdg(k)}<span>${k.cnt} 条</span></div>`).join('')||'<span style="color:var(--muted)">暂无</span>'}</div>
-      <div class="mini-card"><h4>待办统计</h4>${['open','done','cancelled'].map(s=>`<div class="mini-row">${tsbdg(s)}<span>${tm[s]||0} 条</span></div>`).join('')}</div>
+      <div class="mini-card"><h4>待办统计</h4>${['open','done','cancelled'].map(s=>`<div class="mini-row">${memBadge(s)}<span>${tm[s]||0} 条</span></div>`).join('')}</div>
       <div class="mini-card"><h4>最近 AI 洗盘</h4><div style="color:var(--muted);font-size:13px;margin-bottom:10px">${esc(stats.last_review)}</div><div class="mini-row"><span>模式</span><strong>${stats.review_mode==='direct_cleanup'?'直接清洗':'仅报告'}</strong></div>${currentUser.role==='super_admin'?`<div style="display:flex;gap:6px;margin-top:10px"><button class="btn btn-sm ${stats.review_mode==='report_only'?'btn-primary':''}" onclick="setReviewMode('report_only')">仅报告</button><button class="btn btn-sm ${stats.review_mode==='direct_cleanup'?'btn-primary':''}" onclick="setReviewMode('direct_cleanup')">直接清洗</button></div>`:''}</div>
     </div>`;
 }
@@ -530,12 +560,15 @@ async function setReviewMode(mode){
 const RANK={high:0,medium:1,low:2};
 let memIndex=new Map(), memKind='', memForm=null, memPicked=false;
 const isTodo=it=>it.kind==='todo';
-const isOpen=it=>it.status===(isTodo(it)?'open':'active');
+const openStatus=it=>isTodo(it)?'open':'active';
+const isOpen=it=>it.status===openStatus(it);
+const memSuffix=it=>isOpen(it)?'':`（${memLabel(it.status)}）`;
 const memFind=ref=>memIndex.get(ref);
 const kindOf=name=>lastMemory.kinds.find(k=>k.name===name)||{name,label:name,hint:''};
-const memState=it=>(isTodo(it)?TODO_STATUS_ZH:STATUS_ZH)[it.status]||it.status;
 const memOrder=(a,b)=>(RANK[a.priority]??3)-(RANK[b.priority]??3)||String(b.updated_at).localeCompare(String(a.updated_at));
 const memPath=it=>(isTodo(it)?'/todos/':'/facts/')+it.id;
+for(const [status,result] of Object.entries(MEM_RESULTS))
+  document.getElementById('memory-results').append(new Option(result.label,status));
 
 async function loadMemory(){
   const project=document.getElementById('memory-project').value;
@@ -545,8 +578,13 @@ async function loadMemory(){
 }
 function pickKind(name){memKind=name;renderMemory();}
 function renderMemory(){
+  document.getElementById('memory-notice').replaceChildren();
   const status=document.getElementById('memory-status').value;
-  const base=lastMemory.items.filter(it=>!status||isOpen(it)===(status==='open'));
+  const base=lastMemory.items.filter(it=>{
+    if(status==='open')return isOpen(it);
+    if(status==='closed')return !isOpen(it);
+    return !status||it.status===status;
+  });
   const chip=(name,label,count)=>`<button type="button" class="btn mem-chip" aria-pressed="${memKind===name}" onclick="pickKind('${name}')">${esc(label)}<small>${count}</small></button>`;
   document.getElementById('memory-chips').innerHTML=chip('','全部',base.length)+lastMemory.kinds.map(k=>chip(k.name,k.label,base.filter(it=>it.kind===k.name).length)).join('');
   const shown=base.filter(it=>!memKind||it.kind===memKind).sort(memOrder);
@@ -556,34 +594,63 @@ function renderMemory(){
   if(!memKind)for(const it of shown){const on=isTodo(it)&&it.facts.find(ref=>refs.has(ref));if(on)(under[on]=under[on]||[]).push(it);}
   const nested=new Set(Object.values(under).flat().map(it=>it.ref));
   document.getElementById('memory-tbody').innerHTML=shown.filter(it=>!nested.has(it.ref)).map(it=>
-    memRow(it,false)+(under[it.ref]||[]).map(t=>memRow(t,true)).join('')).join('')||'<tr><td colspan="7" class="empty">没有符合条件的内容</td></tr>';
+    memRow(it,false)+(under[it.ref]||[]).map(t=>memRow(t,true)).join('')).join('')||'<tr><td colspan="8" class="empty">没有符合条件的内容</td></tr>';
 }
 function memRow(it,nested){
   const todo=isTodo(it), todos=(it.todos||[]).map(memFind), left=todos.filter(isOpen).length;
   let sub=it.body&&it.body!==it.title?it.body:'';
-  if(todo&&!nested&&it.facts.length)sub='为了'+it.facts.map(ref=>`「${memFind(ref).title}」`).join('');
+  if(todo&&!nested&&it.facts.length)sub='为了'+it.facts.map(memFind).map(f=>`「${f.title}」${memSuffix(f)}`).join('、');
   else if(!todo&&memKind&&todos.length)sub=(left?`${left} 条待办没做完`:'')+(todos.length>left?`${left?'，':''}${todos.length-left} 条待办已了结`:'');
   return`<tr>
     <td>${kbdg(kindOf(it.kind))}</td>
-    <td><div class="mem-line${nested?' nested':''}">${nested?'<svg aria-hidden="true" width="12" height="14" viewBox="0 0 12 14" fill="none" stroke="#94a3b8" stroke-width="1.5"><path d="M2 0v8h9"/></svg>':''}<div style="min-width:0">
-      <div class="mem-head"><button type="button" class="mem-link" onclick="openEntry('${it.ref}')">${esc(it.title)}</button>${isOpen(it)?'':bdg(memState(it),'#f1f5f9','#475569')}</div>
+    <td class="mem-content"><div class="mem-line${nested?' nested':''}">${nested?'<svg aria-hidden="true" width="12" height="14" viewBox="0 0 12 14" fill="none" stroke="#94a3b8" stroke-width="1.5"><path d="M2 0v8h9"/></svg>':''}<div style="min-width:0">
+      <div class="mem-head"><button type="button" class="mem-link" onclick="openEntry('${it.ref}')">${esc(it.title)}</button></div>
       ${sub?`<div class="mem-sub">${esc(sub)}</div>`:''}</div></div></td>
-    <td>${esc(it.owner||'—')}</td>
-    <td>${pbdg(it.priority)}</td>
-    <td class="date">${fd(it.due_date)}</td>
-    <td class="date">${fd(it.updated_at)}</td>
-    <td><div class="actions"><button class="btn btn-sm" onclick="editEntry('${it.ref}')">编辑</button>${!isOpen(it)?'':todo
-      ?`<button class="btn btn-sm btn-success-ghost" onclick="setEntry('${it.ref}','done')">完成</button>`
-      :`<button class="btn btn-sm btn-danger-ghost" onclick="setEntry('${it.ref}','archived')">归档</button>`}</div></td>
+    <td>${memBadge(it.status)}</td>
+    <td data-label="负责人">${esc(it.owner||'—')}</td>
+    <td data-label="优先级">${pbdg(it.priority)}</td>
+    <td data-label="截止" class="date">${fd(it.due_date)}</td>
+    <td data-label="更新" class="date">${fd(it.updated_at)}</td>
+    <td class="mem-actions"><div class="actions">${memActions(it)}</div></td>
   </tr>`;
+}
+
+// 列表、详情和关联待办共用状态按钮。detail 是操作后要留在详情中查看的条目。
+function memStatusButton(ref,status,detail){
+  const result=MEM_RESULTS[status], size=ref===detail?'':' btn-sm';
+  const cls=!result?'':result.confirm?' btn-danger-ghost':' btn-success-ghost';
+  return `<button type="button" class="btn${size}${cls}" onclick="setEntry('${ref}','${status}','${detail}')">${result?.action||'重新打开'}</button>`;
+}
+function memActions(it,detail=''){
+  const size=detail?'':' btn-sm';
+  const edit=`<button type="button" class="btn${size}" onclick="editEntry('${it.ref}','${detail}')">编辑</button>`;
+  const targets=!isOpen(it)?[openStatus(it)]:isTodo(it)?['done','cancelled']:['resolved','archived'];
+  return edit+targets.map(status=>memStatusButton(it.ref,status,detail)).join('');
 }
 
 // 改状态：在详情里点的，改完留在详情（detail 是正在看的那条）
 async function setEntry(ref,status,detail=''){
-  if(status==='archived'&&!confirm('确认归档此条目？'))return;
-  await api('PATCH',memPath(memFind(ref)),{status});
+  const it=memFind(ref), result=MEM_RESULTS[status];
+  if(result?.confirm&&!confirm(`确认${result.action}「${it.title}」？\n可在「${result.label}」中重新打开。`))return;
+  await api('PATCH',memPath(it),{status});
   await loadMemory();
   if(detail)openEntry(detail,true);
+  const updated=memFind(ref);
+  if(updated&&(!detail||detail===ref))showMemNotice(updated);
+}
+function showMemNotice(it){
+  const notice=document.getElementById('memory-notice'), filter=document.getElementById('memory-status');
+  const status=isOpen(it)?'open':it.status;
+  const label=esc(memLabel(status));
+  notice.innerHTML=`<span>${isOpen(it)?'已重新打开':label}「${esc(it.title)}」</span>
+    <button type="button">查看${label}</button>
+    <button type="button" aria-label="关闭提示" onclick="this.parentElement.replaceChildren()">×</button>`;
+  notice.querySelector('button').onclick=()=>{
+    filter.value=status;
+    if(memKind&&memKind!==it.kind)memKind='';
+    renderMemory();
+    filter.focus();
+  };
 }
 
 // 详情：一条事项和为它做的待办，或者一条待办和它是为了什么
@@ -592,18 +659,14 @@ function openEntry(ref,again=false){
   if(!_noPush&&!again)history.pushState({tab:'memory',open:ref},'',`?tab=memory&open=${ref}`);
   const todo=isTodo(it), todos=(it.todos||[]).map(memFind).sort((a,b)=>isOpen(b)-isOpen(a)||memOrder(a,b)), left=todos.filter(isOpen).length;
   const field=(name,value)=>`<div><dt>${name}</dt><dd>${esc(value||'—')}</dd></div>`;
-  const act=(label,cls,status)=>`<button type="button" class="btn ${cls}" onclick="setEntry('${ref}','${status}','${ref}')">${label}</button>`;
   openModal(it.title,`
-    <div class="mem-head" style="margin-bottom:10px">${kbdg(kindOf(it.kind))}<span class="date">${esc(it.project)} · ${it.ref}</span></div>
+    <div class="mem-head" style="margin-bottom:10px">${kbdg(kindOf(it.kind))}${memBadge(it.status)}<span class="date">${esc(it.project)} · ${it.ref}</span></div>
     <p class="mem-body">${esc(it.body||'没有更多说明。')}</p>
-    <dl class="mem-facts">${field('负责人',it.owner)}${field('优先级',PRIO_ZH[it.priority])}${field('截止日期',it.due_date)}${field('状态',memState(it))}</dl>
-    ${todo?(it.facts.length?`<div class="mem-sec"><h3>这条待办是为了</h3></div><ul class="mem-list">${it.facts.map(memFind).map(f=>`<li>${kbdg(kindOf(f.kind))}<button type="button" class="mem-link" onclick="openEntry('${f.ref}')">${esc(f.title)}</button></li>`).join('')}</ul>`:'')
+    <dl class="mem-facts">${field('负责人',it.owner)}${field('优先级',PRIO_ZH[it.priority])}${field('截止日期',it.due_date)}</dl>
+    ${todo?(it.facts.length?`<div class="mem-sec"><h3>这条待办是为了</h3></div><ul class="mem-list">${it.facts.map(memFind).map(f=>`<li>${kbdg(kindOf(f.kind))}<button type="button" class="mem-link" onclick="openEntry('${f.ref}')">${esc(f.title)}</button>${memBadge(f.status)}</li>`).join('')}</ul>`:'')
     :`<div class="mem-sec"><h3>为它做的待办</h3><span class="date">${todos.length?(left?`${left} 条没做完`:'都了结了'):'还没有'}</span>${isOpen(it)?`<button type="button" class="btn btn-sm" style="margin-left:auto" onclick="openAddEntry('${ref}')">＋ 加一条待办</button>`:''}</div>
-    ${todos.length?`<ul class="mem-list">${todos.map(t=>`<li><div style="flex:1;min-width:0"><button type="button" class="mem-link"${isOpen(t)?'':' style="color:var(--muted)"'} onclick="openEntry('${t.ref}')">${esc(t.title)}</button><div class="date">${esc([t.owner,t.due_date&&t.due_date+' 截止'].filter(Boolean).join(' · '))}</div></div>${isOpen(t)?`<button type="button" class="btn btn-sm btn-success-ghost" onclick="setEntry('${t.ref}','done','${ref}')">完成</button>`:bdg(memState(t),'#d1fae5','#065f46')}</li>`).join('')}</ul>`:''}`}`,
-    null,{actions:(!isOpen(it)?act('重新打开','',todo?'open':'active')
-      :todo?act('完成','btn-success-ghost','done')+act('不做了','btn-danger-ghost','cancelled')
-      :act('已解决','btn-success-ghost','resolved')+act('归档','btn-danger-ghost','archived'))
-      +`<button type="button" class="btn btn-primary" onclick="editEntry('${ref}','${ref}')">编辑</button>`});
+    ${todos.length?`<ul class="mem-list">${todos.map(t=>`<li><div style="flex:1;min-width:0"><button type="button" class="mem-link"${isOpen(t)?'':' style="color:var(--muted)"'} onclick="openEntry('${t.ref}')">${esc(t.title)}</button><div class="date">${esc([t.owner,t.due_date&&t.due_date+' 截止'].filter(Boolean).join(' · '))}</div></div>${isOpen(t)?memStatusButton(t.ref,'done',ref):memBadge(t.status)}</li>`).join('')}</ul>`:''}`}`,
+    null,{actions:memActions(it,ref)});
 }
 
 // 表单：新增时先选类型。back 是从哪条的详情里点进来的，取消或保存后回到那条
@@ -624,7 +687,7 @@ function editEntry(ref,back=''){
   if(!_noPush)history.pushState({tab:'memory',edit:ref},'',`?tab=memory&edit=${ref}`);
   memForm={...it,link:(it.facts||[])[0]||''};
   memPicked=true;
-  openMemForm(`编辑${isTodo(it)?'待办':'事项'} ${ref}`,back);
+  openMemForm(`编辑${isTodo(it)?'待办':'事项'} ${ref}${memSuffix(it)}`,back);
 }
 function openMemForm(title,back){
   openModal(title,memFormHtml(),saveMemForm,{back:back?()=>openEntry(back):null});
@@ -636,7 +699,7 @@ function memFormHtml(){
   return`${kinds.length?`<fieldset class="mem-kinds"><legend>类型</legend>${kinds.map(k=>`<label class="${k.name===f.kind?'on':''}"><input type="radio" name="m-kind" value="${k.name}"${k.name===f.kind?' checked':''} onchange="switchMemForm()"><span><strong>${esc(k.label)}</strong><small>${esc(k.hint)}</small></span></label>`).join('')}</fieldset>`:''}
   <div class="fg"><label for="m-title">标题</label><input id="m-title" maxlength="200" value="${escA(f.title||'')}"></div>
   <div class="fg"><label for="m-body">内容</label><textarea id="m-body">${esc(f.body||'')}</textarea></div>
-  ${todo?`<div class="fg"><label for="m-link">为哪件事做的（可以不选）</label><select id="m-link"><option value="">不关联</option>${lastMemory.kinds.map(k=>links.filter(it=>it.kind===k.name).map(it=>`<option value="${it.ref}"${it.ref===f.link?' selected':''}>${esc(k.label)}：${esc(it.title)}</option>`).join('')).join('')}</select>
+  ${todo?`<div class="fg"><label for="m-link">为哪件事做的（可以不选）</label><select id="m-link"><option value="">不关联</option>${lastMemory.kinds.map(k=>links.filter(it=>it.kind===k.name).map(it=>`<option value="${it.ref}"${it.ref===f.link?' selected':''}>${esc(k.label+memSuffix(it))}：${esc(it.title)}</option>`).join('')).join('')}</select>
     ${f.by_text?`<div class="hint">内容里写了 ${f.facts.join('、')}，所以自动挂在下面。在这里另选一条就按选的来；不想关联，把编号从内容里删掉。</div>`:''}</div>`:''}
   <div class="form-row">
     <div class="fg"><label for="m-owner">负责人</label><input id="m-owner" maxlength="80" value="${escA(f.owner||'')}"></div>

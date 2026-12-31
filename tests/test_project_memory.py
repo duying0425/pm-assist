@@ -1,10 +1,12 @@
 """「项目记忆」页和五类事项（fact_kinds.py）：待办和事项合在一页，底下仍分开存；旧类型由迁移 five_kinds 清洗。"""
 import json
 import re
+import sys
 import time
 import unittest
 from contextlib import closing
 from datetime import date
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -46,6 +48,96 @@ class PageTests(unittest.TestCase):
         items = self.items()
         self.assertEqual({name: name for name in made}, {name: items[f"F{number}"]["kind"] for name, number in made.items()})
         self.assertEqual("resolved", items[f"F{made['risk']}"]["status"])       # 各状态都给，页面自己筛
+
+    def test_archiving_does_not_close_or_unlink_todos(self):
+        fact = db.add_fact("risk", "样机晚到", "", project="719")
+        todo = db.add_todo("问发货日期", project="719", source_fact_id=fact)
+        for status in ("archived", "active", "resolved"):
+            self.call("PATCH", f"/facts/{fact}", json={"status": status})
+            items = self.items("?project=719")
+            self.assertEqual(status, items[f"F{fact}"]["status"])
+            self.assertEqual([f"T{todo}"], items[f"F{fact}"]["todos"])
+            self.assertEqual("open", items[f"T{todo}"]["status"])
+
+    def memory_page(self):
+        """可选浏览器回归。所有请求都交给本用例的 TestClient，使用临时库。"""
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("浏览器回归需要 Playwright")
+        chromium = self.enterContext(sync_playwright()).chromium
+        if Path(chromium.executable_path).is_file():
+            browser = chromium.launch()
+        elif sys.platform == "win32":
+            browser = chromium.launch(channel="msedge")
+        else:
+            self.skipTest("浏览器回归需要 Chromium")
+        self.addCleanup(browser.close)
+        page = browser.new_page()
+        page.set_default_timeout(5000)
+
+        def serve(route):
+            req = route.request
+            res = self.client.request(req.method, req.url, content=req.post_data_buffer,
+                                      headers={"content-type": req.headers.get("content-type", "")})
+            route.fulfill(status=res.status_code, content_type=res.headers["content-type"], body=res.content)
+
+        page.route("**/*", serve)
+        page.goto("http://testserver/admin/?tab=memory")
+        page.locator("#memory-tbody tr").first.wait_for()
+        return page
+
+    def test_list_and_detail_offer_the_same_actions(self):
+        db.add_todo("问发货日期", project="719")
+        for kind in fact_kinds.KINDS:
+            db.add_fact(kind.name, kind.name, "", project="719")
+        page = self.memory_page()
+        for title in ("问发货日期", *fact_kinds.TYPES):
+            row = page.get_by_role("row").filter(has=page.get_by_text(title, exact=True))
+            buttons = row.locator(".actions button").all_text_contents()
+            row.get_by_text(title, exact=True).click()
+            detail = page.locator("#modal-actions button").all_text_contents()
+            page.keyboard.press("Escape")
+            with self.subTest(title=title):
+                self.assertEqual(["编辑", "完成", "取消待办"] if title == "问发货日期" else ["编辑", "解决", "归档"], buttons)
+                self.assertEqual(buttons, detail)
+
+        page.set_viewport_size({"width": 390, "height": 780})
+        self.assertTrue(page.locator(".mem-wrap").evaluate("el => el.scrollWidth <= el.clientWidth"))
+        page.get_by_text("问发货日期", exact=True).click()
+        actions = page.locator("#modal-actions")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        actions.get_by_text("取消待办").click()
+        self.assertIn("进行中", page.locator("#modal-body").inner_text())
+        page.once("dialog", lambda dialog: dialog.accept())
+        actions.get_by_text("取消待办").click()
+        actions.get_by_text("重新打开").wait_for()
+        self.assertIn("已取消", page.locator("#modal-body").inner_text())
+        page.keyboard.press("Escape")
+        page.get_by_role("button", name="查看已取消").click()
+        self.assertEqual(["问发货日期"], page.locator("#memory-tbody .mem-link").all_text_contents())
+
+    def test_archive_feedback_filter_and_reopen(self):
+        fact = db.add_fact("risk", "样机晚到", "", project="719")
+        db.update_fact(db.add_fact("risk", "已修复", "", project="719"), status="resolved")
+        db.add_todo("问发货日期", project="719", source_fact_id=fact)
+        page = self.memory_page()
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.get_by_role("button", name="归档", exact=True).click()
+        page.get_by_role("button", name="查看已归档").wait_for()
+        body = page.locator("#memory-tbody")
+        body.get_by_text("问发货日期", exact=True).click()
+        self.assertIn("已归档", page.locator("#modal-body .mem-list").inner_text())
+        page.keyboard.press("Escape")
+        page.get_by_role("button", name="查看已归档").click()
+        self.assertEqual(1, body.get_by_role("row").count())
+        self.assertIn("样机晚到", body.inner_text())
+        self.assertIn("已归档", body.inner_text())
+        body.get_by_text("重新打开").click()
+        body.get_by_text("没有符合条件的内容").wait_for()
+        page.locator("#memory-status").select_option("open")
+        self.assertIn("样机晚到", body.inner_text())
+        self.assertIn("问发货日期", body.inner_text())
 
     def test_todos_sit_under_what_they_are_for(self):
         risk = db.add_fact("risk", "样机晚到", "", project="719")
